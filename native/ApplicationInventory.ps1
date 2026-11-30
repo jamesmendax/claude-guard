@@ -218,6 +218,53 @@ function Add-GuardInstallInventory([string]$Root, $Programs, $Roots) {
     }
 }
 
+function Get-GuardDesktopCodeExecutables([string]$LocalAppData, [string]$PackageFamily) {
+    # Store Desktop stages its Code worker outside the package installation root.
+    $relativeRoot = Join-Path 'Claude-Data' (Join-Path $PackageFamily 'claude-code')
+    $root = $LocalAppData
+    foreach ($part in @('Claude-Data', $PackageFamily, 'claude-code')) {
+        $root = Join-Path $root $part
+        try { $folder = Get-Item -LiteralPath $root -Force -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { return }
+        if (!$folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'A Claude Desktop Code directory is not an ordinary folder.'
+        }
+    }
+
+    $canonicalRoot = [ClaudeGuardNative.ApplicationInterop]::FinalPath($root)
+    $canonicalLocal = [ClaudeGuardNative.ApplicationInterop]::FinalPath($LocalAppData)
+    if ($canonicalRoot -ine (Join-Path $canonicalLocal $relativeRoot)) {
+        throw 'The Claude Desktop Code directory resolved outside its expected location.'
+    }
+
+    foreach ($version in Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction Stop) {
+        if ($version.Name -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$') { continue }
+        if ($version.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'A Claude Desktop Code version directory is a reparse point.'
+        }
+        foreach ($revision in Get-ChildItem -LiteralPath $version.FullName -Directory -Force -ErrorAction Stop) {
+            if ($revision.Name -notmatch '^[0-9a-f]{12,64}$') { continue }
+            if ($revision.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'A Claude Desktop Code revision directory is a reparse point.'
+            }
+            $path = Join-Path $revision.FullName 'claude.exe'
+            try { $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop }
+            catch [System.Management.Automation.ItemNotFoundException] { continue }
+            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'The Claude Desktop Code executable path is not an ordinary file.'
+            }
+            $resolved = [ClaudeGuardNative.ApplicationInterop]::FinalPath($path)
+            $expected = Join-Path $canonicalRoot (Join-Path $version.Name (Join-Path $revision.Name 'claude.exe'))
+            if ($resolved -ine $expected -or -not (Test-GuardAnthropicSignature $path) -or
+                [ClaudeGuardNative.ApplicationInterop]::FinalPath($path) -ine $resolved) {
+                throw 'The Claude Desktop Code executable could not be verified at its expected path.'
+            }
+            $path
+            if ($resolved -ine $path) { $resolved }
+        }
+    }
+}
+
 function Get-GuardRegisteredCoworkServices {
     $filter = "Name='CoworkVMServiceStore' OR Name='CoworkVMService'"
     foreach ($service in Get-CimInstance Win32_Service -Filter $filter -ErrorAction Stop) {
@@ -240,6 +287,7 @@ function Get-GuardInventory {
     $roots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $desktopPaths = [Collections.Generic.List[string]]::new()
     $packages = [Collections.Generic.List[object]]::new()
+    $local = [Environment]::GetFolderPath('LocalApplicationData')
     $families = @('AnthropicPBC.Claude_fnn82j28hfe8t', 'Claude_pzs8sxrjxfjjc')
     foreach ($package in (Get-AppxPackage -ErrorAction Stop | Where-Object PackageFamilyName -In $families)) {
         if ([string]$package.SignatureKind -ne 'Store' -or $package.IsDevelopmentMode -or [string]$package.Status -ne 'Ok') {
@@ -247,6 +295,9 @@ function Get-GuardInventory {
         }
         $root = [IO.Path]::GetFullPath($package.InstallLocation).TrimEnd('\')
         Add-GuardInstallInventory $root $programs $roots
+        foreach ($path in Get-GuardDesktopCodeExecutables $local $package.PackageFamilyName) {
+            $null = $programs.Add($path)
+        }
         $packages.Add([pscustomobject]@{
             Family = $package.PackageFamilyName
             Root = $root
@@ -263,7 +314,6 @@ function Get-GuardInventory {
         }
     }
 
-    $local = [Environment]::GetFolderPath('LocalApplicationData')
     $programFiles = [Environment]::GetFolderPath('ProgramFiles')
     $programFiles86 = [Environment]::GetFolderPath('ProgramFilesX86')
     $classicRoots = @(

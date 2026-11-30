@@ -1,4 +1,4 @@
-# Known Limitations and Scope Boundaries (Native Guard 2.0.2)
+# Known Limitations and Scope Boundaries (Native Guard 2.0.3)
 
 This document records what **Claude Guard Native** verifies, what it does **not** cover, and which scenarios require live testing on your own Windows environment.
 
@@ -18,6 +18,8 @@ This document records what **Claude Guard Native** verifies, what it does **not*
   - Keeping your TUN client's rules pinned to the approved node remains essential.
 
 ## 3. Process, Service, and Child-Process Coverage
+
+- **Desktop's bundled Code**: Guard includes signed worker executables found in the known Store package's versioned Code directory when it prepares firewall rules. A worker downloaded to a new path during a session requires a new rule verification. The inventory monitor detects changes and cannot provide pre-execution coverage for a new path.
 
 - Firewall rules cover discovered Anthropic-signed executables (`Claude.exe`, `claude.exe`, `cowork-svc.exe`, etc.) and recognized Microsoft Store package identities (`AppContainer SID`).
 - **Generic child processes**: Tools spawned by Claude Code (such as `git.exe`, `node.exe`, `python.exe`, `curl.exe`, `pwsh.exe`) are **not** signed by Anthropic and are **not** individually blocked by Native Guard's firewall rules (blocking them would break unrelated work on the same machine).
