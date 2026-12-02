@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.0.3.0")]
-[assembly: AssemblyFileVersion("2.0.3.0")]
+[assembly: AssemblyVersion("2.0.5.0")]
+[assembly: AssemblyFileVersion("2.0.5.0")]
 
 namespace ClaudeGuardNative
 {
@@ -37,6 +37,12 @@ namespace ClaudeGuardNative
         public bool CliReady;
         public string ProxyIssue;
         public string ExitStatus;
+        public string ExitFailureStage;
+        public int ExitProbeAttempts;
+        public string ShutdownStatus;
+        public string TimeZoneStatus;
+        public string WindowsTimeZone;
+        public string ExitTimeZone;
         public string ExitIp;
         public string ExitMaskedIp;
         public string ExitCountry;
@@ -44,6 +50,8 @@ namespace ClaudeGuardNative
         public string RefreshTaskState;
         public bool DesktopAutoStart;
         public int RunningClaudeCount;
+        public bool SessionMonitored;
+        public bool AdoptedSession;
 
         internal static GuardResult Failure(string message)
         {
@@ -57,6 +65,11 @@ namespace ClaudeGuardNative
                 VpnName = "",
                 ProxyIssue = "None",
                 ExitStatus = "Not checked",
+                ExitFailureStage = "",
+                ShutdownStatus = "",
+                TimeZoneStatus = "",
+                WindowsTimeZone = "",
+                ExitTimeZone = "",
                 ExitIp = "",
                 ExitMaskedIp = "",
                 ExitCountry = "",
@@ -68,7 +81,7 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.0.3";
+        internal const string VersionText = "2.0.5";
 
         internal static string ReadResource(string name)
         {
@@ -132,35 +145,39 @@ namespace ClaudeGuardNative
             return Run(mode, null, null);
         }
 
-        internal static GuardResult Run(string mode, string timeZone, string[] cliArguments)
+        internal static GuardResult Run(string mode, string timeZone, string[] cliArguments,
+            Action<GuardResult> onMonitoringUpdate = null)
         {
-            GuardResult result = RunWindowsChecks(mode, timeZone, cliArguments);
+            GuardResult result = RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate);
             if (result.CanRepair && (mode == "Launch" || mode == "LaunchCli"))
             {
                 GuardResult repair = RequestConfiguration(repair: true);
-                result = repair.Ok ? RunWindowsChecks(mode, timeZone, cliArguments) : repair;
+                result = repair.Ok ? RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate) : repair;
             }
             GuardDiagnostics.Record(mode, result);
             return result;
         }
 
-        private static GuardResult RunWindowsChecks(string mode, string timeZone, string[] cliArguments)
+        private static GuardResult RunWindowsChecks(string mode, string timeZone, string[] cliArguments,
+            Action<GuardResult> onMonitoringUpdate)
         {
             Mutex launchLock = null;
             bool lockAcquired = false;
             try
             {
                 bool launching = mode == "Launch" || mode == "LaunchCli";
+                bool sessionMode = launching || mode == "Adopt";
                 bool maintenance = mode == "Refresh" || mode == "RemoveRules";
-                if (launching && IsElevated())
-                    return GuardResult.Failure("Open the guard normally before starting Claude.");
+                if (sessionMode && IsElevated())
+                    return GuardResult.Failure("Open Guard normally to monitor a Claude session.");
                 if ((mode == "Configure" || mode == "Repair" || maintenance) && !IsElevated())
                     return GuardResult.Failure("Firewall setup requires administrator approval.");
                 if (mode == "Refresh" && !IsInstalledConsole())
                     return GuardResult.Failure("Run background refresh through the installed Native Guard " + VersionText + " console.");
-                if (launching || mode == "RemoveRules")
+                if (sessionMode || mode == "RemoveRules")
                 {
-                    launchLock = new Mutex(false, @"Global\ClaudeGuardNativeFirewallSetup");
+                    launchLock = new Mutex(false, sessionMode
+                        ? @"Global\ClaudeGuardNativeSession" : @"Global\ClaudeGuardNativeFirewallSetup");
                     try { lockAcquired = launchLock.WaitOne(0); }
                     catch (AbandonedMutexException) { lockAcquired = true; }
                     if (!lockAcquired)
@@ -190,36 +207,13 @@ namespace ClaudeGuardNative
                             shell.AddParameter("TimeZoneId", timeZone);
                         if (cliArguments != null)
                             shell.AddParameter("CliArguments", cliArguments);
+                        if (onMonitoringUpdate != null)
+                            shell.AddParameter("OnMonitoringStarted",
+                                new Action<PSObject>(value => onMonitoringUpdate(ReadResult(value))));
                         Collection<PSObject> values = Invoke(shell);
                         if (values.Count != 1)
                             return GuardResult.Failure("The network check did not return one status result.");
-                        PSObject result = values[0];
-                        return new GuardResult
-                        {
-                            Ok = ReadProperty<bool>(result, "Ok"),
-                            Ready = ReadProperty<bool>(result, "Ready"),
-                            CanConfigure = ReadProperty<bool>(result, "CanConfigure"),
-                            CanRepair = ReadProperty<bool>(result, "CanRepair"),
-                            Route = ReadProperty<string>(result, "Route"),
-                            Firewall = ReadProperty<string>(result, "Firewall"),
-                            Claude = ReadProperty<string>(result, "Claude"),
-                            Message = ReadProperty<string>(result, "Message"),
-                            ExitCode = ReadProperty<int>(result, "ExitCode"),
-                            VpnName = ReadOptionalProperty<string>(result, "VpnName", ""),
-                            BlockedAdapterCount = ReadOptionalProperty<int>(result, "BlockedAdapterCount", 0),
-                            ProtectedTargetCount = ReadOptionalProperty<int>(result, "ProtectedTargetCount", 0),
-                            DesktopReady = ReadOptionalProperty<bool>(result, "DesktopReady", false),
-                            CliReady = ReadOptionalProperty<bool>(result, "CliReady", false),
-                            ProxyIssue = ReadOptionalProperty<string>(result, "ProxyIssue", "None"),
-                            ExitStatus = ReadOptionalProperty<string>(result, "ExitStatus", "Not checked"),
-                            ExitIp = ReadOptionalProperty<string>(result, "ExitIp", ""),
-                            ExitMaskedIp = ReadOptionalProperty<string>(result, "ExitMaskedIp", ""),
-                            ExitCountry = ReadOptionalProperty<string>(result, "ExitCountry", ""),
-                            ExitColo = ReadOptionalProperty<string>(result, "ExitColo", ""),
-                            RefreshTaskState = ReadOptionalProperty<string>(result, "RefreshTaskState", "Not checked"),
-                            DesktopAutoStart = ReadOptionalProperty<bool>(result, "DesktopAutoStart", false),
-                            RunningClaudeCount = ReadOptionalProperty<int>(result, "RunningClaudeCount", 0)
-                        };
+                        return ReadResult(values[0]);
                     }
                 }
             }
@@ -234,6 +228,44 @@ namespace ClaudeGuardNative
                 if (launchLock != null)
                     launchLock.Dispose();
             }
+        }
+
+        private static GuardResult ReadResult(PSObject result)
+        {
+            return new GuardResult
+            {
+                Ok = ReadProperty<bool>(result, "Ok"),
+                Ready = ReadProperty<bool>(result, "Ready"),
+                CanConfigure = ReadProperty<bool>(result, "CanConfigure"),
+                CanRepair = ReadProperty<bool>(result, "CanRepair"),
+                Route = ReadProperty<string>(result, "Route"),
+                Firewall = ReadProperty<string>(result, "Firewall"),
+                Claude = ReadProperty<string>(result, "Claude"),
+                Message = ReadProperty<string>(result, "Message"),
+                ExitCode = ReadProperty<int>(result, "ExitCode"),
+                VpnName = ReadOptionalProperty<string>(result, "VpnName", ""),
+                BlockedAdapterCount = ReadOptionalProperty<int>(result, "BlockedAdapterCount", 0),
+                ProtectedTargetCount = ReadOptionalProperty<int>(result, "ProtectedTargetCount", 0),
+                DesktopReady = ReadOptionalProperty<bool>(result, "DesktopReady", false),
+                CliReady = ReadOptionalProperty<bool>(result, "CliReady", false),
+                ProxyIssue = ReadOptionalProperty<string>(result, "ProxyIssue", "None"),
+                ExitStatus = ReadOptionalProperty<string>(result, "ExitStatus", "Not checked"),
+                ExitFailureStage = ReadOptionalProperty<string>(result, "ExitFailureStage", ""),
+                ExitProbeAttempts = ReadOptionalProperty<int>(result, "ExitProbeAttempts", 0),
+                ShutdownStatus = ReadOptionalProperty<string>(result, "ShutdownStatus", ""),
+                TimeZoneStatus = ReadOptionalProperty<string>(result, "TimeZoneStatus", ""),
+                WindowsTimeZone = ReadOptionalProperty<string>(result, "WindowsTimeZone", ""),
+                ExitTimeZone = ReadOptionalProperty<string>(result, "ExitTimeZone", ""),
+                ExitIp = ReadOptionalProperty<string>(result, "ExitIp", ""),
+                ExitMaskedIp = ReadOptionalProperty<string>(result, "ExitMaskedIp", ""),
+                ExitCountry = ReadOptionalProperty<string>(result, "ExitCountry", ""),
+                ExitColo = ReadOptionalProperty<string>(result, "ExitColo", ""),
+                RefreshTaskState = ReadOptionalProperty<string>(result, "RefreshTaskState", "Not checked"),
+                DesktopAutoStart = ReadOptionalProperty<bool>(result, "DesktopAutoStart", false),
+                RunningClaudeCount = ReadOptionalProperty<int>(result, "RunningClaudeCount", 0),
+                SessionMonitored = ReadOptionalProperty<bool>(result, "SessionMonitored", false),
+                AdoptedSession = ReadOptionalProperty<bool>(result, "AdoptedSession", false)
+            };
         }
 
         private static bool IsInstalledConsole()

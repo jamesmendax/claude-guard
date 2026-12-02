@@ -24,12 +24,7 @@ namespace ClaudeGuardNative
                     return;
                 string path = Path.Combine(LogFolder, "events.log");
                 string previous = Path.Combine(LogFolder, "events.previous.log");
-                string outcome = !result.Ok ? "failed" : result.Ready ? "ready" : "completed";
-                string line = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
-                    + " " + action + " " + outcome
-                    + (String.IsNullOrEmpty(result.ExitStatus) || result.ExitStatus == "Not checked" ? "" : " exit=" + result.ExitStatus)
-                    + (String.IsNullOrEmpty(result.ProxyIssue) || result.ProxyIssue == "None" ? "" : " proxy=" + result.ProxyIssue)
-                    + Environment.NewLine;
+                string line = FormatEvent(action, result);
 
                 using (var guard = new FileStream(Path.Combine(LogFolder, "events.lock"),
                     FileMode.OpenOrCreate, FileAccess.Write, FileShare.None))
@@ -45,6 +40,46 @@ namespace ClaudeGuardNative
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+        }
+
+        internal static string FormatEvent(string action, GuardResult result)
+        {
+            string outcome = !result.Ok ? "failed" : result.Ready ? "ready" : "completed";
+            return DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+                + " " + action + " " + outcome
+                + (String.IsNullOrEmpty(result.ExitStatus) || result.ExitStatus == "Not checked" ? "" : " exit=" + result.ExitStatus)
+                + (String.IsNullOrEmpty(result.ProxyIssue) || result.ProxyIssue == "None" ? "" : " proxy=" + result.ProxyIssue)
+                + FormatTripFields(result)
+                + Environment.NewLine;
+        }
+
+        private static string FormatTripFields(GuardResult result)
+        {
+            var fields = new StringBuilder();
+            switch (result.ExitFailureStage)
+            {
+                case "Configuration":
+                case "DNS":
+                case "Bind":
+                case "TCP":
+                case "TLS":
+                case "HTTP":
+                case "Trace":
+                case "Policy":
+                    fields.Append(" exitStage=").Append(result.ExitFailureStage);
+                    break;
+            }
+            if (result.ExitProbeAttempts > 0 || (result.ExitProbeAttempts == 0 && fields.Length > 0))
+                fields.Append(" exitAttempts=").Append(result.ExitProbeAttempts.ToString(CultureInfo.InvariantCulture));
+            switch (result.ShutdownStatus)
+            {
+                case "Confirmed":
+                case "Unconfirmed":
+                case "NotAttempted":
+                    fields.Append(" shutdown=").Append(result.ShutdownStatus);
+                    break;
+            }
+            return fields.ToString();
         }
 
         private static long LogLength(string path)
@@ -73,7 +108,7 @@ namespace ClaudeGuardNative
                     writer.WriteLine("Exit: " + (String.IsNullOrEmpty(last.ExitStatus) ? "Not checked" : last.ExitStatus) +
                         (String.IsNullOrEmpty(last.ExitMaskedIp) ? "" : " " + last.ExitMaskedIp) +
                         (String.IsNullOrEmpty(last.ExitCountry) ? "" : " " + last.ExitCountry) +
-                        (String.IsNullOrEmpty(last.ExitColo) ? "" : "/" + last.ExitColo));
+                        (String.IsNullOrEmpty(last.ExitColo) ? "" : "/" + last.ExitColo) + FormatTripFields(last));
                     writer.WriteLine("AutoRefresh: " + (String.IsNullOrEmpty(last.RefreshTaskState) ? "Not checked" : last.RefreshTaskState));
                 }
                 writer.WriteLine();

@@ -1,12 +1,14 @@
 param(
-    [ValidateSet('Status','StatusCli','Configure','Repair','Launch','LaunchCli','Refresh','RemoveRules','StopClaude')][string]$Mode,
+    [ValidateSet('Status','StatusCli','Configure','Repair','Launch','LaunchCli','Adopt','Refresh','RemoveRules','StopClaude')][string]$Mode,
     [string]$TimeZoneId,
-    [string[]]$CliArguments
+    [string[]]$CliArguments,
+    [Action[System.Management.Automation.PSObject]]$OnMonitoringStarted
 )
 
 $ErrorActionPreference = 'Stop'
 $script:GuardRulePrefix = 'ClaudeGuardNative-Block'
 $script:GuardFirewallMutexName = 'Global\ClaudeGuardNativeFirewallSetup'
+$script:GuardSessionMutexName = 'Global\ClaudeGuardNativeSession'
 $script:GuardSignatureCache = @{}
 $script:GuardShutdownConfirmSeconds = 5
 $script:GuardInventoryRefreshSeconds = 10
@@ -32,6 +34,12 @@ function New-GuardResult([string]$Message = 'Checking local protection.') {
         CliReady = $false
         ProxyIssue = 'None'
         ExitStatus = 'Not checked'
+        ExitFailureStage = ''
+        ExitProbeAttempts = 0
+        ShutdownStatus = ''
+        TimeZoneStatus = ''
+        WindowsTimeZone = ''
+        ExitTimeZone = ''
         ExitIp = ''
         ExitMaskedIp = ''
         ExitCountry = ''
@@ -39,6 +47,8 @@ function New-GuardResult([string]$Message = 'Checking local protection.') {
         RefreshTaskState = 'Not checked'
         DesktopAutoStart = $false
         RunningClaudeCount = 0
+        SessionMonitored = $false
+        AdoptedSession = $false
     }
 }
 
@@ -64,6 +74,10 @@ function Get-GuardRefreshTaskState {
             catch { $info = $null }
         }
         if ($info -and $info.LastRunTime -and $info.LastRunTime.Year -gt 2000) {
+            if ($state -eq 'Ready' -and $null -ne $info.LastTaskResult -and
+                $info.LastTaskResult -notin 0,0x41300,0x41301,0x41303) {
+                return ('Refresh failed (' + $info.LastTaskResult + ', ' + $info.LastRunTime.ToString('yyyy-MM-dd HH:mm') + ')')
+            }
             return ("$state (last: " + $info.LastRunTime.ToString('yyyy-MM-dd HH:mm') + ')')
         }
         return $state
@@ -94,7 +108,64 @@ function Get-GuardAdapterIpv4($Vpn) {
 function Invoke-GuardExitCheck($Policy, [bool]$AllowRetry, [string]$LocalIpv4) {
     if (-not $Policy -or -not $Policy.Enabled) { return $null }
     if (-not ('ClaudeGuardNative.ExitProbe' -as [type])) { return $null }
+    if (-not $LocalIpv4) {
+        throw (New-GuardExitFailure 'Windows did not expose an IPv4 address on the verified VPN for the exit check.' 'Bind')
+    }
     [ClaudeGuardNative.ExitProbe]::CheckWithPolicy($Policy, 6000, $AllowRetry, $LocalIpv4)
+}
+
+function New-GuardExitFailure([string]$Message, [string]$Stage, [int]$Attempts = 0, [switch]$Mismatch) {
+    $failure = [InvalidOperationException]::new($Message)
+    $failure.Data['ExitStatus'] = if ($Mismatch) { 'Policy mismatch' } else { 'Probe failed' }
+    $failure.Data['ExitFailureStage'] = $Stage
+    $failure.Data['ExitProbeAttempts'] = $Attempts
+    $failure
+}
+
+function Add-GuardFailureContext([string]$Message, [Exception]$Cause) {
+    $failure = [InvalidOperationException]::new($Message, $Cause)
+    foreach ($key in $Cause.Data.Keys) { $failure.Data[$key] = $Cause.Data[$key] }
+    $failure
+}
+
+function Set-GuardFailureDetails($Answer, [Exception]$Failure) {
+    foreach ($field in @('ProxyIssue', 'ExitStatus', 'ExitFailureStage', 'ExitProbeAttempts', 'ShutdownStatus',
+            'TimeZoneStatus', 'WindowsTimeZone', 'ExitTimeZone')) {
+        if ($Failure.Data.Contains($field)) { $Answer.$field = $Failure.Data[$field] }
+    }
+}
+
+function Get-GuardStartupTimeZone($Probe) {
+    $required = [string](Get-GuardExitWindowsTimeZone $Probe)
+    try { $current = [string](Get-GuardSessionZone) } catch { $current = '' }
+    if (-not $required -or -not $current) {
+        $status = 'Unknown'
+        $message = if (-not $required) {
+            'The expected Windows time zone cannot be determined. This build requires a verified Japan exit.'
+        } else {
+            'Windows could not report its current system time zone.'
+        }
+    } elseif ($current -cne $required) {
+        $status = 'Mismatch'
+        $message = "The Windows time zone '$current' does not match '$required', which the verified exit requires. Change it in Windows or select the verified exit time zone for this guarded session."
+    } else {
+        $status = 'Matched'
+        $message = ''
+    }
+    [pscustomobject]@{
+        TimeZoneStatus = $status
+        WindowsTimeZone = $current
+        ExitTimeZone = $required
+        Message = $message
+    }
+}
+
+function New-GuardTimeZoneFailure($ZoneCheck, [string]$Message = $ZoneCheck.Message) {
+    $failure = [InvalidOperationException]::new($Message)
+    $failure.Data['TimeZoneStatus'] = $ZoneCheck.TimeZoneStatus
+    $failure.Data['WindowsTimeZone'] = $ZoneCheck.WindowsTimeZone
+    $failure.Data['ExitTimeZone'] = $ZoneCheck.ExitTimeZone
+    $failure
 }
 
 function New-GuardNetworkWatcher {
@@ -189,7 +260,7 @@ function Get-GuardNativeCli($Inventory) {
     [pscustomobject]@{ Path = $Inventory.CliPath; AppId = $null }
 }
 
-function Get-GuardNativeContext([string]$Pin, $Status, [switch]$Cli, [switch]$Setup, [switch]$AllowVpnDown, $CachedInventory) {
+function Get-GuardNativeContext([string]$Pin, $Status, [switch]$Cli, [switch]$Setup, [switch]$AllowVpnDown, $CachedInventory, [switch]$CoverageOnly) {
     if ($AllowVpnDown) {
         if (-not $Pin) { throw 'A saved VPN is required for background refresh.' }
         $vpn = Get-GuardPinnedVpnAdapter $Pin
@@ -212,15 +283,18 @@ function Get-GuardNativeContext([string]$Pin, $Status, [switch]$Cli, [switch]$Se
         try { $null = Get-GuardNativeDesktop $inventory; $Status.DesktopReady = $true } catch { $Status.DesktopReady = $false }
         try { $null = Get-GuardNativeCli $inventory; $Status.CliReady = $true } catch { $Status.CliReady = $false }
     }
-    if ($Cli) {
-        $desktop = Get-GuardNativeCli $inventory
-    } elseif ($Setup) {
-        try { $desktop = Get-GuardNativeDesktop $inventory }
-        catch { $desktop = Get-GuardNativeCli $inventory }
-    } else {
-        $desktop = Get-GuardNativeDesktop $inventory
+    $desktop = $null
+    if (-not $CoverageOnly) {
+        if ($Cli) {
+            $desktop = Get-GuardNativeCli $inventory
+        } elseif ($Setup) {
+            try { $desktop = Get-GuardNativeDesktop $inventory }
+            catch { $desktop = Get-GuardNativeCli $inventory }
+        } else {
+            $desktop = Get-GuardNativeDesktop $inventory
+        }
     }
-    if ($Status) { $Status.Claude = if ($Cli) { 'Claude Code verified' } else { 'Desktop verified' } }
+    if ($Status -and -not $CoverageOnly) { $Status.Claude = if ($Cli) { 'Claude Code verified' } else { 'Desktop verified' } }
     $specifications = @(Get-GuardSpecifications $inventory $adapters)
     if (-not $specifications.Count) { throw 'No Claude firewall coverage could be determined.' }
     [pscustomobject]@{ Vpn = $vpn; Adapters = $adapters; Inventory = $inventory; Desktop = $desktop; Rules = $specifications }
@@ -254,8 +328,8 @@ function Assert-GuardNativeCoverage($State, $Context) {
     Assert-GuardCoverage $Context.Rules @($State.Rules)
 }
 
-function Get-GuardNativeClientProcesses($Inventory) {
-    $running = @(Get-GuardRunningProcesses $Inventory)
+function Get-GuardNativeClientProcesses($Inventory, [switch]$DetectNewWorkers) {
+    $running = @(Get-GuardRunningProcesses $Inventory -DetectNewWorkers:$DetectNewWorkers)
     $background = @($running | Where-Object { $_.SessionId -eq 0 -and $_.ProcessName -ieq 'cowork-svc' })
     if ($background.Count) {
         $service = Get-CimInstance Win32_Service -Filter "Name='CoworkVMServiceStore'" -ErrorAction Stop
@@ -286,15 +360,15 @@ function Get-GuardNativeStatus([switch]$Cli) {
     try {
         $state = Read-GuardNativeState
         Assert-GuardNoDailyPolicy
-        $context = Get-GuardNativeContext '' $answer -Cli:$Cli
-        Assert-GuardProfiles
-        $runningClients = @(Get-GuardNativeClientProcesses $context.Inventory)
+        $inventory = Get-GuardInventory
+        $runningClients = @(Get-GuardNativeClientProcesses $inventory)
         $answer.RunningClaudeCount = $runningClients.Count
+        $context = Get-GuardNativeContext '' $answer -Cli:$Cli -CachedInventory $inventory -CoverageOnly:($runningClients.Count -gt 0)
+        Assert-GuardProfiles
         if ($runningClients.Count) {
             $answer.Claude = 'Already running'
-            throw 'Close the existing Claude session before starting or setting up this guard.'
         }
-        $answer.CanConfigure = $true
+        $answer.CanConfigure = $runningClients.Count -eq 0
         if (-not $state) {
             $answer.Firewall = 'Setup required'
             $answer.Message = 'Set up the scoped Windows Firewall rules to enable guarded launch.'
@@ -313,26 +387,42 @@ function Get-GuardNativeStatus([switch]$Cli) {
             throw
         }
         $answer.Firewall = 'Effective blocks verified'
+        if ($runningClients.Count) {
+            $answer.Message = 'Claude is running. This status check does not establish active session monitoring.'
+            return $answer
+        }
 
+        $exitResult = $null
         $exitPolicy = Get-GuardExitPolicy
         if ($exitPolicy -and $exitPolicy.Enabled) {
             $localIpv4 = Get-GuardAdapterIpv4 $context.Vpn
             $exitResult = Invoke-GuardExitCheck $exitPolicy $true $localIpv4
-            if ($exitResult) {
-                $answer.ExitIp = [string]$exitResult.Ip
-                $answer.ExitMaskedIp = [string]$exitResult.MaskedIp
-                $answer.ExitCountry = [string]$exitResult.Country
-                $answer.ExitColo = [string]$exitResult.Colo
-                if (-not $exitResult.PolicyAllowed) {
-                    $answer.ExitStatus = if ($exitResult.Ok) { 'Policy mismatch' } else { 'Probe failed' }
-                    $answer.Ready = $false
-                    $answer.Message = [string]$exitResult.Message
-                    return $answer
-                }
-                $answer.ExitStatus = 'Verified'
+            if (-not $exitResult) {
+                throw (New-GuardExitFailure 'The configured exit policy could not be verified.' 'Configuration')
             }
+            $answer.ExitFailureStage = [string]$exitResult.FailureStage
+            $answer.ExitProbeAttempts = [int]$exitResult.Attempts
+            $answer.ExitIp = [string]$exitResult.Ip
+            $answer.ExitMaskedIp = [string]$exitResult.MaskedIp
+            $answer.ExitCountry = [string]$exitResult.Country
+            $answer.ExitColo = [string]$exitResult.Colo
+            if (-not $exitResult.PolicyAllowed) {
+                $answer.ExitStatus = if ($exitResult.Ok) { 'Policy mismatch' } else { 'Probe failed' }
+                $answer.Message = [string]$exitResult.Message
+                return $answer
+            }
+            $answer.ExitStatus = 'Verified'
         } else {
             $answer.ExitStatus = 'Disabled'
+        }
+
+        $zone = Get-GuardStartupTimeZone $exitResult
+        $answer.TimeZoneStatus = $zone.TimeZoneStatus
+        $answer.WindowsTimeZone = $zone.WindowsTimeZone
+        $answer.ExitTimeZone = $zone.ExitTimeZone
+        if ($zone.TimeZoneStatus -ne 'Matched') {
+            $answer.Message = $zone.Message
+            return $answer
         }
 
         $answer.Ready = $true
@@ -342,9 +432,7 @@ function Get-GuardNativeStatus([switch]$Cli) {
             'The verified local route and rules are ready for a guarded launch.'
         }
     } catch {
-        if ($_.Exception -and $_.Exception.Data -and $_.Exception.Data.Contains('ProxyIssue')) {
-            $answer.ProxyIssue = [string]$_.Exception.Data['ProxyIssue']
-        }
+        Set-GuardFailureDetails $answer $_.Exception
         if ($answer.Route -eq 'Not checked') { $answer.Route = 'Unverified' }
         if ($answer.Firewall -eq 'Not checked') { $answer.Firewall = 'Unverified' }
         $answer.Message = $_.Exception.Message
@@ -379,13 +467,46 @@ function Remove-GuardNativeRules([string[]]$Names) {
     if ($rules.Count) { $rules | Remove-NetFirewallRule -ErrorAction Stop }
 }
 
-function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
-    $keepVpn = $Refresh -or $Repair
-    $mutex = [Threading.Mutex]::new($false, $script:GuardFirewallMutexName)
+function Enter-GuardNativeMutex([string]$Name) {
+    $mutex = [Threading.Mutex]::new($false, $Name)
     $owned = $false
     try {
         try { $owned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
-        if (-not $owned) { throw 'Another firewall setup is in progress.' }
+        if ($owned) { return $mutex }
+    } finally {
+        if (-not $owned) { $mutex.Dispose() }
+    }
+}
+
+function Get-GuardInventoryWithRulePrograms($Inventory, $Rules) {
+    if (!$Rules.Count) { return $Inventory }
+    # Use previously recorded program paths to check if old rules can be removed.
+    $programs = @($Rules | Get-NetFirewallApplicationFilter -ErrorAction Stop |
+        ForEach-Object Program | Where-Object { $_ -match '^[a-z]:\\[^*?]+\.exe$' })
+    [pscustomobject]@{
+        Programs = @($Inventory.Programs) + $programs
+        InstallationRoots = $Inventory.InstallationRoots
+        Packages = $Inventory.Packages
+        Services = $Inventory.Services
+    }
+}
+
+function Remove-GuardObsoleteNativeRules($Rules, [string[]]$RecordedNames, $Inventory) {
+    $obsolete = @($Rules | Where-Object Name -CNotIn $RecordedNames)
+    if (!$obsolete.Count) { return }
+    $processInventory = Get-GuardInventoryWithRulePrograms $Inventory $obsolete
+    if (@(Get-GuardNativeClientProcesses $processInventory).Count) { return }
+    Remove-GuardNativeRules @($obsolete.Name)
+}
+
+function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
+    $keepVpn = $Refresh -or $Repair
+    $writer = Enter-GuardNativeMutex $script:GuardFirewallMutexName
+    if (-not $writer) { throw 'Another firewall setup is in progress.' }
+    $session = $null
+    try {
+        $session = Enter-GuardNativeMutex $script:GuardSessionMutexName
+        if (-not $session -and -not $keepVpn) { throw 'A guarded session is already running.' }
         Assert-GuardNoDailyPolicy
         Assert-GuardProfiles
         $previous = Read-GuardNativeState
@@ -400,24 +521,31 @@ function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
         }
         $pin = if ($keepVpn) { [string]$previous.VpnGuid } else { '' }
         $context = Get-GuardNativeContext $pin -Setup -AllowVpnDown:$Refresh
-        if (@(Get-GuardNativeClientProcesses $context.Inventory).Count) {
-            if ($Refresh) { return (New-GuardResult 'Refresh deferred while Claude is running.') }
-            throw 'Close Claude before applying native firewall rules.'
-        }
-        if ($keepVpn) {
+        $previousRules = @(Get-GuardRules)
+        if ($keepVpn -and @($previous.Rules).Count -eq @($context.Rules).Count) {
+            $verified = $false
             try {
                 Assert-GuardNativeCoverage $previous $context
+                $verified = $true
+            } catch {
+                # Keep existing blocks in place until the replacement has passed verification.
+            }
+            if ($verified) {
+                if ($session) { Remove-GuardObsoleteNativeRules $previousRules @($previous.Rules) $context.Inventory }
                 $answer = New-GuardResult 'Saved rule coverage is already effective.'
                 $answer.Firewall = 'Effective blocks verified'
                 return $answer
-            } catch {
-                # The saved native scope stays active until the replacement has passed verification.
+            }
+        }
+        if (-not $keepVpn) {
+            $processInventory = Get-GuardInventoryWithRulePrograms $context.Inventory $previousRules
+            if (@(Get-GuardNativeClientProcesses $processInventory).Count) {
+                throw 'Close Claude before applying native firewall rules.'
             }
         }
         $generation = [guid]::NewGuid().ToString('N')
-        $previousRules = @(Get-GuardRules | Where-Object Name -cmatch '^ClaudeGuardNative-Block-[a-f0-9]{32}-[0-9]+$' | Select-Object -ExpandProperty Name)
         $reusable = @{}
-        foreach ($match in Get-GuardReusableRules $context.Rules $previousRules) {
+        foreach ($match in Get-GuardReusableRules $context.Rules @($previousRules | ForEach-Object Name)) {
             $reusable[$match.Key] = $match.Name
         }
         $selected = [Collections.Generic.List[string]]::new()
@@ -449,13 +577,15 @@ function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
                 New-NetFirewallRule @params | Out-Null
                 $selected.Add($name)
             }
-            Assert-GuardCoverage $context.Rules $selected.ToArray() -DuringRefresh
             $current = Get-GuardNativeContext ([string]$context.Vpn.InterfaceGuid) -Setup -AllowVpnDown:$Refresh
             if ((Get-GuardNativeFingerprint $current) -cne (Get-GuardNativeFingerprint $context)) {
                 throw 'The VPN, adapter inventory or Claude installation changed during setup.'
             }
-            if (@(Get-GuardNativeClientProcesses $current.Inventory).Count) {
-                throw 'A Claude session appeared during firewall setup.'
+            if (-not $keepVpn) {
+                $processInventory = Get-GuardInventoryWithRulePrograms $current.Inventory $previousRules
+                if (@(Get-GuardNativeClientProcesses $processInventory).Count) {
+                    throw 'A Claude session appeared during firewall setup.'
+                }
             }
             $state = [pscustomobject]@{
                 Version = 1
@@ -466,12 +596,15 @@ function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
                     [pscustomobject]@{ Guid = [string]$_.InterfaceGuid; Alias = $_.Name }
                 })
             }
+            Assert-GuardProfiles
+            Assert-GuardCoverage $current.Rules @($state.Rules) -DuringRefresh
             Save-GuardNativeState $state
             $committed = $true
         } finally {
             if (-not $committed) { Remove-GuardNativeRules $staged.ToArray() }
         }
-        Remove-GuardNativeRules @($previousRules | Where-Object { !$selected.Contains($_) })
+        # A monitor can still hold a snapshot of the earlier rule identities.
+        if ($session) { Remove-GuardObsoleteNativeRules $previousRules @($state.Rules) $current.Inventory }
         $current = Get-GuardNativeContext ([string]$state.VpnGuid) -Setup -AllowVpnDown:$Refresh
         Assert-GuardNativeCoverage $state $current
         if ($keepVpn) {
@@ -488,78 +621,262 @@ function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
         $answer.Message = 'Windows applied the scoped rules. Check the launch status again. ' + $answer.Message
         $answer
     } finally {
-        if ($owned) { $mutex.ReleaseMutex() }
-        $mutex.Dispose()
+        try {
+            if ($session) {
+                $session.ReleaseMutex()
+                $session.Dispose()
+            }
+        } finally {
+            $writer.ReleaseMutex()
+            $writer.Dispose()
+        }
     }
 }
 
 function Remove-GuardNativeProtection {
-    $null = Read-GuardNativeState
-    if (@(Get-GuardRunningProcesses (Get-GuardInventory)).Count) {
-        throw 'Close Claude before removing the native rules.'
+    $session = Enter-GuardNativeMutex $script:GuardSessionMutexName
+    if (-not $session) { throw 'A guarded session is already running.' }
+    try {
+        $null = Read-GuardNativeState
+        $rules = @(Get-GuardRules)
+        $processInventory = Get-GuardInventoryWithRulePrograms (Get-GuardInventory) $rules
+        if (@(Get-GuardRunningProcesses $processInventory).Count) {
+            throw 'Close Claude before removing the native rules.'
+        }
+        Remove-GuardNativeRules @($rules | ForEach-Object Name)
+        if (@(Get-GuardRules).Count) { throw 'Some native firewall rules could not be removed.' }
+        if ([IO.File]::Exists($script:GuardState)) { [IO.File]::Delete($script:GuardState) }
+        New-GuardResult 'Native firewall rules removed.'
+    } finally {
+        $session.ReleaseMutex()
+        $session.Dispose()
     }
-    $names = @(Get-GuardRules | Where-Object Name -cmatch '^ClaudeGuardNative-Block-[a-f0-9]{32}-[0-9]+$' | Select-Object -ExpandProperty Name)
-    Remove-GuardNativeRules $names
-    if (@(Get-GuardRules | Where-Object Name -cmatch '^ClaudeGuardNative-Block-[a-f0-9]{32}-[0-9]+$').Count) {
-        throw 'Some native firewall rules could not be removed.'
-    }
-    if ([IO.File]::Exists($script:GuardState)) { [IO.File]::Delete($script:GuardState) }
-    New-GuardResult 'Native firewall rules removed.'
 }
 
-function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Arguments) {
-    Assert-GuardNoDailyPolicy
-    $state = Read-GuardNativeState
-    if (-not $state) { throw 'The native firewall rules need to be set up before launch.' }
-    $context = Get-GuardNativeContext ([string]$state.VpnGuid) -Cli:$Cli
-    if (@(Get-GuardNativeClientProcesses $context.Inventory).Count) {
-        throw 'Close the existing Claude session before opening a guarded one.'
+function Confirm-GuardSessionExit($Policy, [string]$LocalIpv4) {
+    if (-not $Policy -or -not $Policy.Enabled) { return $null }
+    $probe = Invoke-GuardExitCheck $Policy $true $LocalIpv4
+    if (-not $probe) { throw (New-GuardExitFailure 'The configured exit policy could not be verified.' 'Configuration') }
+    if (-not $probe.PolicyAllowed) {
+        throw (New-GuardExitFailure ([string]$probe.Message) ([string]$probe.FailureStage) ([int]$probe.Attempts) -Mismatch:([bool]$probe.Ok))
     }
-    Assert-GuardProfiles
+    $probe
+}
+
+function Confirm-GuardSessionRoot($Client, [string]$OwnerSid) {
+    $process = Get-Process -Id $Client.Id -ErrorAction Stop
     try {
-        Assert-GuardNativeCoverage $state $context
-    } catch {
-        if (-not $state.OwnerSid) { throw }
-        $answer = New-GuardResult $_.Exception.Message
-        $answer.Ok = $false
-        $answer.CanRepair = $true
-        $answer.Firewall = 'Repair required'
-        return $answer
+        $identity = Get-GuardStartedProcessIdentity $process $Client.Path
+        if (-not $identity -or [math]::Abs($identity.Created - $Client.Created) -ge 10) {
+            throw 'The running Claude process changed during verification.'
+        }
+        if ([ClaudeGuardNative.ApplicationInterop]::ProcessOwner($process) -cne $OwnerSid -or $process.HasExited) {
+            throw 'The running Claude process does not belong to this Windows user.'
+        }
+        # Test access to stop this exact identity before agreeing to monitor it.
+        $handle = [ClaudeGuardNative.ApplicationInterop]::OpenMatchingProcess($identity.Id, $identity.Created)
+        if (-not $handle) { throw 'The running Claude process exited during verification.' }
+        $handle.Dispose()
+    } finally {
+        $process.Dispose()
     }
-    $exitPolicy = Get-GuardExitPolicy
-    $localIpv4 = Get-GuardAdapterIpv4 $context.Vpn
-    if ($exitPolicy -and $exitPolicy.Enabled) {
-        $preExit = Invoke-GuardExitCheck $exitPolicy $true $localIpv4
-        if ($preExit -and -not $preExit.PolicyAllowed) {
-            throw ([string]$preExit.Message)
+}
+
+function Update-GuardSessionScope($Scope, $Running, $Inventory, [string]$OwnerSid, $LaunchedIdentity, [switch]$Attach) {
+    $present = @{}
+    foreach ($client in $Running) { $present[$client.Id] = $client }
+    $addedRoot = $false
+    foreach ($client in @($Running | Sort-Object Created)) {
+        if (-not $client.Created -or -not $client.SessionId -or -not $client.Path) {
+            throw 'Windows could not identify the running Claude process.'
+        }
+        if ($Inventory.Programs -inotcontains $client.Path) {
+            throw 'A running Claude executable is outside the verified firewall program scope.'
+        }
+        $known = $Scope[$client.Id]
+        if ($known -and $known.Created -eq $client.Created -and $known.Path -ieq $client.Path) { continue }
+        if ($LaunchedIdentity -and $client.Id -eq $LaunchedIdentity.Id -and
+            $client.SessionId -eq $LaunchedIdentity.SessionId -and
+            [math]::Abs($client.Created - $LaunchedIdentity.Created) -lt 10) {
+            $Scope[$client.Id] = $client
+            continue
+        }
+        $parent = $Scope[$client.ParentId]
+        if (-not $parent -or $present[$client.ParentId].Created -ne $parent.Created -or
+            $client.Created + 9 -lt $parent.Created -or $client.SessionId -ne $parent.SessionId) {
+            $trustedRoots = @($Inventory.DesktopProcessPaths) + @($Inventory.CliProcessPaths) + @($Inventory.DesktopCodePaths)
+            if (-not $Attach -or $trustedRoots -inotcontains $client.Path -or -not (Test-GuardAnthropicSignature $client.Path)) {
+                throw 'A running Claude process could not be tied to a verified Desktop or native CLI process.'
+            }
+            Confirm-GuardSessionRoot $client $OwnerSid
+            $addedRoot = $true
+        }
+        $Scope[$client.Id] = $client
+    }
+    $addedRoot
+}
+
+function Test-GuardSessionProcessRunning($Identity) {
+    Initialize-GuardApplicationInterop
+    [ClaudeGuardNative.ApplicationInterop]::IsMatchingProcessRunning($Identity.Id, $Identity.Created)
+}
+
+function Assert-GuardSessionProcessesGone($Scope, $Inventory) {
+    foreach ($identity in $Scope.Values) {
+        if ($Inventory -and $Inventory.Programs -icontains $identity.Path) { continue }
+        if (Test-GuardSessionProcessRunning $identity) {
+            if ($Inventory) { throw 'A running Claude executable is outside the current firewall program scope.' }
+            throw 'Windows did not confirm that all guarded Claude processes stopped.'
         }
     }
-    $snapshot = Get-GuardNativeFingerprint $context -ForSession
+}
+
+function Stop-GuardSessionProcesses($Scope, $HandledRoot) {
+    $failures = @()
+    foreach ($identity in @($Scope.Values | Sort-Object Created)) {
+        if ($HandledRoot -and $identity.Id -eq $HandledRoot.Id -and
+            [math]::Abs($identity.Created - $HandledRoot.Created) -lt 10) { continue }
+        try {
+            if (Test-GuardSessionProcessRunning $identity) {
+                Stop-GuardRunningProcesses $null $null $identity
+                if (Test-GuardSessionProcessRunning $identity) {
+                    throw 'Windows did not confirm that a guarded Claude process stopped.'
+                }
+            }
+        } catch { $failures += $_.Exception.Message }
+    }
+    if ($failures.Count) { throw ($failures -join ' ') }
+}
+
+function Publish-GuardMonitoring($Context, $Running, $Probe, [bool]$Adopted) {
+    if (-not $OnMonitoringStarted) { return }
+    $answer = New-GuardResult 'Session monitoring is active.'
+    if ($Adopted) {
+        $answer.RefreshTaskState = $adoptionResult.RefreshTaskState
+        $answer.DesktopAutoStart = $adoptionResult.DesktopAutoStart
+    }
+    $answer.SessionMonitored = $true
+    $answer.AdoptedSession = $Adopted
+    $answer.RunningClaudeCount = @($Running).Count
+    $answer.Route = 'VPN route verified'
+    $answer.Firewall = 'Effective blocks verified'
+    $answer.Claude = 'Already running'
+    $answer.VpnName = [string]$Context.Vpn.Name
+    $answer.BlockedAdapterCount = @($Context.Adapters | Where-Object { $_.Ipv4Present -ne $false }).Count
+    $answer.ProtectedTargetCount = @($Context.Inventory.Programs).Count + @($Context.Inventory.Packages).Count
+    $answer.ExitStatus = if ($Probe) { 'Verified' } else { 'Disabled' }
+    if ($Probe) {
+        $answer.ExitIp = [string]$Probe.Ip
+        $answer.ExitMaskedIp = [string]$Probe.MaskedIp
+        $answer.ExitCountry = [string]$Probe.Country
+        $answer.ExitColo = [string]$Probe.Colo
+    }
+    $OnMonitoringStarted.Invoke([System.Management.Automation.PSObject]$answer)
+}
+
+function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Arguments, [switch]$Adopt) {
+    $startupLock = Enter-GuardNativeMutex $script:GuardFirewallMutexName
+    if (-not $startupLock) { throw 'A guarded session or firewall setup is already running.' }
     $started = $null
     $startedIdentity = $null
     $watcher = $null
+    $zoneStarted = $false
+    $failure = $null
+    $monitored = $false
+    $scope = @{}
+    $running = @()
+    $adoptionResult = if ($Adopt) { New-GuardResult }
     $exitCode = 0
     try {
-        Start-GuardSessionZone $Zone
-        $beforeLaunch = Get-GuardNativeContext ([string]$state.VpnGuid) -Cli:$Cli
-        Assert-GuardNativeCoverage $state $beforeLaunch
-        if ((Get-GuardNativeFingerprint $beforeLaunch -ForSession) -cne $snapshot) {
-            throw 'The verified VPN or Claude application inventory changed before launch.'
+        if ($Adopt) {
+            $adoptionResult.RefreshTaskState = Get-GuardRefreshTaskState
+            $adoptionResult.DesktopAutoStart = Test-GuardDesktopAutoStart
+        }
+        Assert-GuardNoDailyPolicy
+        $state = Read-GuardNativeState
+        if (-not $state) { throw 'The native firewall rules need to be set up first.' }
+        $ownerSid = if ($state.OwnerSid) { $state.OwnerSid } else { Get-GuardNativeOwner }
+        $context = Get-GuardNativeContext ([string]$state.VpnGuid) $adoptionResult -Cli:$Cli -CoverageOnly:$Adopt
+        $running = @(Get-GuardNativeClientProcesses $context.Inventory)
+        if (-not $Adopt -and $running.Count) {
+            throw 'Close the existing Claude session before opening a guarded one.'
+        }
+        if ($Adopt -and -not $running.Count) { return (Get-GuardNativeStatus) }
+        Assert-GuardProfiles
+        try {
+            Assert-GuardNativeCoverage $state $context
+        } catch {
+            if ($Adopt) {
+                $adoptionResult.CanRepair = [bool]$state.OwnerSid
+                $adoptionResult.Firewall = if ($adoptionResult.CanRepair) { 'Repair required' } else { 'Unverified' }
+                throw
+            }
+            if (-not $state.OwnerSid) { throw }
+            $answer = New-GuardResult $_.Exception.Message
+            $answer.Ok = $false
+            $answer.CanRepair = $true
+            $answer.Firewall = 'Repair required'
+            return $answer
+        }
+        if ($Adopt) {
+            if (-not $state.OwnerSid) { throw 'The saved firewall policy does not identify its Windows user.' }
+            $adoptionResult.Firewall = 'Effective blocks verified'
+            $null = Update-GuardSessionScope $scope $running $context.Inventory $ownerSid -Attach
         }
         $watcher = New-GuardNetworkWatcher
-        if ($Cli) {
-            $started = Start-GuardNativeCli $context.Desktop.Path $Arguments
-        } elseif ($context.Desktop.AppId) {
-            $id = Start-GuardWindowsApplication $context.Desktop.AppId ''
-            $started = Get-Process -Id $id -ErrorAction Stop
-        } else {
-            $started = Start-Process -FilePath $context.Desktop.Path -PassThru -ErrorAction Stop
+        $exitPolicy = Get-GuardExitPolicy
+        $localIpv4 = if ($exitPolicy -and $exitPolicy.Enabled) { Get-GuardAdapterIpv4 $context.Vpn }
+        $probe = Confirm-GuardSessionExit $exitPolicy $localIpv4
+        if (-not $Adopt) {
+            $zoneCheck = Get-GuardStartupTimeZone $probe
+            if ($zoneCheck.TimeZoneStatus -eq 'Unknown') { throw (New-GuardTimeZoneFailure $zoneCheck) }
+            $requestedZone = if ($Zone -ieq 'Auto') { $zoneCheck.ExitTimeZone } else { $Zone }
+            if ($requestedZone -and $requestedZone -cne $zoneCheck.ExitTimeZone) {
+                throw (New-GuardTimeZoneFailure $zoneCheck "The selected session time zone must be '$($zoneCheck.ExitTimeZone)' to match this exit.")
+            }
+            if (-not $requestedZone -and $zoneCheck.TimeZoneStatus -ne 'Matched') {
+                throw (New-GuardTimeZoneFailure $zoneCheck)
+            }
+            $zoneStarted = $true
+            Start-GuardSessionZone $requestedZone
         }
-        if (-not $started) { throw 'Windows did not start the guarded process.' }
-        $startedIdentity = Get-GuardStartedProcessIdentity $started $context.Desktop.Path
+        $beforeSession = Get-GuardNativeContext ([string]$state.VpnGuid) -Cli:$Cli -CoverageOnly:$Adopt
+        Assert-GuardNativeCoverage $state $beforeSession
+        if ($exitPolicy -and $exitPolicy.Enabled -and (Get-GuardAdapterIpv4 $beforeSession.Vpn) -ne $localIpv4) {
+            throw (New-GuardExitFailure 'The verified VPN IPv4 address changed during the exit check.' 'Bind' ([int]$probe.Attempts))
+        }
+        $running = @(Get-GuardNativeClientProcesses $beforeSession.Inventory)
+        if ($Adopt) {
+            if (-not $running.Count) { return (Get-GuardNativeStatus) }
+            $null = Update-GuardSessionScope $scope $running $beforeSession.Inventory $ownerSid
+        } else {
+            if ($running.Count) { throw 'Claude opened while Guard was verifying the session.' }
+            if ((Get-GuardNativeFingerprint $beforeSession -ForSession) -cne (Get-GuardNativeFingerprint $context -ForSession)) {
+                throw 'The verified VPN or Claude application inventory changed before launch.'
+            }
+            $zoneCheck = Get-GuardStartupTimeZone $probe
+            if ($zoneCheck.TimeZoneStatus -ne 'Matched') { throw (New-GuardTimeZoneFailure $zoneCheck) }
+            if ($Cli) {
+                $started = Start-GuardNativeCli $context.Desktop.Path $Arguments
+            } elseif ($context.Desktop.AppId) {
+                $id = Start-GuardWindowsApplication $context.Desktop.AppId ''
+                $started = Get-Process -Id $id -ErrorAction Stop
+            } else {
+                $started = Start-Process -FilePath $context.Desktop.Path -PassThru -ErrorAction Stop
+            }
+            if (-not $started) { throw 'Windows did not start the guarded process.' }
+            $startedIdentity = Get-GuardStartedProcessIdentity $started $context.Desktop.Path
+        }
+        $context = $beforeSession
+        $startupLock.ReleaseMutex()
+        $startupLock.Dispose()
+        $startupLock = $null
+
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $inventoryClock = [Diagnostics.Stopwatch]::StartNew()
         $exitClock = [Diagnostics.Stopwatch]::StartNew()
+        $inventoryRefreshSec = if ($script:GuardInventoryRefreshSeconds -gt 0) { [int]$script:GuardInventoryRefreshSeconds } else { 10 }
+        $rules = @($state.Rules) -join '|'
         $seen = $false
         $wokeByEvent = $false
         do {
@@ -567,48 +884,119 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 $exitCode = $started.ExitCode
                 break
             }
-            $running = @(Get-GuardNativeClientProcesses $context.Inventory)
+            $running = @(Get-GuardNativeClientProcesses $context.Inventory -DetectNewWorkers)
             if ($running.Count) { $seen = $true }
-            if (-not $running.Count -and $started.HasExited -and $seen) { break }
+            if (-not $running.Count -and ($Adopt -or ($started.HasExited -and $seen))) {
+                # A formerly covered path might have disappeared from discovery, while its process is still open.
+                if (-not $Cli) { Assert-GuardSessionProcessesGone $scope }
+                break
+            }
             if (-not $seen -and $clock.Elapsed.TotalSeconds -gt 15) {
                 throw 'The Claude process could not be confirmed after startup.'
             }
             Assert-GuardNoDailyPolicy
-            $inventoryRefreshSec = if ($script:GuardInventoryRefreshSeconds -gt 0) { [int]$script:GuardInventoryRefreshSeconds } else { 10 }
-            $needFullInventory = $wokeByEvent -or ($inventoryClock.Elapsed.TotalSeconds -ge $inventoryRefreshSec)
+            $currentState = Read-GuardNativeState
+            if (-not $currentState -or $currentState.OwnerSid -cne $state.OwnerSid -or
+                [guid]$currentState.VpnGuid -ne [guid]$state.VpnGuid) {
+                throw 'The saved firewall policy changed its Windows user or pinned VPN during this session.'
+            }
+            $currentRules = @($currentState.Rules) -join '|'
+            $needFullInventory = $wokeByEvent -or $currentRules -cne $rules -or
+                ($inventoryClock.Elapsed.TotalSeconds -ge $inventoryRefreshSec) -or
+                @($running | Where-Object { $_.Path -and $context.Inventory.Programs -inotcontains $_.Path }).Count
+            $cached = if (-not $needFullInventory) { $context.Inventory }
+            $current = Get-GuardNativeContext ([string]$state.VpnGuid) -CachedInventory $cached -CoverageOnly
+            Assert-GuardNativeCoverage $currentState $current
+            $rules = $currentRules
             if ($needFullInventory) {
-                $current = Get-GuardNativeContext ([string]$state.VpnGuid) -Cli:$Cli
                 $inventoryClock.Restart()
-            } else {
-                $current = Get-GuardNativeContext ([string]$state.VpnGuid) -Cli:$Cli -CachedInventory $context.Inventory
-            }
-            Assert-GuardNativeCoverage $state $current
-            if ((Get-GuardNativeFingerprint $current -ForSession) -cne $snapshot) {
-                throw 'The verified VPN or Claude application inventory changed during this session.'
-            }
-            if ($exitPolicy -and $exitPolicy.Enabled) {
-                $interval = if ($exitPolicy.MonitorIntervalSeconds -ge 15) { [int]$exitPolicy.MonitorIntervalSeconds } else { 45 }
-                if ($wokeByEvent -or ($exitClock.Elapsed.TotalSeconds -ge $interval)) {
-                    $sessionExit = Invoke-GuardExitCheck $exitPolicy $true $localIpv4
-                    $exitClock.Restart()
-                    if ($sessionExit -and -not $sessionExit.PolicyAllowed) {
-                        throw ('Exit verification failed during this session. ' + [string]$sessionExit.Message)
-                    }
+                $running = @(Get-GuardNativeClientProcesses $current.Inventory -DetectNewWorkers)
+                if (-not $Cli) { Assert-GuardSessionProcessesGone $scope -Inventory $current.Inventory }
+                if ($started -and -not $started.HasExited -and $current.Inventory.Programs -inotcontains $beforeSession.Desktop.Path) {
+                    throw 'The running Claude executable is outside the current firewall program scope.'
                 }
             }
+            if (@($running | Where-Object { $_.Path -and $current.Inventory.Programs -inotcontains $_.Path }).Count) {
+                throw 'A running Claude executable is outside the current firewall program scope.'
+            }
+            $addedRoot = $false
+            if (-not $Cli) {
+                $updatedScope = $scope.Clone()
+                $addedRoot = Update-GuardSessionScope $updatedScope $running $current.Inventory $ownerSid $startedIdentity -Attach
+                $scope = $updatedScope
+            }
+            $currentPolicy = Get-GuardExitPolicy
+            $policyChanged = (ConvertTo-Json -InputObject $currentPolicy -Compress) -cne (ConvertTo-Json -InputObject $exitPolicy -Compress)
+            $exitChecked = $false
+            if ($currentPolicy -and $currentPolicy.Enabled) {
+                $interval = if ($currentPolicy.MonitorIntervalSeconds -ge 15) { [int]$currentPolicy.MonitorIntervalSeconds } else { 45 }
+                $currentIpv4 = Get-GuardAdapterIpv4 $current.Vpn
+                if ($policyChanged -or $wokeByEvent -or $addedRoot -or $currentIpv4 -ne $localIpv4 -or $exitClock.Elapsed.TotalSeconds -ge $interval) {
+                    try { $probe = Confirm-GuardSessionExit $currentPolicy $currentIpv4 }
+                    catch { throw (Add-GuardFailureContext ('Exit verification failed during this session. ' + $_.Exception.Message) $_.Exception) }
+                    $exitClock.Restart()
+                    $localIpv4 = $currentIpv4
+                    $exitChecked = $true
+                }
+            } else { $probe = $null }
+            $exitPolicy = $currentPolicy
+            if ($running.Count -and (-not $monitored -or $needFullInventory -or $exitChecked -or $policyChanged -or $addedRoot)) {
+                $monitored = $true
+                Publish-GuardMonitoring $current $running $probe $Adopt
+            }
+            $context = $current
             $wokeByEvent = Wait-GuardMonitorTick $watcher 1000
         } while ($true)
     } catch {
+        $cause = $_.Exception
+        $reason = $cause.Message
+        $stopFailures = @()
+        $handledRoot = $null
         if ($started) {
-            try { Stop-GuardRunningProcesses $context.Inventory $started $startedIdentity }
-            catch { throw ('Protection verification failed and Claude may still be open. ' + $_.Exception.Message) }
+            try {
+                Stop-GuardRunningProcesses $context.Inventory $started $startedIdentity
+                if (-not $startedIdentity -or (Test-GuardSessionProcessRunning $startedIdentity)) {
+                    throw 'Windows did not confirm that the started Claude process tree stopped.'
+                }
+                $handledRoot = $startedIdentity
+            } catch { $stopFailures += $_.Exception.Message }
         }
-        throw
+        if (-not $Cli -and $monitored) {
+            try { Stop-GuardSessionProcesses $scope $handledRoot }
+            catch { $stopFailures += $_.Exception.Message }
+        }
+        $shutdown = 'NotAttempted'
+        if ($stopFailures.Count) {
+            $shutdown = 'Unconfirmed'
+            $reason += ' Protection verification failed and Claude may still be open. ' + ($stopFailures -join ' ')
+        } elseif ($started -or (-not $Cli -and $monitored)) {
+            $shutdown = 'Confirmed'
+        }
+        $failure = Add-GuardFailureContext $reason $cause
+        $failure.Data['ShutdownStatus'] = $shutdown
+        if (-not $Adopt) { throw $failure }
+        $answer = if ($monitored) { New-GuardResult $reason } else { $adoptionResult }
+        $answer.Ok = $false
+        $answer.Message = $reason
+        Set-GuardFailureDetails $answer $failure
+        $answer.AdoptedSession = $monitored
+        $answer.Claude = 'Already running'
+        $answer.RunningClaudeCount = @($running).Count
+        return $answer
     } finally {
+        if ($startupLock) {
+            $startupLock.ReleaseMutex()
+            $startupLock.Dispose()
+        }
         try {
             if ($watcher) { $watcher.Dispose() }
         } finally {
-            try { Restore-GuardSessionZone }
+            try { if ($zoneStarted) { Restore-GuardSessionZone } }
+            catch {
+                if (-not $failure) { throw }
+                $message = $failure.Message + ' Windows time zone recovery failed. ' + $_.Exception.Message
+                throw (Add-GuardFailureContext $message $failure)
+            }
             finally { if ($started) { $started.Dispose() } }
         }
     }
@@ -675,6 +1063,7 @@ try {
         'Repair' { Set-GuardNativeProtection -Repair }
         'Launch' { Invoke-GuardNativeDesktop -Zone $TimeZoneId }
         'LaunchCli' { Invoke-GuardNativeDesktop -Cli -Zone $TimeZoneId -Arguments $CliArguments }
+        'Adopt' { Invoke-GuardNativeDesktop -Adopt }
         'Refresh' { Set-GuardNativeProtection -Refresh }
         'RemoveRules' { Remove-GuardNativeProtection }
         'StopClaude' { Stop-GuardClaudeSessions }
@@ -683,5 +1072,6 @@ try {
     $answer = New-GuardResult $_.Exception.Message
     $answer.Ok = $false
     $answer.Firewall = 'Unverified'
+    Set-GuardFailureDetails $answer $_.Exception
     $answer
 }

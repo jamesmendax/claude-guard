@@ -28,6 +28,17 @@ function Initialize-GuardApplicationInterop {
         private static extern uint GetFinalPathNameByHandle(
             Microsoft.Win32.SafeHandles.SafeFileHandle file, System.Text.StringBuilder path, uint capacity, uint flags);
 
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern uint GetDriveType(string root);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern uint QueryDosDevice(string name, System.Text.StringBuilder target, int capacity);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle file, uint code,
+            System.IntPtr input, uint inputSize, [System.Runtime.InteropServices.Out] byte[] output,
+            uint outputSize, out uint size, System.IntPtr overlapped);
+
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, out FileIdentity identity);
 
@@ -49,6 +60,12 @@ function Initialize-GuardApplicationInterop {
 
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetProcessTimes(System.IntPtr process, out long created, out long exited, out long kernel, out long user);
+
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(System.IntPtr process, uint access, out System.IntPtr token);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(System.IntPtr handle);
 
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool TerminateProcess(Microsoft.Win32.SafeHandles.SafeWaitHandle process, uint status);
@@ -85,6 +102,38 @@ function Initialize-GuardApplicationInterop {
             }
         }
 
+        public static bool IsDirectFixedDrive(string root)
+        {
+            const uint DriveFixed = 3;
+            var target = new System.Text.StringBuilder(32768);
+            return QueryDosDevice(root.Substring(0, 2), target, target.Capacity) != 0 &&
+                target.ToString().StartsWith(@"\Device\", System.StringComparison.OrdinalIgnoreCase) &&
+                GetDriveType(root) == DriveFixed;
+        }
+
+        public static string JunctionTarget(string path)
+        {
+            const uint OpenReparsePointAndDirectory = 0x02200000;
+            const uint GetReparsePoint = 0x000900A8;
+            const uint MountPointTag = 0xA0000003;
+            using (var handle = CreateFile(path, 0x80, 7, System.IntPtr.Zero, 3, OpenReparsePointAndDirectory, System.IntPtr.Zero))
+            {
+                var data = new byte[16384];
+                uint size;
+                if (handle.IsInvalid || !DeviceIoControl(handle, GetReparsePoint, System.IntPtr.Zero, 0,
+                    data, (uint)data.Length, out size, System.IntPtr.Zero))
+                    throw new System.ComponentModel.Win32Exception();
+                if (size < 16 || System.BitConverter.ToUInt32(data, 0) != MountPointTag) return null;
+
+                // Read the substitute name Windows uses for traversal. The display name can differ.
+                int start = 16 + System.BitConverter.ToUInt16(data, 8);
+                int length = System.BitConverter.ToUInt16(data, 10);
+                if ((start & 1) != 0 || (length & 1) != 0 || start + length > size) return null;
+                string target = System.Text.Encoding.Unicode.GetString(data, start, length);
+                return target.StartsWith(@"\??\", System.StringComparison.Ordinal) ? target.Substring(4) : null;
+            }
+        }
+
         public static string FileRevision(string path)
         {
             using (var handle = OpenPath(path))
@@ -109,7 +158,7 @@ function Initialize-GuardApplicationInterop {
             finally { FreeSid(sid); }
         }
 
-        public static string ProcessPath(System.IntPtr process)
+        private static string ProcessPath(System.IntPtr process)
         {
             var path = new System.Text.StringBuilder(32768);
             int length = path.Capacity;
@@ -122,7 +171,12 @@ function Initialize-GuardApplicationInterop {
                 return handle.IsInvalid ? null : ProcessPath(handle.DangerousGetHandle());
         }
 
-        public static long ProcessCreation(System.IntPtr process)
+        public static string ProcessPath(System.Diagnostics.Process process)
+        {
+            return ProcessPath(process.Handle);
+        }
+
+        private static long ProcessCreation(System.IntPtr process)
         {
             long created, exited, kernel, user;
             if (!GetProcessTimes(process, out created, out exited, out kernel, out user))
@@ -130,9 +184,32 @@ function Initialize-GuardApplicationInterop {
             return created;
         }
 
+        public static long ProcessCreation(System.Diagnostics.Process process)
+        {
+            return ProcessCreation(process.Handle);
+        }
+
+        public static string ProcessOwner(System.Diagnostics.Process process)
+        {
+            System.IntPtr token;
+            if (!OpenProcessToken(process.Handle, 0x0008, out token)) // TOKEN_QUERY
+                throw new System.ComponentModel.Win32Exception();
+            try
+            {
+                using (var identity = new System.Security.Principal.WindowsIdentity(token))
+                    return identity.User.Value;
+            }
+            finally { CloseHandle(token); }
+        }
+
         public static Microsoft.Win32.SafeHandles.SafeWaitHandle OpenMatchingProcess(int id, long creation)
         {
-            var handle = OpenProcess(QueryProcess | Terminate | Synchronize, false, id);
+            return OpenMatchingProcess(id, creation, QueryProcess | Terminate | Synchronize);
+        }
+
+        private static Microsoft.Win32.SafeHandles.SafeWaitHandle OpenMatchingProcess(int id, long creation, uint access)
+        {
+            var handle = OpenProcess(access, false, id);
             try
             {
                 if (handle.IsInvalid)
@@ -150,12 +227,31 @@ function Initialize-GuardApplicationInterop {
             finally { if (handle != null) handle.Dispose(); }
         }
 
+        private static bool IsProcessRunning(Microsoft.Win32.SafeHandles.SafeWaitHandle handle, uint timeout)
+        {
+            uint state = WaitForSingleObject(handle, timeout);
+            if (state == 0) return false;
+            if (state == 258) return true;
+            throw new System.ComponentModel.Win32Exception();
+        }
+
+        public static bool IsMatchingProcessRunning(int id, long creation)
+        {
+            using (var handle = OpenMatchingProcess(id, creation, QueryProcess | Synchronize))
+                return handle != null && IsProcessRunning(handle, 0);
+        }
+
         public static void StopProcess(Microsoft.Win32.SafeHandles.SafeWaitHandle handle)
         {
-            if (WaitForSingleObject(handle, 0) == 0) return;
-            if (!TerminateProcess(handle, 1) && WaitForSingleObject(handle, 0) != 0)
-                throw new System.ComponentModel.Win32Exception();
-            if (WaitForSingleObject(handle, 2000) != 0)
+            if (!IsProcessRunning(handle, 0)) return;
+            if (!TerminateProcess(handle, 1))
+            {
+                int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                if (IsProcessRunning(handle, 0))
+                    throw new System.ComponentModel.Win32Exception(error);
+                return;
+            }
+            if (IsProcessRunning(handle, 2000))
                 throw new System.InvalidOperationException("Windows did not confirm that a guarded process stopped.");
         }
 '@
@@ -218,26 +314,65 @@ function Add-GuardInstallInventory([string]$Root, $Programs, $Roots) {
     }
 }
 
-function Get-GuardDesktopCodeExecutables([string]$LocalAppData, [string]$PackageFamily) {
-    # Store Desktop stages its Code worker outside the package installation root.
-    $relativeRoot = Join-Path 'Claude-Data' (Join-Path $PackageFamily 'claude-code')
-    $root = $LocalAppData
-    foreach ($part in @('Claude-Data', $PackageFamily, 'claude-code')) {
-        $root = Join-Path $root $part
-        try { $folder = Get-Item -LiteralPath $root -Force -ErrorAction Stop }
-        catch [System.Management.Automation.ItemNotFoundException] { return }
-        if (!$folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw 'A Claude Desktop Code directory is not an ordinary folder.'
+function Get-GuardDesktopCodeJunctionTarget([string]$Path) {
+    $target = [ClaudeGuardNative.ApplicationInterop]::JunctionTarget($Path)
+    if ($target) { $target = $target.TrimEnd('\') }
+    if ($target -notmatch '^[A-Za-z]:\\[^:/<>|?*"\x00-\x1f]+$' -or [IO.Path]::GetFullPath($target) -ine $target) {
+        throw 'The Claude Desktop Code junction must point directly to a folder on a local fixed drive.'
+    }
+    $drive = [IO.Path]::GetPathRoot($target)
+    if (-not [ClaudeGuardNative.ApplicationInterop]::IsDirectFixedDrive($drive)) {
+        throw 'The Claude Desktop Code junction must point directly to a folder on a local fixed drive.'
+    }
+
+    # Inspect each component before following it. A local drive letter can still lead to another redirect.
+    $directory = $drive
+    foreach ($part in $target.Substring($drive.Length).Split('\')) {
+        $directory = [IO.Path]::Combine($directory, $part)
+        $attributes = [IO.File]::GetAttributes($directory)
+        if (!($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'The Claude Desktop Code junction target contains a redirected or invalid directory.'
         }
     }
-
-    $canonicalRoot = [ClaudeGuardNative.ApplicationInterop]::FinalPath($root)
-    $canonicalLocal = [ClaudeGuardNative.ApplicationInterop]::FinalPath($LocalAppData)
-    if ($canonicalRoot -ine (Join-Path $canonicalLocal $relativeRoot)) {
-        throw 'The Claude Desktop Code directory resolved outside its expected location.'
+    if ([ClaudeGuardNative.ApplicationInterop]::FinalPath($target) -ine $target) {
+        throw 'The Claude Desktop Code junction target resolved outside its expected location.'
     }
+    $target
+}
 
-    foreach ($version in Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction Stop) {
+function Get-GuardDesktopCodeRoot([string]$LocalAppData, [string]$PackageFamily) {
+    # Each known component has a fixed meaning under the registered package's data layout.
+    try { $null = Get-Item -LiteralPath $LocalAppData -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    $alias = $LocalAppData
+    $canonical = [ClaudeGuardNative.ApplicationInterop]::FinalPath($LocalAppData)
+    $relocated = $false
+
+    foreach ($part in @('Claude-Data', $PackageFamily, 'claude-code')) {
+        $alias = Join-Path $alias $part
+        $directory = Join-Path $canonical $part
+        try { $attributes = [IO.File]::GetAttributes($directory) }
+        catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return }
+        if (!($attributes -band [IO.FileAttributes]::Directory)) { throw 'A Claude Desktop Code data path is not a directory.' }
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ($relocated) { throw 'The Claude Desktop Code data path contains more than one redirection.' }
+            $canonical = Get-GuardDesktopCodeJunctionTarget $directory
+            $relocated = $true
+        } else {
+            if ([ClaudeGuardNative.ApplicationInterop]::FinalPath($directory) -ine $directory) {
+                throw 'The Claude Desktop Code directory resolved outside its expected location.'
+            }
+            $canonical = $directory
+        }
+    }
+    [pscustomobject]@{ Alias = $alias; Canonical = $canonical }
+}
+
+function Get-GuardDesktopCodeExecutables([string]$LocalAppData, [string]$PackageFamily, $CodeRoots) {
+    $root = Get-GuardDesktopCodeRoot $LocalAppData $PackageFamily
+    if (!$root) { return }
+    $programs = [Collections.Generic.List[string]]::new()
+    foreach ($version in Get-ChildItem -LiteralPath $root.Canonical -Directory -Force -ErrorAction Stop) {
         if ($version.Name -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$') { continue }
         if ($version.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw 'A Claude Desktop Code version directory is a reparse point.'
@@ -253,16 +388,27 @@ function Get-GuardDesktopCodeExecutables([string]$LocalAppData, [string]$Package
             if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 throw 'The Claude Desktop Code executable path is not an ordinary file.'
             }
-            $resolved = [ClaudeGuardNative.ApplicationInterop]::FinalPath($path)
-            $expected = Join-Path $canonicalRoot (Join-Path $version.Name (Join-Path $revision.Name 'claude.exe'))
-            if ($resolved -ine $expected -or -not (Test-GuardAnthropicSignature $path) -or
-                [ClaudeGuardNative.ApplicationInterop]::FinalPath($path) -ine $resolved) {
+            $relative = Join-Path $version.Name (Join-Path $revision.Name 'claude.exe')
+            $expected = Join-Path $root.Canonical $relative
+            if ([ClaudeGuardNative.ApplicationInterop]::FinalPath($path) -ine $expected -or
+                -not (Test-GuardAnthropicSignature $path) -or
+                [ClaudeGuardNative.ApplicationInterop]::FinalPath($path) -ine $expected) {
                 throw 'The Claude Desktop Code executable could not be verified at its expected path.'
             }
-            $path
-            if ($resolved -ine $path) { $resolved }
+            $alias = Join-Path $root.Alias $relative
+            $programs.Add($alias)
+            if ($expected -ine $alias) { $programs.Add($expected) }
         }
     }
+    $current = Get-GuardDesktopCodeRoot $LocalAppData $PackageFamily
+    if (!$current -or $current.Canonical -ine $root.Canonical) {
+        throw 'The Claude Desktop Code directory changed during verification.'
+    }
+    if ($null -ne $CodeRoots) {
+        $null = $CodeRoots.Add($root.Alias)
+        $null = $CodeRoots.Add($root.Canonical)
+    }
+    $programs
 }
 
 function Get-GuardRegisteredCoworkServices {
@@ -286,6 +432,9 @@ function Get-GuardInventory {
     $programs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $roots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $desktopPaths = [Collections.Generic.List[string]]::new()
+    $desktopProcessPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $desktopCodePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $desktopCodeRoots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $packages = [Collections.Generic.List[object]]::new()
     $local = [Environment]::GetFolderPath('LocalApplicationData')
     $families = @('AnthropicPBC.Claude_fnn82j28hfe8t', 'Claude_pzs8sxrjxfjjc')
@@ -295,8 +444,9 @@ function Get-GuardInventory {
         }
         $root = [IO.Path]::GetFullPath($package.InstallLocation).TrimEnd('\')
         Add-GuardInstallInventory $root $programs $roots
-        foreach ($path in Get-GuardDesktopCodeExecutables $local $package.PackageFamilyName) {
+        foreach ($path in Get-GuardDesktopCodeExecutables $local $package.PackageFamilyName $desktopCodeRoots) {
             $null = $programs.Add($path)
+            $null = $desktopCodePaths.Add($path)
         }
         $packages.Add([pscustomobject]@{
             Family = $package.PackageFamilyName
@@ -334,12 +484,27 @@ function Get-GuardInventory {
         }
     }
 
+    foreach ($path in $desktopPaths) {
+        $resolved = [ClaudeGuardNative.ApplicationInterop]::FinalPath($path)
+        if (!$programs.Contains($resolved) -or -not (Test-GuardAnthropicSignature $resolved)) { continue }
+        if ([ClaudeGuardNative.ApplicationInterop]::FinalPath($path) -ine $resolved) {
+            throw 'The Claude Desktop executable changed its path during verification.'
+        }
+        $null = $desktopProcessPaths.Add($path)
+        $null = $desktopProcessPaths.Add($resolved)
+    }
+
     $cliPath = $null
+    $cliProcessPaths = @()
     $command = Get-Command -Name 'claude.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($command -and (Test-GuardAnthropicSignature $command.Path)) {
-        $cliPath = [ClaudeGuardNative.ApplicationInterop]::FinalPath($command.Path)
-        $null = $programs.Add($command.Path)
-        $null = $programs.Add($cliPath)
+        $resolved = [ClaudeGuardNative.ApplicationInterop]::FinalPath($command.Path)
+        if ($resolved -ieq $command.Path -or (Test-GuardAnthropicSignature $resolved)) {
+            $cliPath = $resolved
+            $cliProcessPaths = @($command.Path, $cliPath | Sort-Object -Unique)
+            $null = $programs.Add($command.Path)
+            $null = $programs.Add($cliPath)
+        }
     }
     $services = @(Get-GuardRegisteredCoworkServices)
     foreach ($service in $services) {
@@ -349,7 +514,11 @@ function Get-GuardInventory {
     [pscustomobject]@{
         Programs = @($programs | Sort-Object)
         DesktopPaths = $desktopPaths.ToArray()
+        DesktopProcessPaths = @($desktopProcessPaths | Sort-Object)
+        DesktopCodePaths = @($desktopCodePaths | Sort-Object)
+        DesktopCodeRoots = @($desktopCodeRoots | Sort-Object)
         CliPath = $cliPath
+        CliProcessPaths = $cliProcessPaths
         Packages = $packages.ToArray()
         InstallationRoots = @($roots | Sort-Object)
         Services = $services
@@ -360,7 +529,7 @@ function Get-GuardProcessTable {
     Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,SessionId,CreationDate,ExecutablePath -ErrorAction Stop
 }
 
-function Get-GuardRunningProcesses($Inventory) {
+function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers) {
     Initialize-GuardApplicationInterop
     $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -387,12 +556,25 @@ function Get-GuardRunningProcesses($Inventory) {
                 if (Test-GuardPathWithin $path $root) { $protected = $true; break }
             }
         }
+        if ($path -and -not $protected -and $DetectNewWorkers -and $process.Name -ieq 'claude.exe') {
+            foreach ($root in $Inventory.DesktopCodeRoots) {
+                $prefix = $root.TrimEnd('\') + '\'
+                if ($path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
+                    $path.Substring($prefix.Length) -match '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\\[0-9a-f]{12,64}\\claude\.exe$') {
+                    # A discovery hint triggers a fresh inventory and firewall check before the process can be trusted.
+                    $protected = $true
+                    break
+                }
+            }
+        }
         if (!$path -and $process.Name -iin @('claude.exe','cowork-svc.exe') -and $names.Contains($process.Name)) {
             throw 'Windows could not verify the path of a running Claude process.'
         }
         if ($protected) {
             [pscustomobject]@{
                 Id = [int]$process.ProcessId
+                ParentId = [int]$process.ParentProcessId
+                Created = if ($process.CreationDate) { ([datetime]$process.CreationDate).ToFileTimeUtc() } else { 0L }
                 ProcessName = [IO.Path]::GetFileNameWithoutExtension($process.Name)
                 SessionId = [int]$process.SessionId
                 Path = $path
@@ -405,9 +587,8 @@ function Get-GuardStartedProcessIdentity([Diagnostics.Process]$Process, [string]
     Initialize-GuardApplicationInterop
     try {
         # Keeping this Process object alive also keeps its handle pinned until the session ends.
-        $handle = $Process.Handle
-        $created = [ClaudeGuardNative.ApplicationInterop]::ProcessCreation($handle)
-        $path = [ClaudeGuardNative.ApplicationInterop]::ProcessPath($handle)
+        $created = [ClaudeGuardNative.ApplicationInterop]::ProcessCreation($Process)
+        $path = [ClaudeGuardNative.ApplicationInterop]::ProcessPath($Process)
     } catch {
         if ($Process.HasExited) { return $null }
         throw
@@ -428,7 +609,12 @@ function Get-GuardStartedProcessIdentity([Diagnostics.Process]$Process, [string]
 
 function Stop-GuardRunningProcesses($Inventory, [Diagnostics.Process]$StartedProcess, $Identity) {
     if (!$Identity) {
-        $startedPath = [ClaudeGuardNative.ApplicationInterop]::ProcessPath($StartedProcess.Handle)
+        if ($StartedProcess.HasExited) { return }
+        try { $startedPath = [ClaudeGuardNative.ApplicationInterop]::ProcessPath($StartedProcess) }
+        catch {
+            if ($StartedProcess.HasExited) { return }
+            throw
+        }
         if (!$startedPath -and $StartedProcess.HasExited) { return }
         if ($Inventory.Programs -inotcontains $startedPath -or -not (Test-GuardAnthropicSignature $startedPath)) {
             throw 'The guarded process identity is unavailable.'
@@ -437,15 +623,15 @@ function Stop-GuardRunningProcesses($Inventory, [Diagnostics.Process]$StartedPro
         if (!$Identity) { return }
     }
     $verified = [Collections.Generic.Dictionary[int,long]]::new()
-    $verified.Add($Identity.Id, $Identity.Created)
     $handles = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeWaitHandle]]::new()
     $watch = [Diagnostics.Stopwatch]::StartNew()
     try {
         $root = [ClaudeGuardNative.ApplicationInterop]::OpenMatchingProcess($Identity.Id, $Identity.Created)
-        if ($root) {
-            $handles.Add($root)
-            [ClaudeGuardNative.ApplicationInterop]::StopProcess($root)
-        }
+        if (!$root) { return }
+        # Keep the original process object alive while matching descendants by parent PID.
+        $handles.Add($root)
+        $verified.Add($Identity.Id, $Identity.Created)
+        [ClaudeGuardNative.ApplicationInterop]::StopProcess($root)
         do {
             $found = 0
             $rows = Get-GuardProcessTable | Where-Object {

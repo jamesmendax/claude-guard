@@ -1,4 +1,8 @@
 # A timezone change is a choice for an individual guarded session.
+function Get-GuardExitWindowsTimeZone($Probe) {
+    if ($Probe.Ok -and $Probe.PolicyAllowed -and [string]$Probe.Country -ceq 'JP') { 'Tokyo Standard Time' }
+}
+
 function Get-GuardSessionZone {
     $tool = Join-Path ([Environment]::SystemDirectory) 'tzutil.exe'
     $value = (& $tool /g | Out-String).Trim()

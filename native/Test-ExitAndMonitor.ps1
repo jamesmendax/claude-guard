@@ -34,19 +34,20 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
 }
 
 $buildDir = Join-Path $PSScriptRoot '.build'
-$consoleExe = Join-Path $buildDir 'ClaudeGuardNativeConsole-2.0.3-x64.exe'
+$consoleExe = Join-Path $buildDir 'ClaudeGuardNativeConsole-2.0.5-x64.exe'
 if (-not (Test-Path -LiteralPath $consoleExe -PathType Leaf)) {
     throw "Build Native Guard first with ./native/Build-NativeGuard.ps1 (missing $consoleExe)."
 }
 
 # Load compiled Native Guard types directly from the built executable for offline unit tests.
-$null = [Reflection.Assembly]::LoadFrom($consoleExe)
+$guardAssembly = [Reflection.Assembly]::LoadFrom($consoleExe)
 
 # --- 1. ExitProbe.ParseTrace ---
 $validTrace = "fl=123f45`nh=claude.ai`nip=203.0.113.42`nts=1700000000.000`ncolo=NRT`nloc=JP`n"
 $parsed = [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', $validTrace, 85)
 Assert-Case ($parsed.Ok -and $parsed.Ip -ceq '203.0.113.42' -and $parsed.MaskedIp -ceq '203.0.*.*' -and
-    $parsed.Country -ceq 'JP' -and $parsed.Colo -ceq 'NRT' -and $parsed.LatencyMs -eq 85) 'ParseTrace extracts canonical IPv4, masked IPv4, country, and colo.'
+    $parsed.Country -ceq 'JP' -and $parsed.Colo -ceq 'NRT' -and $parsed.LatencyMs -eq 85 -and
+    $parsed.FailureStage -ceq '') 'ParseTrace extracts canonical IPv4, masked IPv4, country, and colo.'
 
 $unknownLoc = [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', "ip=198.51.100.7`nloc=XX`ncolo=SJC`n", 40)
 Assert-Case ($unknownLoc.Ok -and $unknownLoc.Country -ceq '') 'ParseTrace discards special non-country codes like XX.'
@@ -55,10 +56,14 @@ $torLoc = [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', "ip=198.51.100.
 Assert-Case ($torLoc.Ok -and $torLoc.Country -ceq '') 'ParseTrace discards Tor pseudo-country code T1.'
 
 $ipv6Trace = [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', "ip=2001:db8::1`nloc=US`n", 30)
-Assert-Case (-not $ipv6Trace.Ok -and -not $ipv6Trace.TransientFailure) 'ParseTrace rejects IPv6 addresses under IPv4-only verification.'
+Assert-Case (-not $ipv6Trace.Ok -and -not $ipv6Trace.TransientFailure -and $ipv6Trace.FailureStage -ceq 'Trace') 'ParseTrace identifies a non-transient trace failure for an IPv6 address.'
 
 $emptyTrace = [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', '', 10)
-Assert-Case (-not $emptyTrace.Ok -and $emptyTrace.TransientFailure) 'ParseTrace marks empty response as transient failure.'
+Assert-Case (-not $emptyTrace.Ok -and $emptyTrace.TransientFailure -and $emptyTrace.FailureStage -ceq 'Trace') 'ParseTrace identifies a transient trace failure for an empty response.'
+
+$badHost = [ClaudeGuardNative.ExitProbe]::Probe('bad host/path', 1000)
+Assert-Case (-not $badHost.Ok -and -not $badHost.TransientFailure -and
+    $badHost.FailureStage -ceq 'Configuration' -and $badHost.Attempts -eq 0) 'An invalid host fails configuration before any network attempt.'
 
 # --- 2. ExitProbe.ExtractHttp200Body ---
 $plainHttp = "HTTP/1.1 200 OK`r`nContent-Type: text/plain`r`n`r`nip=203.0.113.42`nloc=US`n"
@@ -163,7 +168,8 @@ $jitterProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
     return [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', "ip=203.0.113.10`nloc=US`ncolo=SJC`n", 60)
 }
 $jitterOk = [ClaudeGuardNative.ExitProbe]::CheckWithProbe($retryPolicy, $true, 0, $jitterProbe)
-Assert-Case ($jitterOk.Ok -and $jitterOk.PolicyAllowed -and $attemptList.Count -eq 3) 'Transient packet loss recovers on 3rd attempt without falsely killing Claude.'
+Assert-Case ($jitterOk.Ok -and $jitterOk.PolicyAllowed -and $attemptList.Count -eq 3 -and
+    $jitterOk.Attempts -eq 3 -and $jitterOk.FailureStage -ceq '') 'Recovered packet loss records three attempts and no final failure stage.'
 
 $allFailCount = 0
 $allFailProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
@@ -171,10 +177,26 @@ $allFailProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
     $script:allFailCount = $attempt
     $r = [ClaudeGuardNative.ExitProbeResult]::new()
     $r.Ok = $false; $r.TransientFailure = $true; $r.Message = 'Timeout'
+    $r.FailureStage = @('DNS', 'TCP', 'HTTP')[$attempt - 1]
     return $r
 }
 $jitterFail = [ClaudeGuardNative.ExitProbe]::CheckWithProbe($retryPolicy, $true, 0, $allFailProbe)
-Assert-Case (-not $jitterFail.PolicyAllowed -and $script:allFailCount -eq 3 -and $jitterFail.Message -like '*3 attempts*') 'Confirmed transient outage fails closed after exhausting retry tolerance.'
+Assert-Case (-not $jitterFail.PolicyAllowed -and $script:allFailCount -eq 3 -and
+    $jitterFail.Attempts -eq 3 -and $jitterFail.FailureStage -ceq 'HTTP' -and
+    $jitterFail.Message -like '*3 attempts*') 'An exhausted retry budget records the final failure stage and true attempt count.'
+
+foreach ($stage in @('DNS', 'Bind', 'TCP', 'HTTP')) {
+    $networkFault = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
+        param([int]$attempt)
+        $r = [ClaudeGuardNative.ExitProbeResult]::new()
+        $r.TransientFailure = $true
+        $r.FailureStage = $stage
+        return $r
+    }
+    $singleFailure = [ClaudeGuardNative.ExitProbe]::CheckWithProbe($retryPolicy, $false, 0, $networkFault)
+    Assert-Case (-not $singleFailure.PolicyAllowed -and $singleFailure.TransientFailure -and
+        $singleFailure.FailureStage -ceq $stage -and $singleFailure.Attempts -eq 1) "A synthetic $stage fault retains its stage and one attempt with retry disabled."
+}
 
 $mismatchCalls = 0
 $mismatchProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
@@ -183,7 +205,8 @@ $mismatchProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
     return [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', "ip=203.0.113.99`nloc=CN`ncolo=PVG`n", 40)
 }
 $mismatchRes = [ClaudeGuardNative.ExitProbe]::CheckWithProbe($retryPolicy, $true, 0, $mismatchProbe)
-Assert-Case (-not $mismatchRes.PolicyAllowed -and $script:mismatchCalls -eq 1) 'Explicit disallowed country fails immediately on attempt 1 with zero retries.'
+Assert-Case ($mismatchRes.Ok -and -not $mismatchRes.PolicyAllowed -and $script:mismatchCalls -eq 1 -and
+    $mismatchRes.Attempts -eq 1 -and $mismatchRes.FailureStage -ceq 'Policy') 'A disallowed country records an immediate policy rejection.'
 
 $tlsCalls = 0
 $tlsProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
@@ -191,10 +214,54 @@ $tlsProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
     $script:tlsCalls = $attempt
     $r = [ClaudeGuardNative.ExitProbeResult]::new()
     $r.Ok = $false; $r.TransientFailure = $false; $r.Message = 'TLS verification failed'
+    $r.FailureStage = 'TLS'
     return $r
 }
 $tlsRes = [ClaudeGuardNative.ExitProbe]::CheckWithProbe($retryPolicy, $true, 0, $tlsProbe)
-Assert-Case (-not $tlsRes.PolicyAllowed -and $script:tlsCalls -eq 1) 'Non-transient TLS failure fails immediately on attempt 1 with zero retries.'
+Assert-Case (-not $tlsRes.PolicyAllowed -and $script:tlsCalls -eq 1 -and
+    $tlsRes.Attempts -eq 1 -and $tlsRes.FailureStage -ceq 'TLS') 'A synthetic TLS verification error records one attempt without retrying.'
+
+# Exercise the PowerShell result adapter and actual event formatter without writing the active log.
+$staticNonPublic = [Reflection.BindingFlags]::Static -bor [Reflection.BindingFlags]::NonPublic
+$readResult = $guardAssembly.GetType('ClaudeGuardNative.GuardEngine').GetMethod('ReadResult', $staticNonPublic)
+$formatEvent = $guardAssembly.GetType('ClaudeGuardNative.GuardDiagnostics').GetMethod('FormatEvent', $staticNonPublic)
+$fixtureIp = '203.0.113.42'
+$fixtureCredential = 'fixture-user:fixture-password'
+$fixture = [pscustomobject]@{
+    Ok = $false; Ready = $false; CanConfigure = $false; CanRepair = $false
+    Route = 'VPN route verified'; Firewall = 'Effective blocks verified'; Claude = 'Not checked'
+    Message = "Simulated raw exception https://$fixtureCredential@$fixtureIp"
+    ExitCode = 1; ExitStatus = 'Probe failed'; ExitIp = $fixtureIp
+    ExitFailureStage = 'DNS'; ExitProbeAttempts = 3; ShutdownStatus = 'Unconfirmed'
+}
+$guardResult = $readResult.Invoke($null, [System.Management.Automation.PSObject[]]@($fixture))
+Assert-Case ($guardResult.ExitFailureStage -ceq 'DNS' -and $guardResult.ExitProbeAttempts -eq 3 -and
+    $guardResult.ShutdownStatus -ceq 'Unconfirmed') 'The native result preserves all three diagnostic fields from PowerShell.'
+
+$eventLine = $formatEvent.Invoke($null, [object[]]@('LaunchCli', $guardResult))
+Assert-Case ($eventLine -cmatch ' LaunchCli failed exit=Probe failed exitStage=DNS exitAttempts=3 shutdown=Unconfirmed\s*$' -and
+    -not $eventLine.Contains($fixtureIp) -and -not $eventLine.Contains($fixtureCredential)) 'The event formatter logs the stage, count, and shutdown result without raw exception text, a full IP, or credentials.'
+
+$fixture.ExitProbeAttempts = 0
+foreach ($shutdown in @('Confirmed', 'NotAttempted')) {
+    $fixture.ExitFailureStage = 'Bind'
+    $fixture.ShutdownStatus = $shutdown
+    $guardResult = $readResult.Invoke($null, [System.Management.Automation.PSObject[]]@($fixture))
+    $eventLine = $formatEvent.Invoke($null, [object[]]@('Adopt', $guardResult))
+    Assert-Case ($eventLine -cmatch " exitStage=Bind exitAttempts=0 shutdown=$shutdown\s*$") "The event formatter preserves zero attempts and shutdown=$shutdown."
+}
+
+$fixture.ExitFailureStage = $fixture.Message
+$fixture.ShutdownStatus = $fixture.Message
+$guardResult = $readResult.Invoke($null, [System.Management.Automation.PSObject[]]@($fixture))
+$eventLine = $formatEvent.Invoke($null, [object[]]@('Adopt', $guardResult))
+Assert-Case ($eventLine -cnotmatch ' exitStage=| exitAttempts=| shutdown=' -and
+    -not $eventLine.Contains($fixtureIp) -and -not $eventLine.Contains($fixtureCredential)) 'The event formatter rejects unexpected values in diagnostic fields.'
+
+foreach ($property in @('ExitFailureStage', 'ExitProbeAttempts', 'ShutdownStatus')) { $fixture.PSObject.Properties.Remove($property) }
+$guardResult = $readResult.Invoke($null, [System.Management.Automation.PSObject[]]@($fixture))
+Assert-Case ($guardResult.ExitFailureStage -ceq '' -and $guardResult.ExitProbeAttempts -eq 0 -and
+    $guardResult.ShutdownStatus -ceq '') 'The result adapter accepts older results with no diagnostic fields.'
 
 # --- 4c. DesktopHygiene scan, MCP-safe quarantine, restore, and shortcut creation ---
 $hygieneRoot = Join-Path ([IO.Path]::GetTempPath()) ('desktop-hygiene-fixture-' + [guid]::NewGuid().ToString('N'))

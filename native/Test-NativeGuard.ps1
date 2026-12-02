@@ -14,9 +14,12 @@ foreach ($definition in $ast.FindAll({
 }, $false)) {
     . ([scriptblock]::Create($definition.Extent.Text))
 }
+. (Join-Path $PSScriptRoot 'NativeSession.ps1')
 
 $script:GuardRulePrefix = 'ClaudeGuardNative-Block'
+$readRefreshTaskState = ${function:Get-GuardRefreshTaskState}
 $script:GuardFirewallMutexName = 'Local\ClaudeGuardNativeFixture-' + [guid]::NewGuid().ToString('N')
+$script:GuardSessionMutexName = $script:GuardFirewallMutexName + '-Session'
 $script:ProgramDataRoot = 'C:\NativeGuardFixture'
 $script:GuardFolder = Join-Path $script:ProgramDataRoot 'ClaudeGuardNative'
 $script:GuardState = Join-Path $script:GuardFolder 'firewall.json'
@@ -37,9 +40,13 @@ function Reset-Fixture {
     }
     $script:Rules = @{}
     $script:Rules[$script:OldRule] = 'Outbound Block'
+    $script:RulePrograms = @{ $script:OldRule = $script:FixtureExe }
+    $script:ExistingProgram = $null
+    $script:FailStagedVerification = $false
     $script:DailyPresent = $false
     $script:Started = $false
     $script:StopRequested = $false
+    $script:LeaveProcessRunning = $false
     $script:SleepCount = 0
     $script:WriteCount = 0
     $script:CreateCount = 0
@@ -58,8 +65,12 @@ function Reset-Fixture {
     $script:RefreshChecked = $false
     $script:NewProgram = $null
     $script:ObservedArgs = $null
-    $script:MockExitPolicy = $null
-    $script:MockExitResult = $null
+    $script:CurrentZone = 'Tokyo Standard Time'
+    $script:MockExitPolicy = [pscustomobject]@{ Enabled = $true; MonitorIntervalSeconds = 300 }
+    $script:MockExitResult = [pscustomobject]@{
+        Ok = $true; PolicyAllowed = $true; Country = 'JP'; Ip = '203.0.113.42'; MaskedIp = '203.0.*.*'
+        FailureStage = ''; Attempts = 1; Message = 'Fixture exit verified.'
+    }
     $script:SimulateEventWake = $false
     $script:RemovedRules = [Collections.Generic.List[string]]::new()
 }
@@ -112,6 +123,7 @@ function Invoke-GuardExitCheck($Policy, [bool]$AllowRetry, [string]$LocalIpv4) {
         return [pscustomobject]@{
             Ok = $true; PolicyAllowed = $false; Ip = '203.0.113.99'; MaskedIp = '203.0.*.*'
             Country = 'CN'; Colo = 'PVG'; Message = 'Blocked: observed country drifted.'
+            FailureStage = 'Policy'; Attempts = 1
         }
     }
     $script:MockExitResult
@@ -168,7 +180,8 @@ function Get-GuardFirewallKey([string]$Alias, [string]$Program, [string]$Package
 }
 
 function Get-GuardReusableRules($Specifications, [string[]]$CandidateNames) {
-    if ($script:NewProgram -and $CandidateNames -contains $script:OldRule) {
+    if (!$script:FailSecondCreate -and $CandidateNames -contains $script:OldRule -and
+        $script:Rules[$script:OldRule] -eq 'Outbound Block') {
         [pscustomobject]@{
             Name = $script:OldRule
             Key = Get-GuardFirewallKey 'Fixture Ethernet' $script:FixtureExe '' 'Any'
@@ -187,14 +200,23 @@ function Get-GuardSpecifications($Inventory, $Adapters) {
 }
 
 function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$DuringRefresh) {
-    if (@($Specifications).Count -ne $RuleNames.Count) { throw 'Fixture rule count changed.' }
+    if ($DuringRefresh -and $script:FailStagedVerification) { throw 'Fixture staged coverage was not effective.' }
+    if (@($Specifications).Count -gt $RuleNames.Count -or
+        ($DuringRefresh -and @($Specifications).Count -ne $RuleNames.Count)) { throw 'Fixture rule count changed.' }
     foreach ($name in $RuleNames) {
         if ($script:Rules[$name] -ne 'Outbound Block') { throw 'Fixture effective rule missing or altered.' }
     }
 }
 
 function Get-GuardRunningProcesses($Inventory) {
-    if ($script:Started) { [pscustomobject]@{ Id = 42 } }
+    if ($script:Started) {
+        [pscustomobject]@{
+            Id = 42; ParentId = 10; Created = 4200L; SessionId = 1; Path = $script:FixtureExe
+        }
+    }
+    if ($script:ExistingProgram -and $script:ExistingProgram -in $Inventory.Programs) {
+        [pscustomobject]@{ Id = 43; Path = $script:ExistingProgram }
+    }
 }
 
 function Start-Process {
@@ -211,6 +233,7 @@ function Start-GuardWindowsApplication { throw 'Unexpected Store activation in t
 function Get-Process { throw 'Unexpected process enumeration in the test fixture.' }
 function Get-AppxPackage { throw 'Unexpected Store discovery in the native executable fixture.' }
 
+function Get-GuardSessionZone { $script:CurrentZone }
 function Start-GuardSessionZone([string]$Zone) {}
 function Restore-GuardSessionZone {}
 function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
@@ -221,11 +244,17 @@ function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
     $process
 }
 
-function Get-GuardStartedProcessIdentity($StartedProcess, [string]$ExpectedPath) { $null }
+function Get-GuardStartedProcessIdentity($StartedProcess, [string]$ExpectedPath) {
+    [pscustomobject]@{ Id = $StartedProcess.Id; Created = 4200L; SessionId = 1 }
+}
+function Test-GuardSessionProcessRunning($Identity) {
+    if ($Identity.Id -ne 42 -or $Identity.Created -ne 4200L) { throw 'Wrong fixture process identity.' }
+    $script:Started -and (-not $script:StopRequested -or $script:LeaveProcessRunning)
+}
 function Stop-GuardRunningProcesses($Inventory, $StartedProcess, $StartedIdentity) {
     if ($StartedProcess.Id -ne 42) { throw 'Wrong fixture process selected for shutdown.' }
     $script:StopRequested = $true
-    $StartedProcess.HasExited = $true
+    if (-not $script:LeaveProcessRunning) { $StartedProcess.HasExited = $true }
 }
 
 function Start-Sleep {
@@ -262,6 +291,7 @@ function New-NetFirewallRule {
     if ($script:NewProgram -and $Program -eq $script:FixtureExe) { throw 'Fixture refused a duplicate rule for the existing program.' }
     if ($script:FailSecondCreate -and $script:CreateCount -eq 2) { throw 'Fixture failure creating the second rule.' }
     $script:Rules[$Name] = "$Direction $Action"
+    $script:RulePrograms[$Name] = $Program
 }
 
 function Get-NetFirewallRule {
@@ -274,12 +304,19 @@ function Get-GuardRules {
     foreach ($name in $script:Rules.Keys) { [pscustomobject]@{ Name = $name } }
 }
 
+function Get-NetFirewallApplicationFilter {
+    [CmdletBinding()]
+    param([Parameter(ValueFromPipeline)]$Rule)
+    process { [pscustomobject]@{ Program = $script:RulePrograms[$Rule.Name] } }
+}
+
 function Remove-NetFirewallRule {
     [CmdletBinding()]
     param([Parameter(ValueFromPipeline)]$InputObject)
     process {
         $script:RemovedRules.Add($InputObject.Name)
         $script:Rules.Remove($InputObject.Name)
+        $script:RulePrograms.Remove($InputObject.Name)
     }
 }
 
@@ -292,6 +329,19 @@ function Assert-Check([bool]$Condition, [string]$Description) {
     if (-not $Condition) { throw "FAIL: $Description" }
     $script:Passed++
     Write-Output "PASS: $Description"
+}
+
+& {
+    function Get-ScheduledTask { [CmdletBinding()] param([string]$TaskPath)
+        [pscustomobject]@{ TaskName = 'Claude Guard Native Refresh'; State = 'Ready' }
+    }
+    function Get-ScheduledTaskInfo { [CmdletBinding()] param([string]$TaskName,[string]$TaskPath)
+        [pscustomobject]@{ LastRunTime = [datetime]'2026-11-29T12:00:00'; LastTaskResult = $lastResult }
+    }
+    $lastResult = 1
+    Assert-Check ((& $readRefreshTaskState) -like 'Refresh failed (1,*') 'A failed last refresh is visible even when Windows has queued the next run.'
+    $lastResult = 0
+    Assert-Check ((& $readRefreshTaskState) -like 'Ready (last:*') 'A successful refresh restores the normal scheduled status.'
 }
 
 function Assert-Throws([scriptblock]$Action, [string]$Expected) {
@@ -370,6 +420,31 @@ Assert-Throws { Invoke-GuardNativeDesktop } 'effective rule missing'
 Assert-Check ($script:Started -and $script:SleepCount -eq 1 -and $script:StopRequested) 'Losing a verified rule during a session requests shutdown.'
 
 Reset-Fixture
+$script:FailExitDuringSession = $true
+$script:SimulateEventWake = $true
+$script:LeaveProcessRunning = $true
+$tripFailure = $null
+try { $null = Invoke-GuardNativeDesktop } catch { $tripFailure = $_.Exception }
+Assert-Check (
+    $script:StopRequested -and $tripFailure.Data['ExitFailureStage'] -ceq 'Policy' -and
+    $tripFailure.Data['ExitProbeAttempts'] -eq 1 -and $tripFailure.Data['ShutdownStatus'] -ceq 'Unconfirmed'
+) 'A trip keeps its original probe failure and reports unconfirmed shutdown when the same process remains.'
+
+& {
+    function Restore-GuardSessionZone { throw 'Fixture time-zone recovery failure.' }
+    Reset-Fixture
+    $script:FailExitDuringSession = $true
+    $script:SimulateEventWake = $true
+    $tripFailure = $null
+    try { $null = Invoke-GuardNativeDesktop } catch { $tripFailure = $_.Exception }
+    Assert-Check (
+        $script:StopRequested -and $tripFailure.Data['ExitFailureStage'] -ceq 'Policy' -and
+        $tripFailure.Data['ShutdownStatus'] -ceq 'Confirmed' -and
+        $tripFailure.Message -like '*time zone recovery failed*'
+    ) 'A time-zone recovery error retains the exit probe and confirmed shutdown evidence.'
+}
+
+Reset-Fixture
 $script:FailDuringSession = $true
 $script:ChangeAdapterMetadataDuringSession = $true
 $script:SimulateEventWake = $true
@@ -387,16 +462,163 @@ Assert-Check (
     $script:Rules.ContainsKey($script:OldRule) -and $script:WriteCount -eq 0
 ) 'Partial setup removes its staged rule and preserves the prior generation.'
 
-Reset-Fixture
-$script:DesktopPresent = $false
-$status = Get-GuardNativeStatus -Cli
-Assert-Check ($status.Ready -and $status.Claude -eq 'Claude Code verified') 'CLI-only installations can be checked independently.'
-$cli = Invoke-GuardNativeDesktop -Cli -Arguments @('--print', '', 'two words', 'a"b')
-Assert-Check (
-    $cli.Ok -and $cli.ExitCode -eq 17 -and $script:ObservedArgs.Count -eq 4 -and
-    $script:ObservedArgs[1] -ceq '' -and $script:ObservedArgs[2] -ceq 'two words' -and
-    $script:ObservedArgs[3] -ceq 'a"b'
-) 'Guarded CLI forwards arguments and preserves the child exit code.'
+& {
+    $inventorySource = Join-Path $PSScriptRoot 'ApplicationInventory.ps1'
+    $inventoryAst = [scriptblock]::Create([IO.File]::ReadAllText($inventorySource)).Ast
+    foreach ($definition in $inventoryAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -in @('Initialize-GuardApplicationInterop', 'Get-GuardInventory')
+    }, $false)) {
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+
+    $originalExe = $script:FixtureExe
+    $readFixturePath = ${function:Test-Path}
+    $startFixtureCli = ${function:Start-GuardNativeCli}
+    $cliFixture = @{
+        Process = $null
+        Monitor = [Collections.Generic.List[object]]::new()
+        WindowsZone = 'Tokyo Standard Time'
+        PreviousZone = $null
+    }
+    $enabledPolicy = [pscustomobject]@{ Enabled = $true; MonitorIntervalSeconds = 300 }
+    $verifiedExit = [pscustomobject]@{ Ok = $true; PolicyAllowed = $true; Attempts = 1; Country = 'JP'; Message = 'Fixture exit verified.' }
+    $OnMonitoringStarted = [Action[System.Management.Automation.PSObject]] {
+        param($Value)
+        $cliFixture.Monitor.Add($Value)
+    }
+    function Get-AppxPackage {}
+    function Get-GuardRegisteredCoworkServices {}
+    function Test-Path {
+        [CmdletBinding()]
+        param([string]$LiteralPath, [string]$PathType)
+        if ($PathType -eq 'Container') { return $false }
+        & $readFixturePath -LiteralPath $LiteralPath -PathType $PathType
+    }
+    function Get-Command {
+        [CmdletBinding()]
+        param([string]$Name, [string]$CommandType)
+        if ($Name -cne 'claude.exe' -or $CommandType -ne 'Application') { throw 'Unexpected fixture executable lookup.' }
+        [pscustomobject]@{ Path = $script:FixtureExe }
+    }
+    function Test-GuardAnthropicSignature([string]$Path) { $signed -and $Path -ieq $script:FixtureExe }
+    function Get-GuardSessionZone { $cliFixture.WindowsZone }
+    function Start-GuardSessionZone([string]$Id) {
+        if ($Id) {
+            $cliFixture.PreviousZone = $cliFixture.WindowsZone
+            $cliFixture.WindowsZone = $Id
+        }
+    }
+    function Restore-GuardSessionZone {
+        if ($cliFixture.PreviousZone) {
+            $cliFixture.WindowsZone = $cliFixture.PreviousZone
+            $cliFixture.PreviousZone = $null
+        }
+    }
+    function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
+        if ($cliFixture.WindowsZone -cne 'Tokyo Standard Time') { throw 'CLI started before the exit time zone matched.' }
+        $cliFixture.Process = & $startFixtureCli $Path $Arguments
+        $cliFixture.Process.HasExited = -not $keepRunning
+        $cliFixture.Process
+    }
+    function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers) {
+        if ($cliFixture.Process -and -not $cliFixture.Process.HasExited) {
+            [pscustomobject]@{ Id = $cliFixture.Process.Id; Created = 4200L; SessionId = 1; Path = $script:FixtureExe }
+        }
+    }
+    function Test-GuardSessionProcessRunning($Identity) {
+        if ($Identity.Id -ne $cliFixture.Process.Id) { throw 'Wrong fixture CLI identity.' }
+        -not $cliFixture.Process.HasExited
+    }
+    function Invoke-GuardExitCheck($Policy, [bool]$AllowRetry, [string]$LocalIpv4) {
+        $script:ExitChecks++
+        if ($script:ExitChecks -eq 1) { return $script:MockExitResult }
+        if ($cliFixture.Monitor.Count -ne 1 -or $cliFixture.Process.HasExited) { throw 'CLI probe ran outside active monitoring.' }
+        [pscustomobject]@{ Ok = $false; PolicyAllowed = $false; FailureStage = 'TLS'; Attempts = 3; Message = 'Fixture TLS probe failed.' }
+    }
+    function Wait-GuardMonitorTick($Watcher, [int]$Milliseconds) {
+        if (++$script:SleepCount -gt 1) { throw 'CLI monitor failed to stop after the network change.' }
+        $true
+    }
+
+    $folder = Join-Path ([IO.Path]::GetTempPath()) ('native-cli-fixture-' + [guid]::NewGuid().ToString('N'))
+    $cliPath = Join-Path $folder 'claude.exe'
+    try {
+        $null = [IO.Directory]::CreateDirectory($folder)
+        [IO.File]::WriteAllText($cliPath, 'Inert Native Guard inventory fixture')
+        $script:FixtureExe = $cliPath
+        Reset-Fixture
+        $signed = $false
+        $inventory = Get-GuardInventory
+        Assert-Check (-not $inventory.CliPath -and -not $inventory.Programs.Count) 'Native CLI inventory skips an executable without a verified signature.'
+
+        $signed = $true
+        $script:MockExitPolicy = $enabledPolicy
+        $script:MockExitResult = $verifiedExit
+        $status = Get-GuardNativeStatus -Cli
+        Assert-Check (
+            $status.Ready -and $status.CliReady -and -not $status.DesktopReady -and $status.ProtectedTargetCount -eq 1 -and
+            $status.TimeZoneStatus -ceq 'Matched'
+        ) 'Native inventory recognizes a signed standalone CLI on the simulated PATH.'
+        $cliArguments = @('--print', '', 'two words', 'a"b')
+        $script:ExitChecks = 0
+        $keepRunning = $false
+        $cli = Invoke-GuardNativeDesktop -Cli -Arguments $cliArguments
+        Assert-Check (
+            $cli.Ok -and $cli.ExitCode -eq 17 -and $script:ObservedArgs.Count -eq 4 -and
+            $script:ObservedArgs[0] -ceq '--print' -and $script:ObservedArgs[1] -ceq '' -and
+            $script:ObservedArgs[2] -ceq 'two words' -and $script:ObservedArgs[3] -ceq 'a"b'
+        ) 'Guarded CLI forwards arguments and preserves the child exit code.'
+
+        Reset-Fixture
+        $cliFixture.Process = $null
+        $keepRunning = $true
+        $script:MockExitPolicy = $enabledPolicy
+        $script:MockExitResult = [pscustomobject]@{ Ok = $true; PolicyAllowed = $false; Attempts = 1; Message = 'Fixture exit policy denied launch.' }
+        $launchError = $null
+        try { $null = Invoke-GuardNativeDesktop -Cli -Arguments $cliArguments } catch { $launchError = $_.Exception }
+        Assert-Check (
+            $launchError.Message -like '*Fixture exit policy denied launch*' -and
+            $launchError.Data['ShutdownStatus'] -ceq 'NotAttempted' -and
+            $script:ExitChecks -eq 1 -and -not $cliFixture.Process -and
+            -not $script:StopRequested -and -not $cliFixture.Monitor.Count
+        ) 'An exit policy denial refuses the standalone CLI before startup.'
+
+        $script:ExitChecks = 0
+        $script:MockExitResult = $verifiedExit
+        $cliFixture.WindowsZone = 'Pacific Standard Time'
+        $zoneError = $null
+        try { $null = Invoke-GuardNativeDesktop -Cli -Arguments $cliArguments } catch { $zoneError = $_.Exception }
+        Assert-Check (
+            $zoneError.Data['TimeZoneStatus'] -ceq 'Mismatch' -and
+            $zoneError.Data['WindowsTimeZone'] -ceq 'Pacific Standard Time' -and
+            $zoneError.Data['ExitTimeZone'] -ceq 'Tokyo Standard Time' -and
+            $zoneError.Data['ShutdownStatus'] -ceq 'NotAttempted' -and
+            -not $cliFixture.Process -and $cliFixture.WindowsZone -ceq 'Pacific Standard Time'
+        ) 'A mismatched Windows time zone blocks default standalone CLI startup without changing the zone.'
+
+        $script:ExitChecks = 0
+        $sessionError = $null
+        try { $null = Invoke-GuardNativeDesktop -Cli -Zone Auto -Arguments $cliArguments } catch { $sessionError = $_.Exception }
+        Assert-Check (
+            $cliFixture.Monitor.Count -eq 1 -and $cliFixture.Monitor[0].SessionMonitored -and
+            $cliFixture.Monitor[0].RunningClaudeCount -eq 1 -and $cliFixture.Monitor[0].ExitStatus -ceq 'Verified' -and
+            $script:SleepCount -eq 1 -and $script:ExitChecks -eq 2
+        ) 'Auto matches the zone before standalone CLI startup and Guard rechecks its exit after a network event.'
+        Assert-Check (
+            $sessionError.Message -like '*Fixture TLS probe failed*' -and $sessionError.Data['ExitFailureStage'] -ceq 'TLS' -and
+            $sessionError.Data['ExitProbeAttempts'] -eq 3 -and $sessionError.Data['ShutdownStatus'] -ceq 'Confirmed' -and
+            $script:StopRequested -and $cliFixture.Process.HasExited -and
+            $cliFixture.WindowsZone -ceq 'Pacific Standard Time' -and
+            $script:WriteCount -eq 0 -and $script:CreateCount -eq 0 -and $script:RemovedRules.Count -eq 0
+        ) 'An in-session exit probe failure stops the CLI, restores the zone, and leaves the saved rules intact.'
+    } finally {
+        $script:FixtureExe = $originalExe
+        [IO.File]::Delete($cliPath)
+        if ([IO.Directory]::Exists($folder)) { [IO.Directory]::Delete($folder) }
+    }
+}
 
 Reset-Fixture
 $script:ProxyPresent = $true
@@ -414,7 +636,7 @@ $script:MockExitPolicy = [pscustomobject]@{ Enabled = $true }
 $script:MockExitResult = [pscustomobject]@{ Ok = $true; PolicyAllowed = $false; Message = 'Blocked by the exit policy.' }
 Assert-Throws { Invoke-GuardNativeDesktop -Cli -Arguments @('--version') } 'Blocked by the exit policy'
 Assert-Check ($null -eq $script:ObservedArgs) 'A repaired firewall still requires the enabled exit policy to pass.'
-$script:MockExitPolicy = $null
+$script:MockExitResult = [pscustomobject]@{ Ok = $true; PolicyAllowed = $true; Country = 'JP'; Message = 'Fixture exit verified.' }
 $launched = Invoke-GuardNativeDesktop -Cli -Arguments @('--version')
 Assert-Check (
     $repaired.Ok -and $launched.Ok -and $script:ObservedArgs[0] -eq '--version' -and
@@ -473,6 +695,63 @@ Assert-Check (
 ) 'Adding an updated program keeps its previously enforced rules and replaces only obsolete coverage.'
 
 Reset-Fixture
+$script:NewProgram = 'C:\NativeGuardFixture\Updated\Claude.exe'
+$script:ExistingProgram = 'E:\NativeGuardFixture\Previous\Claude.exe'
+$script:Rules[$obsoleteRule] = 'Outbound Block'
+$script:RulePrograms[$obsoleteRule] = $script:ExistingProgram
+$refreshed = Set-GuardNativeProtection -Refresh
+Assert-Check (
+    $refreshed.Ok -and $script:WriteCount -eq 1 -and $script:CreateCount -eq 1 -and
+    $script:FixtureState.VpnGuid -eq $script:Pin -and $script:FixtureState.Rules.Count -eq 2 -and
+    $script:Rules.ContainsKey($obsoleteRule) -and $script:RemovedRules.Count -eq 0
+) 'Refresh adds verified coverage while a formerly discovered executable is still running.'
+$script:ExistingProgram = $null
+$cleaned = Set-GuardNativeProtection -Refresh
+Assert-Check (
+    $cleaned.Ok -and $script:WriteCount -eq 1 -and $script:CreateCount -eq 1 -and
+    $script:RemovedRules.Count -eq 1 -and $script:RemovedRules[0] -eq $obsoleteRule
+) 'Refresh prunes obsolete rules once the old process exits, even when coverage already matches.'
+
+Reset-Fixture
+$script:FixtureState.Rules += $obsoleteRule
+$script:Rules[$obsoleteRule] = 'Outbound Block'
+$shrunk = Set-GuardNativeProtection -Refresh
+Assert-Check (
+    $shrunk.Ok -and $script:WriteCount -eq 1 -and $script:CreateCount -eq 0 -and
+    $script:FixtureState.Rules.Count -eq 1 -and $script:FixtureState.Rules[0] -eq $script:OldRule -and
+    $script:RemovedRules.Count -eq 1 -and $script:RemovedRules[0] -eq $obsoleteRule
+) 'Refresh removes a recorded rule when its program disappears from the verified scope.'
+
+Reset-Fixture
+$script:NewProgram = 'C:\NativeGuardFixture\Updated\Claude.exe'
+$script:Rules[$obsoleteRule] = 'Outbound Block'
+& {
+    $enterMutex = ${function:Enter-GuardNativeMutex}
+    function Enter-GuardNativeMutex([string]$Name) {
+        if ($Name -eq $script:GuardSessionMutexName) { return }
+        & $enterMutex $Name
+    }
+    Assert-Throws { Set-GuardNativeProtection } 'A guarded session is already running'
+    Assert-Throws { Remove-GuardNativeProtection } 'A guarded session is already running'
+    $refreshed = Set-GuardNativeProtection -Refresh
+    Assert-Check (
+        $refreshed.Ok -and $script:WriteCount -eq 1 -and $script:CreateCount -eq 1 -and
+        $script:Rules.ContainsKey($obsoleteRule) -and $script:RemovedRules.Count -eq 0
+    ) 'Only additive refresh proceeds while the monitor holds the session lock.'
+}
+
+Reset-Fixture
+$script:NewProgram = 'C:\NativeGuardFixture\Updated\Claude.exe'
+$script:Started = $true
+$script:FailStagedVerification = $true
+Assert-Throws { Set-GuardNativeProtection -Refresh } 'staged coverage was not effective'
+Assert-Check (
+    $script:WriteCount -eq 0 -and $script:CreateCount -eq 1 -and $script:RemovedRules.Count -eq 1 -and
+    $script:Rules.ContainsKey($script:OldRule) -and $script:FixtureState.Rules[0] -eq $script:OldRule -and
+    -not $script:StopRequested
+) 'Failed in-session refresh removes its staged block and leaves the original rule and state in place.'
+
+Reset-Fixture
 $script:FixtureState.OwnerSid = 'S-1-5-18'
 Assert-Throws { Set-GuardNativeProtection -Refresh } 'another Windows user'
 Assert-Check ($script:CreateCount -eq 0 -and $script:WriteCount -eq 0) 'Refresh rejects a different policy owner before writing.'
@@ -498,30 +777,62 @@ Assert-Check ($script:CreateCount -eq 0 -and $script:WriteCount -eq 0) 'Refresh 
     Assert-Check (@(Get-GuardNativeClientProcesses $inventory).Count -eq 2) 'A process that does not match the registered service still blocks rule replacement.'
 }
 
-. (Join-Path $PSScriptRoot 'NativeSession.ps1')
-$script:SessionJournal = Join-Path (Split-Path $core -Parent) ("zone-fixture-{0}.json" -f [guid]::NewGuid().ToString('N'))
-$script:CurrentZone = 'UTC'
-function Get-GuardSessionZoneJournal { $script:SessionJournal }
-function Get-GuardSessionZone { $script:CurrentZone }
-function Set-GuardSessionZone([string]$Id) { $script:CurrentZone = $Id }
+& {
+    . (Join-Path $PSScriptRoot 'NativeSession.ps1')
+    $script:SessionJournal = Join-Path (Split-Path $core -Parent) ("zone-fixture-{0}.json" -f [guid]::NewGuid().ToString('N'))
+    $script:CurrentZone = 'UTC'
+    function Get-GuardSessionZoneJournal { $script:SessionJournal }
+    function Get-GuardSessionZone { $script:CurrentZone }
+    function Set-GuardSessionZone([string]$Id) {
+        if (-not $script:IgnoreZoneChange) { $script:CurrentZone = $Id }
+    }
 
-try {
-    Start-GuardSessionZone ''
-    Assert-Check ($script:CurrentZone -eq 'UTC' -and -not [IO.File]::Exists($script:SessionJournal)) 'Default session start leaves Windows time zone alone.'
-    Start-GuardSessionZone 'Tokyo Standard Time'
-    Assert-Check (
-        $script:CurrentZone -eq 'Tokyo Standard Time' -and [IO.File]::Exists($script:SessionJournal)
-    ) 'Opt-in session time zone creates a recovery journal before applying.'
-    Restore-GuardSessionZone
-    Assert-Check ($script:CurrentZone -eq 'UTC' -and -not [IO.File]::Exists($script:SessionJournal)) 'Session time zone restores and clears the journal.'
-    Start-GuardSessionZone 'Tokyo Standard Time'
-    $script:CurrentZone = 'Pacific Standard Time'
-    Restore-GuardSessionZone
-    Assert-Check (
-        $script:CurrentZone -eq 'Pacific Standard Time' -and -not [IO.File]::Exists($script:SessionJournal)
-    ) 'Session recovery preserves a later user change.'
-} finally {
-    [IO.File]::Delete($script:SessionJournal)
+    try {
+        Start-GuardSessionZone ''
+        Assert-Check ($script:CurrentZone -eq 'UTC' -and -not [IO.File]::Exists($script:SessionJournal)) 'A check-only session zone creates no recovery journal.'
+        Start-GuardSessionZone 'Tokyo Standard Time'
+        Assert-Check (
+            $script:CurrentZone -eq 'Tokyo Standard Time' -and [IO.File]::Exists($script:SessionJournal)
+        ) 'Opt-in session time zone creates a recovery journal before applying.'
+        Restore-GuardSessionZone
+        Assert-Check ($script:CurrentZone -eq 'UTC' -and -not [IO.File]::Exists($script:SessionJournal)) 'Session time zone restores and clears the journal.'
+        Start-GuardSessionZone 'Tokyo Standard Time'
+        $script:CurrentZone = 'Pacific Standard Time'
+        Restore-GuardSessionZone
+        Assert-Check (
+            $script:CurrentZone -eq 'Pacific Standard Time' -and -not [IO.File]::Exists($script:SessionJournal)
+        ) 'Session recovery preserves a later user change.'
+
+        Reset-Fixture
+        $script:CurrentZone = 'Pacific Standard Time'
+        $status = Get-GuardNativeStatus
+        Assert-Check (
+            -not $status.Ready -and $status.TimeZoneStatus -ceq 'Mismatch' -and
+            $status.WindowsTimeZone -ceq 'Pacific Standard Time' -and $status.ExitTimeZone -ceq 'Tokyo Standard Time'
+        ) 'The launch status explains which Windows time zone disagrees with a verified Japanese exit.'
+        Assert-Throws { Invoke-GuardNativeDesktop } 'does not match'
+        Assert-Throws { Invoke-GuardNativeDesktop -Zone 'Pacific Standard Time' } 'selected session time zone must be'
+        Assert-Check (-not $script:Started -and -not [IO.File]::Exists($script:SessionJournal)) 'A default or conflicting explicit zone refuses to launch without changing Windows.'
+
+        $script:IgnoreZoneChange = $true
+        Assert-Throws { Invoke-GuardNativeDesktop -Zone Auto } 'does not match'
+        Assert-Check (
+            -not $script:Started -and $script:CurrentZone -eq 'Pacific Standard Time' -and
+            -not [IO.File]::Exists($script:SessionJournal)
+        ) 'An automatic change must read back as the correct Windows zone before launch.'
+        $script:IgnoreZoneChange = $false
+
+        Reset-Fixture
+        $script:MockExitResult.Country = 'US'
+        $status = Get-GuardNativeStatus
+        Assert-Throws { Invoke-GuardNativeDesktop -Zone Auto } 'cannot be determined'
+        Assert-Check (
+            -not $status.Ready -and $status.TimeZoneStatus -ceq 'Unknown' -and -not $script:Started
+        ) 'A verified country without a supported time zone still blocks automatic launch.'
+    } finally {
+        $script:IgnoreZoneChange = $false
+        [IO.File]::Delete($script:SessionJournal)
+    }
 }
 
 & {
@@ -555,12 +866,15 @@ try {
 
 # --- New 2.0.0 telemetry, proxy issue, exit policy, and event-driven monitor tests ---
 Reset-Fixture
+$script:MockExitPolicy = $null
 $status = Get-GuardNativeStatus
+Assert-Throws { Invoke-GuardNativeDesktop } 'cannot be determined'
 Assert-Check (
     $status.VpnName -ceq 'Fixture Wintun VPN' -and $status.BlockedAdapterCount -eq 1 -and
     $status.ProtectedTargetCount -eq 1 -and $status.DesktopReady -and $status.CliReady -and
-    $status.ExitStatus -ceq 'Disabled' -and $status.ProxyIssue -ceq 'None'
-) 'Status populates VPN name, target/adapter counts, Desktop/CLI flags, and disabled exit state.'
+    $status.ExitStatus -ceq 'Disabled' -and $status.ProxyIssue -ceq 'None' -and
+    -not $status.Ready -and $status.TimeZoneStatus -ceq 'Unknown' -and -not $script:Started
+) 'Status shows disabled exit verification and blocks launch when the exit zone cannot be verified.'
 
 Reset-Fixture
 $script:ProxyPresent = $true
@@ -607,6 +921,154 @@ $script:FailDuringSession = $true
 $script:SimulateEventWake = $false
 Assert-Throws { Invoke-GuardNativeDesktop } 'effective rule missing'
 Assert-Check ($script:InventoryCalls -eq 2) 'Tiered session monitoring caches inventory across quiet ticks while still catching rule loss immediately.'
+
+& {
+    $desktop = [pscustomobject]@{
+        Id = 120; ParentId = 100; Created = 1000L; SessionId = 1; ProcessName = 'Claude'; Path = $script:FixtureExe
+    }
+    $worker = [pscustomobject]@{
+        Id = 130; ParentId = 110; Created = 2000L; SessionId = 1; ProcessName = 'claude'
+        Path = 'D:\NativeGuardFixture\Code\claude.exe'
+    }
+    $workerRule = 'ClaudeGuardNative-Block-078fdcfdbecb4a8fb046212ccb9cd232-1'
+    $script:AdoptClients = @($desktop)
+    $script:AdoptRoots = [Collections.Generic.List[int]]::new()
+    $script:AdoptStopped = [Collections.Generic.List[int]]::new()
+    $script:AdoptPublished = [Collections.Generic.List[object]]::new()
+    $OnMonitoringStarted = [Action[System.Management.Automation.PSObject]] {
+        param($Value)
+        $script:AdoptPublished.Add($Value)
+    }
+    function Get-GuardRunningProcesses($Inventory) { $script:AdoptClients }
+    function Get-GuardInventory {
+        $script:InventoryCalls++
+        [pscustomobject]@{
+            DesktopPaths = @($script:FixtureExe)
+            DesktopProcessPaths = @($script:FixtureExe)
+            DesktopCodePaths = @($script:NewProgram | Where-Object { $_ })
+            Programs = @($script:FixtureExe) + @($script:NewProgram | Where-Object { $_ })
+            Packages = @()
+        }
+    }
+    $rejectWorkerOwner = $false
+    $rejectWorkerSignature = $false
+    $rejectWorkerCoverage = $false
+    function Test-GuardAnthropicSignature([string]$Path) {
+        $Path -eq $script:FixtureExe -or ($Path -eq $worker.Path -and -not $rejectWorkerSignature)
+    }
+    function Confirm-GuardSessionRoot($Client, [string]$OwnerSid) {
+        if ($OwnerSid -cne $script:FixtureState.OwnerSid) { throw 'Wrong fixture owner.' }
+        $script:AdoptRoots.Add($Client.Id)
+        if ($Client.Id -eq $worker.Id -and $rejectWorkerOwner) { throw 'Fixture worker belongs to another Windows user.' }
+    }
+    function Test-GuardSessionProcessRunning($Identity) {
+        $script:AdoptStopped -notcontains $Identity.Id
+    }
+    function Stop-GuardRunningProcesses($Inventory, $Process, $Identity) {
+        if ($Process -and $Process.Id -ne $Identity.Id) { throw 'A different fixture process was selected for shutdown.' }
+        $script:AdoptStopped.Add($Identity.Id)
+    }
+    function Start-GuardSessionZone { throw 'Adoption changed the session time zone.' }
+    function Restore-GuardSessionZone { throw 'Adoption restored the session time zone.' }
+    function Start-Process { throw 'Adoption tried to start a duplicate client.' }
+    function Wait-GuardMonitorTick($Watcher, [int]$Milliseconds) {
+        $script:SleepCount++
+        if ($script:SleepCount -eq 1) {
+            $script:AdoptClients += $worker
+            $script:NewProgram = $worker.Path
+            if (-not $rejectWorkerCoverage) {
+                $script:FixtureState.Rules += $workerRule
+                $script:Rules[$workerRule] = 'Outbound Block'
+            }
+        } elseif ($script:SleepCount -eq 2) {
+            $script:Rules.Remove($script:OldRule)
+        } else { throw 'Fixture monitor failed to detect missing coverage.' }
+        $false
+    }
+
+    Reset-Fixture
+    $status = Get-GuardNativeStatus
+    Assert-Check (
+        $status.RunningClaudeCount -eq 1 -and -not $status.Ready -and -not $status.SessionMonitored -and
+        $script:AdoptRoots.Count -eq 0 -and $script:AdoptStopped.Count -eq 0 -and $script:AdoptPublished.Count -eq 0
+    ) 'Status reports the existing process without attaching or stopping it.'
+
+    $script:Rules.Remove($script:OldRule)
+    $unverified = Invoke-GuardNativeDesktop -Adopt
+    Assert-Check (
+        -not $unverified.Ok -and -not $unverified.SessionMonitored -and $unverified.CanRepair -and
+        $script:AdoptRoots.Count -eq 0 -and $script:AdoptStopped.Count -eq 0 -and $script:AdoptPublished.Count -eq 0
+    ) 'Missing firewall coverage leaves an existing process running and offers an explicit repair.'
+
+    Reset-Fixture
+    $script:MockExitPolicy = [pscustomobject]@{ Enabled = $true; MonitorIntervalSeconds = 45 }
+    $script:MockExitResult = $null
+    $unverified = Invoke-GuardNativeDesktop -Adopt
+    Assert-Check (
+        -not $unverified.Ok -and -not $unverified.SessionMonitored -and $unverified.ExitStatus -eq 'Probe failed' -and
+        $script:AdoptStopped.Count -eq 0 -and $script:AdoptPublished.Count -eq 0
+    ) 'A missing result from the enabled exit check leaves the existing process untouched.'
+
+    $script:AdoptRoots.Clear()
+    Reset-Fixture
+    $script:MockExitPolicy = $null
+    $lost = Invoke-GuardNativeDesktop -Adopt
+    Assert-Check (
+        -not $lost.Ok -and $lost.AdoptedSession -and $lost.Message -like '*effective rule missing*' -and
+        $script:AdoptPublished.Count -eq 2 -and $script:AdoptPublished[0].SessionMonitored -and
+        $script:AdoptPublished[0].ExitStatus -eq 'Disabled' -and $script:AdoptPublished[1].RunningClaudeCount -eq 2 -and
+        ($script:AdoptRoots -join ',') -eq '120,130' -and ($script:AdoptStopped -join ',') -eq '120,130'
+    ) 'Adoption monitors verified clients in place, admits a newly covered worker, and stops scoped processes if enforcement fails.'
+
+    function Start-GuardSessionZone([string]$Id) {}
+    function Restore-GuardSessionZone {}
+    function Start-Process {
+        [CmdletBinding()]
+        param([string]$FilePath, [switch]$PassThru)
+        if ($FilePath -ne $desktop.Path -or -not $PassThru) { throw 'Unexpected Desktop fixture launch.' }
+        $script:AdoptClients = @($desktop)
+        $process = [pscustomobject]@{ Id = $desktop.Id; HasExited = $false }
+        Add-Member -InputObject $process -MemberType ScriptMethod -Name Dispose -Value {}
+        $process
+    }
+    function Get-GuardStartedProcessIdentity($StartedProcess, [string]$ExpectedPath) {
+        [pscustomobject]@{ Id = $desktop.Id; Created = $desktop.Created; SessionId = $desktop.SessionId }
+    }
+    $cases = @(
+        @{ Rejection = ''; Failure = 'effective rule missing'; Exits = 2; Confirmed = '130'
+            Published = 2; Stopped = '120,130'; Description = 'Desktop launch includes verified independent Code roots in fail-closed shutdown.' }
+        @{ Rejection = 'Owner'; Failure = 'another Windows user'; Exits = 1; Confirmed = '130'
+            Published = 1; Stopped = '120'; Description = 'Desktop launch leaves a separate worker alone if it belongs to another user.' }
+        @{ Rejection = 'Signature'; Failure = 'tied to a verified Desktop or native CLI process'; Exits = 1; Confirmed = ''
+            Published = 1; Stopped = '120'; Description = 'Desktop launch leaves an independent worker of unverified publisher alone.' }
+        @{ Rejection = 'Coverage'; Failure = 'rule count changed'; Exits = 1; Confirmed = ''
+            Published = 1; Stopped = '120'; Description = 'Desktop launch leaves an independent worker with missing firewall coverage alone.' }
+        @{ Rejection = 'Exit'; Failure = 'Exit verification failed during this session'; Exits = 2; Confirmed = '130'
+            Published = 1; Stopped = '120,130'; Description = 'An exit trip stops the newly verified Code worker before publishing an updated monitoring status.' }
+    )
+    foreach ($case in $cases) {
+        Reset-Fixture
+        $script:AdoptClients = @()
+        $script:AdoptRoots.Clear()
+        $script:AdoptPublished.Clear()
+        $script:AdoptStopped.Clear()
+        $rejectWorkerOwner = $case.Rejection -eq 'Owner'
+        $rejectWorkerSignature = $case.Rejection -eq 'Signature'
+        $rejectWorkerCoverage = $case.Rejection -eq 'Coverage'
+        $script:FailExitDuringSession = $case.Rejection -eq 'Exit'
+        $script:MockExitPolicy = [pscustomobject]@{ Enabled = $true; MonitorIntervalSeconds = 300 }
+        $script:MockExitResult = [pscustomobject]@{ Ok = $true; PolicyAllowed = $true; Country = 'JP'; Message = 'Fixture exit verified.' }
+        Assert-Throws { Invoke-GuardNativeDesktop } $case.Failure
+        Assert-Check (
+            $script:ExitChecks -eq $case.Exits -and
+            ($script:AdoptRoots -join ',') -eq $case.Confirmed -and
+            $script:AdoptPublished.Count -eq $case.Published -and
+            -not $script:AdoptPublished[0].AdoptedSession -and
+            $script:AdoptPublished[$case.Published - 1].RunningClaudeCount -eq $case.Published -and
+            ($script:AdoptStopped -join ',') -eq $case.Stopped
+        ) $case.Description
+    }
+}
 
 Reset-Fixture
 $script:Started = $true

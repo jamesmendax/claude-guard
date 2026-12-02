@@ -1,4 +1,4 @@
-# Known Limitations and Scope Boundaries (Native Guard 2.0.3)
+# Known Limitations and Scope Boundaries (Native Guard 2.0.5)
 
 This document records what **Claude Guard Native** verifies, what it does **not** cover, and which scenarios require live testing on your own Windows environment.
 
@@ -19,7 +19,8 @@ This document records what **Claude Guard Native** verifies, what it does **not*
 
 ## 3. Process, Service, and Child-Process Coverage
 
-- **Desktop's bundled Code**: Guard includes signed worker executables found in the known Store package's versioned Code directory when it prepares firewall rules. A worker downloaded to a new path during a session requires a new rule verification. The inventory monitor detects changes and cannot provide pre-execution coverage for a new path.
+- **Desktop's bundled Code**: Guard follows one local directory junction at `Claude-Data`, the registered package family, or its `claude-code` folder. The target must be an ordinary folder on a fixed local drive. The worker must have the expected version and revision layout and a valid Anthropic signature. Both the original executable path and the resolved path enter the firewall policy. Network shares, chained redirects, and links below the worker root fail verification.
+- **New executables and existing sessions**: Background refresh can extend the saved firewall policy while a client is open. The Guard window begins monitoring an existing session after verifying its processes, VPN, firewall rules and any enabled exit policy. A newly moved executable can run before Windows has rules for its path. Protection cannot be backdated to that interval. Moving a conversation or project does not move the executable.
 
 - Firewall rules cover discovered Anthropic-signed executables (`Claude.exe`, `claude.exe`, `cowork-svc.exe`, etc.) and recognized Microsoft Store package identities (`AppContainer SID`).
 - **Generic child processes**: Tools spawned by Claude Code (such as `git.exe`, `node.exe`, `python.exe`, `curl.exe`, `pwsh.exe`) are **not** signed by Anthropic and are **not** individually blocked by Native Guard's firewall rules (blocking them would break unrelated work on the same machine).
@@ -30,6 +31,7 @@ This document records what **Claude Guard Native** verifies, what it does **not*
 
 - Native Guard combines Windows IP Helper notifications (`NotifyRouteChange2` / `NotifyIpInterfaceChange`) with tiered periodic checks so route/interface changes wake verification promptly instead of waiting for a full sleep cycle.
 - Even with event-driven wakeup, process termination after a fault is best-effort and asynchronous; if a process cannot be terminated, Native Guard surfaces an explicit error rather than claiming cleanup succeeded.
+- **Startup time-zone match** requires an exit verified in Japan and Windows `Tokyo Standard Time`. An unverified exit or an unsupported country blocks a new guarded launch.
 - **Session time zone recovery**: If Native Guard changes the Windows time zone for a guarded session and the machine loses power or Guard is forcibly killed before exit, the pending journal (`%LOCALAPPDATA%\ClaudeGuardNative\session-zone.json`) is recovered on the **next** guarded launch (and preserves any later manual change by the user).
 
 ## 5. Build Signing and Smart App Control
@@ -39,5 +41,5 @@ This document records what **Claude Guard Native** verifies, what it does **not*
 
 ## 6. Verification Status Distinction
 
-- **Offline test suite**: Verifies route interval math, proxy/WPAD classification, firewall rule coverage and reuse, exit trace parsing and allowlist policy evaluation, monitor event signaling, and session time-zone rollback using deterministic fixtures.
+- **Offline test suite**: Verifies route, proxy and firewall policy, exit probe retry behavior and diagnostic fields, standalone CLI launch and trip behavior, Windows shutdown confirmation using an idle process, and session time-zone recovery.
 - **Live acceptance**: Real VPN disconnect/reconnect behavior, packet-level leak verification, and production Microsoft Store / Claude Code updates must be verified on a real Windows host or disposable VM using `native/Verify-LiveGuard.ps1`.

@@ -69,6 +69,9 @@ namespace ClaudeGuardNative
             if (!IsChinese)
                 return value;
 
+            if (value.StartsWith("Refresh failed (", StringComparison.Ordinal))
+                return "上次刷新失败" + value.Substring("Refresh failed".Length);
+
             switch (value)
             {
                 case "Not checked": return "未检查";

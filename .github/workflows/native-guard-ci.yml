@@ -36,6 +36,7 @@ jobs:
           .\native\Test-FirewallPolicy.ps1
           .\native\Test-NativeGuard.ps1
           .\native\Test-ExitAndMonitor.ps1
+          .\native\Test-GuardShutdown.ps1
 
       - name: Run offline test suites (PowerShell 7)
         shell: pwsh
@@ -45,6 +46,7 @@ jobs:
           .\native\Test-FirewallPolicy.ps1
           .\native\Test-NativeGuard.ps1
           .\native\Test-ExitAndMonitor.ps1
+          .\native\Test-GuardShutdown.ps1
 
       - name: Check Desktop Code worker inventory (Windows PowerShell 5.1)
         shell: powershell

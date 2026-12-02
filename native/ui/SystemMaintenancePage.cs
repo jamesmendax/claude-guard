@@ -270,7 +270,8 @@ namespace ClaudeGuardNative
             suppressZoneEvent = true;
             zoneCombo.Items.Clear();
             zoneCombo.Items.Add(new ZoneChoice(null, UiStrings.T("Keep current TZ", "时区保持当前")));
-            int selectedIdx = 0;
+            int autoIdx = zoneCombo.Items.Add(new ZoneChoice("Auto", UiStrings.T("Auto-match exit", "自动匹配出口时区")));
+            int selectedIdx = selectedZoneId == "Auto" ? autoIdx : 0;
             foreach (TimeZoneInfo tz in TimeZoneInfo.GetSystemTimeZones())
             {
                 int idx = zoneCombo.Items.Add(new ZoneChoice(tz.Id, tz.DisplayName));
@@ -321,8 +322,8 @@ namespace ClaudeGuardNative
 
             netTitle.Text = UiStrings.T("Session time zone & system network", "会话临时时区与系统网络");
             netSub.Text = UiStrings.T(
-                "Optional temporary session time zone, Windows region/language, and Encrypted DNS (DoH).",
-                "可选会话期临时时区（退出自动恢复），及 Windows 区域语言 / 加密 DNS");
+                "Auto-match uses the verified exit time zone while Claude runs, then restores your previous zone.",
+                "自动匹配会在 Claude 运行时使用已核验的出口时区，并在会话结束后恢复原时区。");
             regionBtn.Content = UiStrings.T("Region", "区域语言");
             dnsBtn.Content = UiStrings.T("DoH DNS", "加密 DNS");
 

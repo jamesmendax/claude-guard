@@ -45,6 +45,8 @@ namespace ClaudeGuardNative
         public bool Ok;
         public bool PolicyAllowed;
         public bool TransientFailure;
+        public string FailureStage;
+        public int Attempts;
         public string Host;
         public string Ip;
         public string MaskedIp;
@@ -56,6 +58,7 @@ namespace ClaudeGuardNative
 
         public ExitProbeResult()
         {
+            FailureStage = "";
             Host = "";
             Ip = "";
             MaskedIp = "";
@@ -283,6 +286,7 @@ namespace ClaudeGuardNative
             {
                 result.Ok = false;
                 result.TransientFailure = true;
+                result.FailureStage = "Trace";
                 result.Message = "Exit probe returned an empty trace response.";
                 return result;
             }
@@ -315,6 +319,7 @@ namespace ClaudeGuardNative
             {
                 result.Ok = false;
                 result.TransientFailure = false;
+                result.FailureStage = "Trace";
                 result.Message = String.IsNullOrEmpty(rawIp)
                     ? "Exit probe response did not include an IPv4 address."
                     : "Exit probe returned a non-IPv4 or malformed address.";
@@ -343,6 +348,7 @@ namespace ClaudeGuardNative
                     Ok = false,
                     PolicyAllowed = false,
                     TransientFailure = true,
+                    FailureStage = "Trace",
                     CheckedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
                     Message = "Exit probe did not return a sample."
                 };
@@ -357,6 +363,7 @@ namespace ClaudeGuardNative
             if (policy == null || !policy.Enabled)
             {
                 sample.PolicyAllowed = true;
+                sample.FailureStage = "";
                 sample.Message = BuildSummaryMessage(sample, "Exit observed (policy enforcement off)");
                 return sample;
             }
@@ -369,6 +376,7 @@ namespace ClaudeGuardNative
             {
                 sample.PolicyAllowed = false;
                 sample.TransientFailure = false;
+                sample.FailureStage = "Policy";
                 sample.Message = "Exit verification is enabled, but no allowed country codes or IPv4 addresses are configured.";
                 return sample;
             }
@@ -388,6 +396,7 @@ namespace ClaudeGuardNative
                 {
                     sample.PolicyAllowed = false;
                     sample.TransientFailure = false;
+                    sample.FailureStage = "Policy";
                     sample.Message = BuildSummaryMessage(sample, "Blocked: observed IPv4 is not in the allowlist");
                     return sample;
                 }
@@ -411,6 +420,7 @@ namespace ClaudeGuardNative
                 {
                     sample.PolicyAllowed = false;
                     sample.TransientFailure = false;
+                    sample.FailureStage = "Policy";
                     string expected = String.Join(", ", clean.AllowedCountries);
                     string observed = String.IsNullOrEmpty(sample.Country) ? "unknown" : sample.Country;
                     sample.Message = "Blocked: observed country '" + observed + "' is outside allowed countries (" +
@@ -421,6 +431,7 @@ namespace ClaudeGuardNative
 
             sample.PolicyAllowed = true;
             sample.TransientFailure = false;
+            sample.FailureStage = "";
             sample.Message = BuildSummaryMessage(sample, "Exit verified");
             return sample;
         }
@@ -464,6 +475,7 @@ namespace ClaudeGuardNative
                     ? customProbe(attempt)
                     : Probe(clean.TargetHost, timeoutMs, bindIp);
                 last = Evaluate(sample, clean);
+                last.Attempts = attempt;
 
                 // Explicit policy verdict (allowed or disallowed) and non-transient failures (e.g., TLS errors)
                 // never retry: only transient network timeouts/packet loss consume jitter tolerance.
@@ -495,6 +507,7 @@ namespace ClaudeGuardNative
                     Ok = false,
                     PolicyAllowed = false,
                     TransientFailure = false,
+                    FailureStage = "Configuration",
                     Host = host ?? "",
                     CheckedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
                     Message = error.Message
@@ -507,6 +520,7 @@ namespace ClaudeGuardNative
                 timeoutMs = 15000;
 
             var sw = Stopwatch.StartNew();
+            string failureStage = "DNS";
             try
             {
                 IPAddress remoteIp = ResolveIpv4(targetHost, timeoutMs);
@@ -514,13 +528,18 @@ namespace ClaudeGuardNative
                 if (remaining < 500)
                     throw new TimeoutException("Exit probe timed out during IPv4 name resolution.");
 
+                failureStage = "TCP";
                 using (var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
                 {
                     socket.ReceiveTimeout = remaining;
                     socket.SendTimeout = remaining;
                     if (localBindIpv4 != null && localBindIpv4.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        failureStage = "Bind";
                         socket.Bind(new IPEndPoint(localBindIpv4, 0));
+                    }
 
+                    failureStage = "TCP";
                     IAsyncResult connect = socket.BeginConnect(remoteIp, 443, null, null);
                     if (!connect.AsyncWaitHandle.WaitOne(remaining, false))
                     {
@@ -529,6 +548,7 @@ namespace ClaudeGuardNative
                     }
                     socket.EndConnect(connect);
 
+                    failureStage = "TLS";
                     using (var network = new NetworkStream(socket, false))
                     using (var tls = new SslStream(network, false, ValidateCertificate))
                     {
@@ -536,9 +556,10 @@ namespace ClaudeGuardNative
                         tls.WriteTimeout = tls.ReadTimeout;
                         tls.AuthenticateAsClient(targetHost, null, SslProtocols.Tls12, true);
 
+                        failureStage = "HTTP";
                         string request = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                             "Host: " + targetHost + "\r\n" +
-                            "User-Agent: ClaudeGuardNative/2.0.3\r\n" +
+                            "User-Agent: ClaudeGuardNative/2.0.5\r\n" +
                             "Accept: text/plain\r\n" +
                             "Connection: close\r\n\r\n";
                         byte[] payload = Encoding.ASCII.GetBytes(request);
@@ -547,8 +568,11 @@ namespace ClaudeGuardNative
 
                         string rawHttp = ReadBoundedAscii(tls, MaxResponseBytes);
                         string body = ExtractHttp200Body(rawHttp);
+                        failureStage = "Trace";
                         sw.Stop();
-                        return ParseTrace(targetHost, body, (int)sw.ElapsedMilliseconds);
+                        ExitProbeResult result = ParseTrace(targetHost, body, (int)sw.ElapsedMilliseconds);
+                        result.Attempts = 1;
+                        return result;
                     }
                 }
             }
@@ -560,6 +584,8 @@ namespace ClaudeGuardNative
                     Ok = false,
                     PolicyAllowed = false,
                     TransientFailure = false,
+                    FailureStage = failureStage,
+                    Attempts = 1,
                     Host = targetHost,
                     LatencyMs = (int)sw.ElapsedMilliseconds,
                     CheckedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
@@ -574,6 +600,8 @@ namespace ClaudeGuardNative
                     Ok = false,
                     PolicyAllowed = false,
                     TransientFailure = true,
+                    FailureStage = failureStage,
+                    Attempts = 1,
                     Host = targetHost,
                     LatencyMs = (int)sw.ElapsedMilliseconds,
                     CheckedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -12,6 +13,7 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Shell;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using Forms = System.Windows.Forms;
 
@@ -66,6 +68,12 @@ namespace ClaudeGuardNative
         private string sessionZone;
         private GuardResult lastResult;
         private bool pendingAutoLaunch;
+        private readonly DispatcherTimer sessionPoll = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        private string observedClients;
+        private DateTime lastIdleCheckUtc;
+        private string attemptedClients;
+        private string attemptedPolicyFiles;
+        private DateTime lastAdoptionAttemptUtc;
 
         internal GuardMainWindow(bool autoLaunchDesktop)
         {
@@ -167,7 +175,12 @@ namespace ClaudeGuardNative
             tray.DoubleClick += delegate { RestoreWindow(); };
 
             SourceInitialized += OnSourceInitialized;
-            Loaded += delegate { TriggerStatusCheck(); };
+            Loaded += delegate
+            {
+                TriggerStatusCheck();
+                sessionPoll.Start();
+            };
+            sessionPoll.Tick += delegate { CheckCurrentSession(false); };
             Closing += OnWindowClosing;
             Closed += OnWindowClosed;
 
@@ -434,6 +447,7 @@ namespace ClaudeGuardNative
             overviewPage.LaunchCliRequested += LaunchGuardedCliTerminal;
             overviewPage.LaunchDesktopRequested += StartGuardedDesktopLaunch;
             overviewPage.OpenProxySettingsRequested += OpenWindowsProxySettings;
+            overviewPage.OpenTimeZoneSettingsRequested += delegate { OpenWindowsSettings("ms-settings:dateandtime"); };
             overviewPage.NavigateToTabRequested += SelectTab;
             overviewPage.ShowFullIpChanged += delegate(bool show) { exitPolicyPage.ShowFullIp = show; };
 
@@ -531,7 +545,81 @@ namespace ClaudeGuardNative
 
         private void TriggerStatusCheck()
         {
-            StartAction("Status");
+            CheckCurrentSession(true);
+        }
+
+        private void CheckCurrentSession(bool requested)
+        {
+            if (activeMode != null)
+                return;
+            int count;
+            string clients = ReadClientProcessSignature(out count);
+            bool changed = !String.Equals(clients, observedClients, StringComparison.Ordinal);
+            observedClients = clients;
+            string stateFile = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "ClaudeGuardNative", "firewall.json");
+            string policies = ReadFileSignature(stateFile) + "|" + ReadFileSignature(ExitPolicyStore.DefaultPath);
+            bool policyChanged = !String.Equals(policies, attemptedPolicyFiles, StringComparison.Ordinal);
+            DateTime now = DateTime.UtcNow;
+            if (count == 0)
+            {
+                attemptedClients = null;
+                if (requested || changed || policyChanged || (now - lastIdleCheckUtc).TotalMinutes >= 5)
+                {
+                    lastIdleCheckUtc = now;
+                    attemptedPolicyFiles = policies;
+                    StartAction("Status");
+                }
+                return;
+            }
+
+            double secondsSinceAttempt = (now - lastAdoptionAttemptUtc).TotalSeconds;
+            if (requested || attemptedClients == null || policyChanged ||
+                secondsSinceAttempt >= 60 ||
+                (secondsSinceAttempt >= 8 && !String.Equals(clients, attemptedClients, StringComparison.Ordinal)))
+            {
+                attemptedClients = clients;
+                attemptedPolicyFiles = policies;
+                lastAdoptionAttemptUtc = now;
+                StartAction("Adopt");
+            }
+        }
+
+        private static string ReadFileSignature(string path)
+        {
+            try
+            {
+                var file = new FileInfo(path);
+                return file.Exists ? file.LastWriteTimeUtc.Ticks + ":" + file.Length : "";
+            }
+            catch (IOException) { return ""; }
+            catch (UnauthorizedAccessException) { return ""; }
+        }
+
+        private static string ReadClientProcessSignature(out int count)
+        {
+            var clients = new List<string>();
+            Process[] candidates;
+            try { candidates = Process.GetProcessesByName("claude"); }
+            catch (Win32Exception) { count = 0; return ""; }
+            using (Process current = Process.GetCurrentProcess())
+            {
+                int sessionId = current.SessionId;
+                foreach (Process candidate in candidates)
+                using (candidate)
+                {
+                    try
+                    {
+                        if (!candidate.HasExited && candidate.SessionId == sessionId)
+                            clients.Add(candidate.Id + ":" + candidate.StartTime.ToUniversalTime().Ticks);
+                    }
+                    catch (InvalidOperationException) { }
+                    catch (Win32Exception) { }
+                }
+            }
+            clients.Sort(StringComparer.Ordinal);
+            count = clients.Count;
+            return String.Join(",", clients);
         }
 
         private void StartAction(string mode)
@@ -540,6 +628,9 @@ namespace ClaudeGuardNative
                 return;
             activeMode = mode;
             string requestedZone = mode == "Launch" ? sessionZone : null;
+            Action<GuardResult> onMonitoringUpdate = null;
+            if (mode == "Launch" || mode == "Adopt")
+                onMonitoringUpdate = value => Dispatcher.BeginInvoke(new Action(() => MonitoringUpdated(mode, value)));
             SyncVisualState();
 
             Task.Factory.StartNew(delegate
@@ -547,9 +638,9 @@ namespace ClaudeGuardNative
                 GuardResult result;
                 try
                 {
-                    result = mode == "Configure"
-                        ? GuardEngine.RequestConfiguration()
-                        : GuardEngine.Run(mode, requestedZone, null);
+                    result = mode == "Configure" || mode == "Repair"
+                        ? GuardEngine.RequestConfiguration(repair: mode == "Repair")
+                        : GuardEngine.Run(mode, requestedZone, null, onMonitoringUpdate);
                 }
                 catch (Exception ex)
                 {
@@ -560,23 +651,64 @@ namespace ClaudeGuardNative
             });
         }
 
+        private void MonitoringUpdated(string mode, GuardResult result)
+        {
+            if (!IsLoaded || activeMode != mode)
+                return;
+            bool first = lastResult == null || !lastResult.SessionMonitored;
+            if (lastResult != null)
+            {
+                if (result.RefreshTaskState == "Not checked")
+                    result.RefreshTaskState = lastResult.RefreshTaskState;
+                result.DesktopAutoStart = result.DesktopAutoStart || lastResult.DesktopAutoStart;
+            }
+            lastResult = result;
+            SyncVisualState();
+
+            string vpn = String.IsNullOrWhiteSpace(result.VpnName) ? "VPN" : result.VpnName;
+            string exit = String.IsNullOrWhiteSpace(result.ExitMaskedIp) ? "" : " " + result.ExitMaskedIp + " " + result.ExitCountry;
+            SetTrayText("Guarding Claude via " + vpn + exit);
+            if (first && mode == "Launch" && !IsVisible)
+                tray.ShowBalloonTip(3000,
+                    UiStrings.T("Guarding Claude Desktop", "正在守卫 Claude Desktop"),
+                    UiStrings.T("Double-click the tray icon to restore.", "双击托盘图标可恢复主窗口。"),
+                    Forms.ToolTipIcon.Info);
+        }
+
         private void ActionCompleted(string finishedMode, GuardResult result)
         {
             if (!IsLoaded)
                 return;
+            bool monitored = (lastResult != null && lastResult.SessionMonitored) ||
+                (result != null && result.AdoptedSession);
             activeMode = null;
             SetTrayText("Claude Guard " + GuardEngine.VersionText);
 
+            if (finishedMode == "Adopt" && result != null && !result.Ready && !result.Ok)
+            {
+                int remaining;
+                ReadClientProcessSignature(out remaining);
+                result.RunningClaudeCount = monitored ? remaining : Math.Max(result.RunningClaudeCount, remaining);
+                if (monitored && remaining == 0)
+                    result.Claude = "Not checked";
+            }
             lastResult = result;
             SyncVisualState();
+            if (finishedMode == "Repair" && result != null && result.Ok)
+            {
+                TriggerStatusCheck();
+                return;
+            }
 
-            if (finishedMode == "Launch")
+            if (finishedMode == "Launch" || (finishedMode == "Adopt" && monitored))
             {
                 if (result == null || !result.Ok)
                 {
                     RestoreWindow();
                     tray.ShowBalloonTip(5000,
-                        UiStrings.T("Claude Guard Protection Triggered", "Claude Guard 已触发熔断保护"),
+                        monitored
+                            ? UiStrings.T("Claude Guard Protection Triggered", "Claude Guard 已触发熔断保护")
+                            : UiStrings.T("Could not start guarded Claude", "未能启动受保护的 Claude"),
                         result == null ? UiStrings.T("Guard session ended.", "守卫会话已中断。") : result.Message,
                         Forms.ToolTipIcon.Warning);
                 }
@@ -586,10 +718,11 @@ namespace ClaudeGuardNative
                 }
             }
 
-            if (finishedMode == "Status" && pendingAutoLaunch)
+            if ((finishedMode == "Status" || finishedMode == "Adopt") && pendingAutoLaunch)
             {
                 pendingAutoLaunch = false;
-                if (result != null && (result.Ready || result.CanRepair))
+                if (finishedMode == "Status" && CanLaunchDesktop(result, sessionZone) &&
+                    result.RunningClaudeCount == 0)
                     StartGuardedDesktopLaunch();
             }
         }
@@ -611,6 +744,11 @@ namespace ClaudeGuardNative
                 railRefreshValue.Text = UiStrings.T("Active", "运行中");
                 railRefreshValue.Foreground = BrushFrom("#15803D");
             }
+            else if (taskState != null && taskState.StartsWith("Refresh failed (", StringComparison.Ordinal))
+            {
+                railRefreshValue.Text = UiStrings.T("Last run failed", "上次刷新失败");
+                railRefreshValue.Foreground = BrushFrom("#B42318");
+            }
             else if (String.Equals(taskState, "Not installed", StringComparison.OrdinalIgnoreCase))
             {
                 railRefreshValue.Text = UiStrings.T("Not set", "未安装");
@@ -631,21 +769,52 @@ namespace ClaudeGuardNative
 
             // Tray menu item enablement
             bool idle = activeMode == null;
+            bool noClients = lastResult != null && lastResult.RunningClaudeCount == 0;
             trayCheckItem.Enabled = idle;
-            trayOpenDesktopItem.Enabled = idle && lastResult != null && (lastResult.Ready || lastResult.CanRepair);
-            trayOpenCliItem.Enabled = idle && lastResult != null && lastResult.CliReady &&
-                (lastResult.CanRepair || String.Equals(lastResult.Firewall, "Effective blocks verified", StringComparison.OrdinalIgnoreCase)) &&
-                String.Equals(lastResult.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase) &&
-                !String.Equals(lastResult.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase) &&
-                !String.Equals(lastResult.ExitStatus, "Probe failed", StringComparison.OrdinalIgnoreCase) &&
-                hasConsole;
+            trayOpenDesktopItem.Enabled = idle && noClients && CanLaunchDesktop(lastResult, sessionZone);
+            trayOpenCliItem.Enabled = idle && noClients && hasConsole && CanLaunchCli(lastResult, sessionZone);
             trayStopClaudeItem.Enabled = idle;
+        }
+
+        internal static bool CanLaunchDesktop(GuardResult result, string requestedZone)
+        {
+            return result != null && TimeZoneAllowsLaunch(result, requestedZone) &&
+                (result.Ready || result.CanRepair || (result.DesktopReady && result.TimeZoneStatus == "Mismatch"));
+        }
+
+        internal static bool CanLaunchCli(GuardResult result, string requestedZone)
+        {
+            return result != null && result.CliReady && TimeZoneAllowsLaunch(result, requestedZone) &&
+                (result.CanRepair || String.Equals(result.Firewall, "Effective blocks verified", StringComparison.OrdinalIgnoreCase)) &&
+                String.Equals(result.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase) &&
+                !String.Equals(result.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase) &&
+                !String.Equals(result.ExitStatus, "Probe failed", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool SessionTimeZoneConflicts(GuardResult result, string requestedZone)
+        {
+            return !String.IsNullOrEmpty(result.ExitTimeZone) && !String.IsNullOrEmpty(requestedZone) &&
+                requestedZone != "Auto" && requestedZone != result.ExitTimeZone;
+        }
+
+        private static bool TimeZoneAllowsLaunch(GuardResult result, string requestedZone)
+        {
+            if (result.TimeZoneStatus == "Unknown" || SessionTimeZoneConflicts(result, requestedZone))
+                return false;
+            if (result.TimeZoneStatus != "Mismatch")
+                return true;
+            return !String.IsNullOrEmpty(result.ExitTimeZone) &&
+                (requestedZone == "Auto" || requestedZone == result.ExitTimeZone) &&
+                result.Route == "VPN route verified" && result.Firewall == "Effective blocks verified" &&
+                result.ExitStatus == "Verified";
         }
 
         private static GuardIconState ComputeIconState(GuardResult r, string mode)
         {
-            if (mode == "Launch")
+            if (r != null && r.SessionMonitored)
                 return GuardIconState.Ready;
+            if (mode != null)
+                return GuardIconState.Warning;
             if (r == null)
                 return GuardIconState.Warning;
             if (r.Ready)
@@ -655,48 +824,38 @@ namespace ClaudeGuardNative
             bool routeBad = !String.Equals(r.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase);
             bool exitBad = String.Equals(r.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase) ||
                            String.Equals(r.ExitStatus, "Probe failed", StringComparison.OrdinalIgnoreCase);
-            if (proxyConflict || routeBad || exitBad)
+            if (proxyConflict || routeBad || exitBad || r.TimeZoneStatus == "Mismatch" || r.TimeZoneStatus == "Unknown")
                 return GuardIconState.Blocked;
             return GuardIconState.Warning;
         }
 
         private void StartGuardedDesktopLaunch()
         {
-            if (activeMode != null)
+            if (activeMode != null || !CanLaunchDesktop(lastResult, sessionZone) || lastResult.RunningClaudeCount > 0)
                 return;
-            string vpnTag = (lastResult != null && !String.IsNullOrWhiteSpace(lastResult.VpnName)) ? lastResult.VpnName : "VPN";
-            string exitTag = (lastResult != null && !String.IsNullOrWhiteSpace(lastResult.ExitMaskedIp))
-                ? (" " + lastResult.ExitMaskedIp + (String.IsNullOrWhiteSpace(lastResult.ExitCountry) ? "" : " " + lastResult.ExitCountry))
-                : "";
-            SetTrayText("Guarding Claude via " + vpnTag + exitTag);
-
             StartAction("Launch");
-
             if (UiStrings.AutoMinimizeToTray)
-            {
                 Hide();
-                tray.ShowBalloonTip(3000,
-                    UiStrings.T("Guarding Claude Desktop", "正在守卫 Claude Desktop"),
-                    UiStrings.T("Monitoring via " + vpnTag + exitTag + ". Double-click tray icon to restore.",
-                        "已通过 " + vpnTag + exitTag + " 静默守卫运行，双击托盘图标可随时恢复主窗口。"),
-                    Forms.ToolTipIcon.Info);
-            }
         }
 
         private void ConfirmConfiguration()
         {
             if (activeMode != null)
                 return;
-            MessageBoxResult choice = MessageBox.Show(this,
-                UiStrings.T(
+            bool repair = lastResult != null && lastResult.CanRepair && lastResult.RunningClaudeCount > 0;
+            string description = repair
+                ? UiStrings.T("Add missing Windows Firewall rules for the saved VPN? Windows will ask for administrator permission.",
+                    "要为已保存的 VPN 补齐缺少的 Windows 防火墙规则吗？Windows 将请求管理员权限。")
+                : UiStrings.T(
                     "Apply Windows Firewall rules that lock Claude to the verified VPN/TUN adapter? Windows will ask for administrator permission.",
-                    "确定应用 Windows 防火墙规则，将 Claude 锁定在已核验的 VPN/TUN 网卡上？Windows 将请求管理员权限。"),
+                    "确定应用 Windows 防火墙规则，将 Claude 锁定在已核验的 VPN/TUN 网卡上？Windows 将请求管理员权限。");
+            MessageBoxResult choice = MessageBox.Show(this, description,
                 "Claude Guard",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Question,
                 MessageBoxResult.No);
             if (choice == MessageBoxResult.Yes)
-                StartAction("Configure");
+                StartAction(repair ? "Repair" : "Configure");
         }
 
         private void ConfirmStopClaude()
@@ -717,6 +876,8 @@ namespace ClaudeGuardNative
 
         private void LaunchGuardedCliTerminal()
         {
+            if (activeMode != null || !CanLaunchCli(lastResult, sessionZone) || lastResult.RunningClaudeCount > 0)
+                return;
             string console = GuardEngine.FindSiblingConsole();
             if (console == null)
             {
@@ -748,9 +909,14 @@ namespace ClaudeGuardNative
 
         private void OpenWindowsProxySettings()
         {
+            OpenWindowsSettings("ms-settings:network-proxy");
+        }
+
+        private void OpenWindowsSettings(string uri)
+        {
             try
             {
-                using (Process process = Process.Start(new ProcessStartInfo("ms-settings:network-proxy") { UseShellExecute = true }))
+                using (Process process = Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true }))
                 {
                 }
             }
@@ -904,20 +1070,21 @@ namespace ClaudeGuardNative
 
         private void OnWindowClosing(object sender, CancelEventArgs e)
         {
-            if (activeMode == "Launch")
+            if (activeMode == "Launch" || activeMode == "Adopt")
             {
                 e.Cancel = true;
                 Hide();
                 tray.ShowBalloonTip(3000,
-                    UiStrings.T("Claude Guard", "Claude Guard 守卫中"),
-                    UiStrings.T("Minimized to system tray while guarding Claude Desktop. Double-click the tray icon to restore.",
-                        "已最小化到系统托盘继续静默守卫 Claude Desktop，双击托盘图标可恢复主窗口。"),
+                    "Claude Guard",
+                    UiStrings.T("Claude Guard is still open in the system tray. Double-click the tray icon to restore.",
+                        "Claude Guard 仍在系统托盘中运行，双击托盘图标可恢复主窗口。"),
                     Forms.ToolTipIcon.Info);
             }
         }
 
         private void OnWindowClosed(object sender, EventArgs e)
         {
+            sessionPoll.Stop();
             tray.Visible = false;
             trayMenu.Dispose();
             tray.Dispose();
