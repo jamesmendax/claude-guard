@@ -1,4 +1,4 @@
-# Known Limitations and Scope Boundaries (Native Guard 2.0.7)
+# Known Limitations and Scope Boundaries (Native Guard 2.0.8)
 
 This document records what **Claude Guard Native** verifies, what it does **not** cover, and which scenarios require live testing on your own Windows environment.
 
@@ -44,4 +44,4 @@ This document records what **Claude Guard Native** verifies, what it does **not*
 - **Offline test suite**: Verifies route, proxy and firewall policy, exit probe retry behavior and diagnostic fields, standalone CLI launch and trip behavior, Windows shutdown confirmation using an idle process, and session time-zone recovery.
 - **Live acceptance**: Real VPN disconnect/reconnect behavior, packet-level leak verification, and production Microsoft Store / Claude Code updates must be verified on a real Windows host or disposable VM using `native/Verify-LiveGuard.ps1`.
 
-- Native 2.0.7 manual exit probes require a locally verified full-tunnel VPN and pin the HTTPS socket to its source IPv4 and interface identity. Windows DNS and certificate revocation lookups are system-owned; this is not packet-level proof. See docs/windows-local-improvements.md for the remaining comparison gaps.
+- Native 2.0.8 manual exit probes require a locally verified full-tunnel VPN and pin the HTTPS socket to its source IPv4 and interface identity. Windows DNS and certificate revocation lookups are system-owned; this is not packet-level proof. See docs/windows-local-improvements.md for the remaining comparison gaps.

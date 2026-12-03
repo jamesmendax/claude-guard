@@ -790,24 +790,90 @@ Assert-Throws { Set-GuardNativeProtection -Refresh } 'another Windows user'
 Assert-Check ($script:CreateCount -eq 0 -and $script:WriteCount -eq 0) 'Refresh rejects a different policy owner before writing.'
 
 & {
+    . (Join-Path $PSScriptRoot 'ApplicationInventory.ps1')
+    $discoverRegistration = ${function:Get-GuardRegisteredCoworkServices}
     $servicePath = 'C:\NativeGuardFixture\Store\cowork-svc.exe'
     $desktopProcess = [pscustomobject]@{ SessionId = 1; ProcessName = 'Claude'; Id = 43; Path = $script:FixtureExe }
     $serviceProcess = [pscustomobject]@{ SessionId = 0; ProcessName = 'cowork-svc'; Id = 44; Path = $servicePath }
-    $service = [pscustomobject]@{ State = 'Running'; StartName = 'LocalSystem'; ProcessId = 44; PathName = ('"' + $servicePath + '"') }
+    $service = [pscustomobject]@{ Name = 'CoworkVMServiceStore'; Running = $true; Id = 44; Path = $servicePath; ResolvedPath = $servicePath }
+    $trustedRegistration = $true
+    $duplicateService = $false
+    $signedService = $false
+    $rawService = [pscustomobject]@{ Name = 'CoworkVMService'; State = 'Running'; StartName = 'LocalSystem'; ProcessId = 44; PathName = '' }
     $inventory = [pscustomobject]@{
         Programs = @($script:FixtureExe, $servicePath)
         Packages = @([pscustomobject]@{ Family = 'AnthropicPBC.Claude_fnn82j28hfe8t'; Root = 'C:\NativeGuardFixture\Store' })
+        Services = @($service)
     }
-    function Get-GuardRunningProcesses($Inventory) { @($serviceProcess, $desktopProcess) }
+    function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers) {
+        $serviceProcess
+        if ($desktopProcess) { $desktopProcess }
+    }
+    function Get-GuardRegisteredCoworkServices {
+        if ($trustedRegistration) { $service } else { & $discoverRegistration }
+        if ($duplicateService) { $service }
+    }
     function Get-CimInstance($ClassName, $Filter) {
-        if ($ClassName -ne 'Win32_Service' -or $Filter -cne "Name='CoworkVMServiceStore'") { throw 'Unexpected service query.' }
-        $service
+        if ($ClassName -ne 'Win32_Service' -or $Filter -cne "Name='CoworkVMServiceStore' OR Name='CoworkVMService'") { throw 'Unexpected service query.' }
+        $rawService
     }
-    function Test-GuardAnthropicSignature([string]$Path) { $Path -ieq $servicePath }
+    function Test-GuardAnthropicSignature([string]$Path) { $signedService -and $Path -ieq $logical }
     $clients = @(Get-GuardNativeClientProcesses $inventory)
     Assert-Check ($clients.Count -eq 1 -and $clients[0].Id -eq 43 -and $servicePath -in $inventory.Programs) 'The signed Store service retains firewall coverage without counting as an open Claude session.'
-    $service.ProcessId = 45
+    $service.Id = 45
     Assert-Check (@(Get-GuardNativeClientProcesses $inventory).Count -eq 2) 'A process that does not match the registered service still blocks rule replacement.'
+
+    $websiteRoot = 'C:\NativeGuardFixture\WindowsApps\Claude'
+    $websiteResolvedRoot = Join-Path $PSScriptRoot 'Website Claude Storage'
+    $logical = Join-Path $websiteRoot 'app\resources\cowork-svc.exe'
+    $physical = Join-Path $websiteResolvedRoot 'app\resources\cowork-svc.exe'
+    $websitePackage = [pscustomobject]@{ Family = 'Claude_pzs8sxrjxfjjc'; Root = $websiteRoot; ResolvedRoot = $websiteResolvedRoot }
+    $inventory.Packages = @($websitePackage)
+    $inventory.Programs = @($script:FixtureExe, $logical, $physical)
+    $service.Name = 'CoworkVMService'
+    $service.Id = 44
+    $service.Path = $logical
+    $service.ResolvedPath = $physical
+    $serviceProcess.Path = $physical
+    $clients = @(Get-GuardNativeClientProcesses $inventory)
+    Assert-Check (
+        $clients.Count -eq 1 -and $clients[0].Id -eq 43 -and $logical -in $inventory.Programs -and $physical -in $inventory.Programs
+    ) 'The website package service is background when its process uses the covered physical executable.'
+
+    $service.Path = $physical
+    $serviceProcess.Path = $logical
+    Assert-Check (@(Get-GuardNativeClientProcesses $inventory).Id -eq 43) 'The registered physical and logical service paths identify the same website package executable.'
+    $desktopProcess = $null
+    Assert-Check (@(Get-GuardNativeClientProcesses $inventory).Count -eq 0) 'A website service alone leaves no open Claude user session.'
+    $desktopProcess = [pscustomobject]@{ SessionId = 1; ProcessName = 'Claude'; Id = 43; Path = $script:FixtureExe }
+
+    foreach ($case in @(
+        @{ Record = $service; Property = 'Name'; Value = 'CoworkVMServiceStore'; Reason = 'the wrong registered service name' }
+        @{ Record = $service; Property = 'Id'; Value = 45; Reason = 'a different registered PID' }
+        @{ Record = $service; Property = 'Running'; Value = $false; Reason = 'a stopped registration' }
+        @{ Record = $service; Property = 'Path'; Value = 'C:\Outside\cowork-svc.exe'; Reason = 'a registration path outside the package' }
+        @{ Record = $serviceProcess; Property = 'Path'; Value = 'C:\Outside\cowork-svc.exe'; Reason = 'a different running image' }
+        @{ Record = $serviceProcess; Property = 'SessionId'; Value = 1; Reason = 'a non-service Windows session' }
+        @{ Record = $websitePackage; Property = 'ResolvedRoot'; Value = 'C:\UnrelatedPackage'; Reason = 'an unexpected physical package root' }
+        @{ Record = $inventory; Property = 'Programs'; Value = @($script:FixtureExe, $logical); Reason = 'missing executable coverage' }
+    )) {
+        $property = $case.Record.PSObject.Properties[$case.Property]
+        $previous = $property.Value
+        $property.Value = $case.Value
+        try {
+            Assert-Check (@(Get-GuardNativeClientProcesses $inventory -DetectNewWorkers).Count -eq 2) "The website worker blocks rule replacement with $($case.Reason)."
+        } finally { $property.Value = $previous }
+    }
+
+    $trustedRegistration = $false
+    $rawService.PathName = '"' + $logical + '"'
+    Assert-Check (@(Get-GuardNativeClientProcesses $inventory).Count -eq 2) 'A cached website service remains counted when fresh signature verification fails.'
+    $signedService = $true
+    $rawService.StartName = 'FixtureUser'
+    Assert-Check (@(Get-GuardNativeClientProcesses $inventory).Count -eq 2) 'A registered signed website service remains counted when it runs outside LocalSystem.'
+    $trustedRegistration = $true
+    $duplicateService = $true
+    Assert-Check (@(Get-GuardNativeClientProcesses $inventory).Count -eq 2) 'Multiple trusted service records cannot hide a process with an ambiguous PID.'
 }
 
 & {

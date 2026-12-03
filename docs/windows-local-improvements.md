@@ -1,4 +1,4 @@
-# Claude Guard 2.0.7：Windows 本地能力对照与改进
+# Claude Guard 2.0.8：Windows 本地能力对照与改进
 
 ## 固定范围
 
@@ -14,7 +14,7 @@
 
 ## 取舍与实现
 
-| 能力 | 我们现有的优势或边界 | 2.0.7 处理 |
+| 能力 | 我们现有的优势或边界 | 2.0.8 处理 |
 | --- | --- | --- |
 | 本地架构 | 系统自带工具可构建，不需要 .NET 8 / WebView2 SDK | 保留 |
 | 路由与防火墙 | 枚举公网 IPv4 路由区间，可发现更具体的物理旁路；非 VPN 接口和全 IPv6 有应用级阻断 | 保留既有严格策略，不为兼容旁路而放宽 |
@@ -24,6 +24,7 @@
 | 检测证据时间 | 旧界面会因重绘更新“上次校验”；导出只有报告生成时间 | 传递真实检查与出口探测时间；重绘不刷新证据，旧出口结果保留原时间，缺失显示 Unknown |
 | Desktop / CLI 和 MCP | 识别签名 Desktop、MSIX 和 Code worker；清理保护 MCP | 保留并运行原有回归 |
 | 官网 MSIX | 旧版把官网直装的签名类别当作异常，导致桌面端和同机 CLI 都无法完成识别 | 核验官网包的注册族、发布者、清单和桌面程序签名，覆盖 Windows 应用卷中注册路径及实际程序路径 |
+| Cowork 后台服务 | 官网版的受信服务曾被识别为正在使用的客户端，阻止首次配置 | 核对 Windows 服务注册、运行进程和已覆盖的程序路径；在退出客户端后允许配置，并继续覆盖该服务 |
 | STUN / WebRTC、ASN、信誉、出口漂移历史 | 对照项目拥有额外诊断面板；本次没有实现同等诊断矩阵 | 未声称补齐；现有应用级 UDP 路径约束也不等于做过 WebRTC 实测 |
 | 多账号、加密账号快照、OTA、WFP 内核锁 | 属于独立产品与维护能力 | 不在这次兼容增强中替换我们的架构；不把防火墙规则宣称为 WFP 严格模式 |
 
@@ -39,4 +40,4 @@ Windows 实机安装验证覆盖官网签名 MSIX 的注册入口、应用卷上
 
 运行 `native/Build-NativeGuard.ps1`，再运行 `Test-NetworkAdapters.ps1`、`Test-FirewallPolicy.ps1`、`Test-DesktopCodeInventory.ps1`、`Test-NativeGuard.ps1`、`Test-ExitAndMonitor.ps1`、`Test-GuardShutdown.ps1` 和 `Test-EvidenceFreshness.ps1`。CI 已加入时间证据测试。
 
-便携使用须将两个 2.0.7 EXE 与 `SHA256SUMS.txt` 放在同一目录。源码和测试可从本仓库直接构建。
+便携使用须将两个 2.0.8 EXE 与 `SHA256SUMS.txt` 放在同一目录。源码和测试可从本仓库直接构建。

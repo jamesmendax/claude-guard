@@ -338,26 +338,36 @@ function Assert-GuardNativeCoverage($State, $Context) {
 function Get-GuardNativeClientProcesses($Inventory, [switch]$DetectNewWorkers) {
     $running = @(Get-GuardRunningProcesses $Inventory -DetectNewWorkers:$DetectNewWorkers)
     $background = @($running | Where-Object { $_.SessionId -eq 0 -and $_.ProcessName -ieq 'cowork-svc' })
-    if ($background.Count) {
-        $service = Get-CimInstance Win32_Service -Filter "Name='CoworkVMServiceStore'" -ErrorAction Stop
-        $instance = @($background | Where-Object Id -EQ $service.ProcessId)
-        if ($service.State -eq 'Running' -and $service.StartName -eq 'LocalSystem' -and $instance.Count -eq 1) {
-            $image = [string]$instance[0].Path
-            $registered = [string]$service.PathName
-            $pathMatches = $registered -match '^\s*(?:"([^"]+)"|(.+?\.exe))(?=\s|$)'
-            $servicePath = if ($pathMatches) { $Matches[1] + $Matches[2] }
-            $packageRoot = @($Inventory.Packages | Where-Object {
-                $_.Family -eq 'AnthropicPBC.Claude_fnn82j28hfe8t' -and
-                    $image.StartsWith($_.Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
-            })
-            # The signed Windows service still has outbound rules. It is not an open Desktop or CLI session.
-            if ($image -and $image -ieq $servicePath -and $packageRoot.Count -eq 1 -and
-                (Test-GuardAnthropicSignature $image)) {
-                return @($running | Where-Object Id -NE $instance[0].Id)
-            }
-        }
+    if (!$background.Count -or !$Inventory.Packages) { return $running }
+
+    $families = @{
+        CoworkVMServiceStore = 'AnthropicPBC.Claude_fnn82j28hfe8t'
+        CoworkVMService = 'Claude_pzs8sxrjxfjjc'
     }
-    $running
+    $services = @(Get-GuardRegisteredCoworkServices | Where-Object Running)
+    $excluded = [Collections.Generic.HashSet[int]]::new()
+    foreach ($process in $background) {
+        $registered = @($services | Where-Object Id -EQ $process.Id)
+        if ($registered.Count -ne 1 -or !$registered[0].Name) { continue }
+        $service = $registered[0]
+        $family = $families[$service.Name]
+        if (!$family) { continue }
+        $packages = @($Inventory.Packages | Where-Object Family -CEQ $family)
+        if ($packages.Count -ne 1 -or !$packages[0].Root) { continue }
+        $package = $packages[0]
+        $resolvedRoot = if ($package.ResolvedRoot) { $package.ResolvedRoot } else { $package.Root }
+        if (!$service.ResolvedPath -or !(Test-GuardPathWithin $service.ResolvedPath $resolvedRoot)) { continue }
+
+        $relative = $service.ResolvedPath.Substring($resolvedRoot.TrimEnd('\').Length + 1)
+        $logicalPath = Join-Path $package.Root $relative
+        $paths = @($logicalPath, $service.ResolvedPath)
+        if ($service.Path -inotin $paths -or $process.Path -inotin $paths -or $Inventory.Programs -inotcontains $logicalPath -or
+            $Inventory.Programs -inotcontains $service.ResolvedPath) { continue }
+
+        # Keep the service's outbound coverage while counting only its user-session clients.
+        $null = $excluded.Add($process.Id)
+    }
+    $running | Where-Object { !$excluded.Contains($_.Id) }
 }
 
 function Get-GuardNativeStatus([switch]$Cli) {

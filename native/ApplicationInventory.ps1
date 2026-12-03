@@ -422,6 +422,7 @@ function Get-GuardRegisteredCoworkServices {
         $path = [Environment]::ExpandEnvironmentVariables($Matches[1] + $Matches[2])
         if ([IO.Path]::GetFileName($path) -ine 'cowork-svc.exe' -or -not (Test-GuardAnthropicSignature $path)) { continue }
         [pscustomobject]@{
+            Name = [string]$service.Name
             Id = [int]$service.ProcessId
             Running = $service.State -eq 'Running'
             Path = $path
@@ -466,7 +467,7 @@ function Get-GuardInventory {
             }
         }
         $root = [IO.Path]::GetFullPath($package.InstallLocation).TrimEnd('\')
-        $directRoot = if ($direct) { [ClaudeGuardNative.ApplicationInterop]::FinalPath($root) }
+        $resolvedRoot = [ClaudeGuardNative.ApplicationInterop]::FinalPath($root)
         Add-GuardInstallInventory $root $programs $roots
         foreach ($path in Get-GuardDesktopCodeExecutables $local $package.PackageFamilyName $desktopCodeRoots) {
             $null = $programs.Add($path)
@@ -475,6 +476,7 @@ function Get-GuardInventory {
         $packages.Add([pscustomobject]@{
             Family = $package.PackageFamilyName
             Root = $root
+            ResolvedRoot = $resolvedRoot
             Sid = [ClaudeGuardNative.ApplicationInterop]::PackageSid($package.PackageFamilyName)
         })
         foreach ($entry in $entries) {
@@ -483,7 +485,7 @@ function Get-GuardInventory {
             if (Test-GuardPathWithin $path $root) {
                 if (-not $programs.Contains($path)) { throw 'Windows did not expose the registered Claude Desktop executable.' }
                 $desktopPaths.Add($path)
-                if ($direct) { $directDesktops[$path] = Join-Path $directRoot $path.Substring($root.Length + 1) }
+                if ($direct) { $directDesktops[$path] = Join-Path $resolvedRoot $path.Substring($root.Length + 1) }
             } elseif ($direct) {
                 throw 'The registered Claude Desktop launcher resolves outside its registered package.'
             }

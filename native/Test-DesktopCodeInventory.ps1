@@ -198,6 +198,7 @@ try {
         $direct = Get-GuardInventory
         Assert-InventoryCase (
             $direct.Packages.Count -eq 1 -and $direct.Packages[0].Family -ceq 'Claude_pzs8sxrjxfjjc' -and
+            $direct.Packages[0].Root -ieq $installRoot -and $direct.Packages[0].ResolvedRoot -ieq $actualInstallRoot -and
             $direct.Packages[0].Sid -like 'S-1-15-2-*' -and $direct.DesktopPaths.Count -eq 1 -and
             $direct.DesktopPaths[0] -ieq $desktop -and $direct.DesktopProcessPaths.Count -eq 2 -and
             $direct.DesktopProcessPaths -contains $desktop -and $direct.DesktopProcessPaths -contains $actualDesktop -and
