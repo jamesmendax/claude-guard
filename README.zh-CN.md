@@ -2,7 +2,9 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-**2.0.8 更新**支持识别官网 MSIX 的签名 Cowork 后台服务。客户端退出后，后台服务仍纳入防火墙覆盖，也允许继续配置规则。本版包含 D 盘等非系统应用卷支持、固定网卡的出口探测、八个出口地区的会话时区匹配，以及路由与出口验证时间。完整对照与验证边界见[改进说明](docs/windows-local-improvements.md)。
+**2.0.9 更新**　在只安装原生 Claude Code 的电脑上，总览会识别通过签名核验的命令行程序。刷新页面或切换语言会保留上次检查时间。检查失败时，总览会同时显示本次检查完成时间和上次就绪时间。出口探测失败后也可以在总览重试。
+
+**2.0.8 更新**　支持识别官网 MSIX 的签名 Cowork 后台服务。客户端退出后，后台服务仍纳入防火墙覆盖，也允许继续配置规则。本版包含 D 盘等非系统应用卷支持、固定网卡的出口探测、八个出口地区的会话时区匹配，以及路由与出口验证时间。完整对照与验证边界见[改进说明](docs/windows-local-improvements.md)。
 
 **Claude Guard Native** 是一个开源、零外部 SDK 依赖的 Windows x64 本机守卫工具，面向 **Claude Desktop** 与原生 **Claude Code CLI**。它校验 Windows 公网 IPv4 路由是否统一落在已识别的全隧道 VPN / TUN 网卡上，通过 Windows Defender 防火墙为已识别的 Anthropic 签名程序及核验通过的应用包阻断非 VPN 网卡出站与 IPv6，在会话期间通过 Windows IP Helper 事件监听网络变化，并支持可选的只读 IPv4 TLS 公网出口核验、MCP 保护型桌面卫生清理以及可逆的时区、区域/输入法和加密 DNS（DoH）控制。
 
@@ -21,7 +23,7 @@
 - **精细化代理 / WPAD 冲突诊断**：明确区分进程环境变量、Windows 手动代理、PAC 脚本、WPAD 自动检测与 WinHTTP 代理，拦截时内联给出修复指引并直达 Windows 代理设置页。
 - **实时中英双语切换与完整命令行套件**：侧栏底部一键切换 `中 | EN`，内置区域/输入法工具（`--region`）、会话临时时区自动恢复、加密 DNS（DoH）、安装包 SHA-256 校验（`--verify-package`）与脱敏诊断报告导出。
 
-👉 **[Native Guard 2.0.8 详细说明、命令行与构建指南](native/README.md)** · **[已知边界与限制](native/LIMITATIONS.md)** · **[发布页 (Releases)](https://github.com/jamesmendax/claude-guard/releases)**
+👉 **[Native Guard 2.0.9 详细说明、命令行与构建指南](native/README.md)** · **[已知边界与限制](native/LIMITATIONS.md)** · **[发布页 (Releases)](https://github.com/jamesmendax/claude-guard/releases)**
 
 ### 快速构建与离线测试（Windows x64）
 
@@ -33,6 +35,7 @@ powershell.exe -NoProfile -File .\native\Test-DesktopCodeInventory.ps1
 .\native\Test-NativeGuard.ps1
 .\native\Test-ExitAndMonitor.ps1
 .\native\Test-GuardShutdown.ps1
+.\native\Test-EvidenceFreshness.ps1
 ```
 
 只读检查当前宿主机状态并生成实机/虚拟机手动验收清单：
@@ -54,12 +57,12 @@ iscc .\native\installer\ClaudeGuardNative.iss
 仓库中的 `package/`、`release/`、`runtime/`、`tests/` 与 `tools/` 目录保留了早期 **Claude Guard 1.0.4** 的原创源码与测试夹具。
 
 - 由于 1.0.4 完整安装包曾依赖 `gruskry/claude-vpn-guard` 的 8 个历史脚本（其锁定版本未附带再分发许可证），这些脚本和完整 1.0.4 安装包未纳入公开仓库，因此**不能从本公开仓库直接构建 1.0.4 完整安装包**。
-- 如需可直接从公开源码完整构建并运行的成品，请使用 [`native/`](native/) 目录下的 **Native Guard 2.0.8**。
+- 如需可直接从公开源码完整构建并运行的成品，请使用 [`native/`](native/) 目录下的 **Native Guard 2.0.9**。
 - 第三方声明见 [NOTICE.md](NOTICE.md)，历史校验和见 [checksums/](checksums/)。
 
 ## 仓库目录结构
 
-- `native/` — **当前活跃主线**：Native Guard 2.0.8 完整源码（含 `ui/` 原生 WPF 模块与 `assets/` 矢量图标）、覆盖防火墙、路由与桌面端 Code 子进程的离线测试、只读实机验收脚本、Inno Setup 脚本与已知边界文档。
+- `native/` — **当前活跃主线**：Native Guard 2.0.9 完整源码（含 `ui/` 原生 WPF 模块与 `assets/` 矢量图标）、覆盖防火墙、路由与桌面端 Code 子进程的离线测试、只读实机验收脚本、Inno Setup 脚本与已知边界文档。
 - `.github/workflows/native-guard-ci.yml` — Windows 自动化 CI，覆盖 Windows PowerShell 5.1 与 PowerShell 7 构建和全部离线测试。
 - `package/`、`release/`、`runtime/`、`tests/`、`tools/` — 历史 1.0.4 Bettbox/WFP 公开源码归档与测试夹具。
 

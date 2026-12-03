@@ -1,6 +1,11 @@
-# Claude Guard Native 2.0.8
+# Claude Guard Native 2.0.9
 
-Version 2.0.8 improves Windows package recognition and local exit checks.
+Version 2.0.9 fixes two Windows Overview issues.
+
+- On a CLI-only installation the Overview selects the verified native Claude Code executable. Returning from setup, rechecking or stopping a session preserves the client selection. Guard continues to verify the route and effective firewall rules before allowing a launch.
+- The completed check time survives changes to the language, settings and session display. After a failed check the Overview shows both the attempt time and the last ready time. After an exit probe failure the Overview offers a retry.
+
+Version 2.0.8 improved Windows package recognition and local exit checks.
 
 - **Official Claude Desktop MSIX:** recognizes the Anthropic website package after verifying the Windows registration, manifest, and Authenticode publisher of its registered launcher. For a package on another Windows app volume, Guard includes both the registered and physical executable paths in its firewall inventory.
 - **Cowork service during setup:** the verified website MSIX service can stay running in Windows Session 0 while Guard configures its firewall rules. Close the interactive Claude clients before setup. The service executable stays in the firewall inventory.
@@ -10,7 +15,7 @@ Version 2.0.8 improves Windows package recognition and local exit checks.
 
 See [the source comparison and validation scope](../docs/windows-local-improvements.md).
 
-This folder contains the complete source for Windows x64 **Native Guard 2.0.8**. The build uses tools included with Windows to produce the WPF app (`ClaudeGuardNative-2.0.8-x64.exe`) and the console app (`ClaudeGuardNativeConsole-2.0.8-x64.exe`).
+This folder contains the complete source for Windows x64 **Native Guard 2.0.9**. The build uses tools included with Windows to produce the WPF app (`ClaudeGuardNative-2.0.9-x64.exe`) and the console app (`ClaudeGuardNativeConsole-2.0.9-x64.exe`).
 
 > Read [LIMITATIONS.md](LIMITATIONS.md) for scope boundaries, policy caveats, and the distinction between offline-verified checks and live-environment verification.
 
@@ -48,22 +53,22 @@ Version 2.0.1 prevents tray exit from interrupting an active guard, preserves ne
 | **Desktop Hygiene (`桌面卫生`)** | Scan Classic & Store MSIX Claude Desktop folders, inspect Windows auto-start race risks, archive old cache/cookies/logs with strict `claude_desktop_config.json` (MCP) protection, 1-click restore from timestamped backups, and fingerprint-browser OAuth login tip. |
 | **System (`系统与维护`)** | Apply/refresh or remove Windows Firewall rules, create a guarded Desktop shortcut (`--launch-desktop`), install/disable the 5-minute background refresh task, configure optional temporary session time zone, open Windows Region/Input (`--region`) and Encrypted DNS (DoH) tools, verify SHA-256 checksums, open logs, export masked diagnostics, or uninstall. |
 
-The standalone region and input window also launches directly with `ClaudeGuardNative-2.0.8-x64.exe --region`, and guarded Desktop auto-launch works via `ClaudeGuardNative-2.0.8-x64.exe --launch-desktop`.
+The standalone region and input window also launches directly with `ClaudeGuardNative-2.0.9-x64.exe --region`, and guarded Desktop auto-launch works via `ClaudeGuardNative-2.0.9-x64.exe --launch-desktop`.
 
 ## Portable and console use
 
-Keep the two executables and `SHA256SUMS.txt` together in the download folder or `native/.build/`. Double-click `ClaudeGuardNative-2.0.8-x64.exe` for the main window, or use the console:
+Keep the two executables and `SHA256SUMS.txt` together in the download folder or `native/.build/`. Double-click `ClaudeGuardNative-2.0.9-x64.exe` for the main window, or use the console:
 
 ```powershell
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --verify-package
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --status
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --status --cli
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --check-exit
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --check-exit --host claude.ai --allow-country US,JP
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --desktop
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --cli
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --cli --time-zone "Tokyo Standard Time" -- --help
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --stop-claude
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --verify-package
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --status
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --status --cli
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --check-exit
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --check-exit --host claude.ai --allow-country US,JP
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --desktop
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --cli
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --cli --time-zone "Tokyo Standard Time" -- --help
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --stop-claude
 ```
 
 A guarded Desktop or native CLI launch can request administrator approval to repair incomplete firewall coverage for the saved VPN. Guard verifies the rules, exit, and Windows time zone before opening Claude. Use `--time-zone Auto` to select the temporary automatic match from the console.
@@ -75,15 +80,15 @@ For standalone Claude Code, put the directory of an Anthropic-signed native `cla
 Run from an elevated Windows Terminal under the Windows account that uses Claude (or trigger directly from the GUI **System** tab):
 
 ```powershell
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --install
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --install --enable-refresh
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --disable-refresh
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --remove-rules
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --uninstall
-.\ClaudeGuardNativeConsole-2.0.8-x64.exe --uninstall --remove-rules
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --install
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --install --enable-refresh
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --disable-refresh
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --remove-rules
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --uninstall
+.\ClaudeGuardNativeConsole-2.0.9-x64.exe --uninstall --remove-rules
 ```
 
-Installed files live in `%ProgramFiles%\Claude Guard Native\2.0.8` with administrator-only write ACLs.
+Installed files live in `%ProgramFiles%\Claude Guard Native\2.0.9` with administrator-only write ACLs.
 
 ## Build and verification
 
@@ -97,6 +102,7 @@ powershell.exe -NoProfile -File .\native\Test-DesktopCodeInventory.ps1
 .\native\Test-NativeGuard.ps1
 .\native\Test-ExitAndMonitor.ps1
 .\native\Test-GuardShutdown.ps1
+.\native\Test-EvidenceFreshness.ps1
 ```
 
 For live host read-only diagnostics and the manual live-acceptance checklist:
