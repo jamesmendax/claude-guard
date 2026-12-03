@@ -62,6 +62,8 @@ function Reset-Fixture {
     $script:ProfilesBlocked = $false
     $script:VpnChanged = $false
     $script:DesktopPresent = $true
+    $script:CliPresent = $true
+    $script:NoActiveRoute = $false
     $script:RefreshChecked = $false
     $script:NewProgram = $null
     $script:ObservedArgs = $null
@@ -135,6 +137,7 @@ function Wait-GuardMonitorTick($Watcher, [int]$Milliseconds) {
 }
 
 function Get-GuardVpnAdapter([string]$Pin) {
+    if ($script:NoActiveRoute) { throw 'Fixture VPN route unavailable.' }
     if ($Pin -and $Pin -ne $script:Pin) { throw 'Unexpected fixture VPN pin.' }
     if ($Pin -and $script:VpnChanged) { throw 'The saved VPN is no longer active.' }
     [pscustomobject]@{ InterfaceGuid = $script:Pin; Name = 'Fixture Wintun VPN'; ifIndex = 9 }
@@ -169,7 +172,8 @@ function Get-GuardInventory {
         DesktopPaths = if ($script:DesktopPresent) { @($script:FixtureExe) } else { @() }
         Packages = @()
         Programs = @($script:FixtureExe)
-        CliPath = $script:FixtureExe
+        CliPath = if ($script:CliPresent) { $script:FixtureExe } else { $null }
+        CliDiscovery = if ($script:CliPresent) { 'Verified' } else { 'Missing' }
     }
 }
 
@@ -390,6 +394,83 @@ Reset-Fixture
 $status = Get-GuardNativeStatus
 Assert-Check ($status.Ready -and $status.CanConfigure) 'Verified local state enables guarded launch.'
 
+$statusDispatch = [scriptblock]::Create($ast.EndBlock.Statements[-1].Extent.Text)
+Reset-Fixture
+$status = & { $Mode = 'StatusOverview'; & $statusDispatch }
+Assert-Check (
+    $status.Ready -and $status.DesktopReady -and $status.CliReady -and $status.Claude -ceq 'Desktop verified' -and
+    $script:InventoryCalls -eq 1 -and $script:ExitChecks -eq 1
+) 'Overview prefers Desktop with both clients in a single inventory and protection check.'
+
+Reset-Fixture
+$script:CliPresent = $false
+$status = & { $Mode = 'StatusOverview'; & $statusDispatch }
+$consoleCliStatus = & { $Mode = 'StatusCli'; & $statusDispatch }
+Assert-Check (
+    $status.Ready -and $status.DesktopReady -and -not $status.CliReady -and $status.CliDiscovery -ceq 'Missing' -and
+    -not $consoleCliStatus.Ready
+) 'Overview accepts Desktop alone and explicit console CLI status still requires the CLI.'
+
+Reset-Fixture
+$script:DesktopPresent = $false
+$status = & { $Mode = 'StatusOverview'; & $statusDispatch }
+Assert-Check (
+    $status.Ready -and $status.CliReady -and -not $status.DesktopReady -and $status.Claude -ceq 'Claude Code verified' -and
+    $script:InventoryCalls -eq 1 -and $script:ExitChecks -eq 1
+) 'Ordinary Overview status accepts CLI alone in a single inventory and protection check.'
+$consoleDesktopStatus = & { $Mode = 'Status'; & $statusDispatch }
+$consoleCliStatus = & { $Mode = 'StatusCli'; & $statusDispatch }
+Assert-Check (-not $consoleDesktopStatus.Ready -and $consoleCliStatus.Ready) 'Explicit console statuses still select Desktop or CLI.'
+
+Reset-Fixture
+$script:DesktopPresent = $false
+$afterStop = & { $Mode = 'StopClaude'; & $statusDispatch }
+$afterAdopt = & { $Mode = 'Adopt'; & $statusDispatch }
+Assert-Check (
+    $afterStop.Ready -and $afterStop.CliReady -and -not $afterStop.DesktopReady -and
+    $afterStop.Message -like 'No running Claude*' -and
+    $afterAdopt.Ready -and $afterAdopt.CliReady -and -not $afterAdopt.DesktopReady -and -not $afterAdopt.SessionMonitored
+) 'No-client stop and adoption return CLI-only readiness for the Overview cache.'
+
+Reset-Fixture
+$script:DesktopPresent = $false
+$script:CliPresent = $false
+$status = & { $Mode = 'StatusOverview'; & $statusDispatch }
+Assert-Check (-not $status.Ready -and -not $status.CanConfigure -and -not $status.CliReady -and -not $status.DesktopReady) 'No verified client leaves Overview blocked.'
+
+Reset-Fixture
+$script:DesktopPresent = $false
+$script:FixtureState = $null
+$status = & { $Mode = 'StatusOverview'; & $statusDispatch }
+Assert-Check (-not $status.Ready -and $status.CanConfigure -and $status.Firewall -ceq 'Setup required') 'CLI-only Overview offers firewall setup.'
+$configured = Set-GuardNativeProtection
+$status = & { $Mode = 'StatusOverview'; & $statusDispatch }
+Assert-Check ($configured.Ready -and $status.Ready -and $status.CliReady -and -not $status.DesktopReady) 'CLI-only setup and the next ordinary Overview check report readiness.'
+
+Reset-Fixture
+$script:DesktopPresent = $false
+$script:NoActiveRoute = $true
+$status = & { $Mode = 'StatusOverview'; & $statusDispatch }
+Assert-Check (-not $status.Ready -and $status.Route -ceq 'Unverified' -and $script:ExitChecks -eq 0) 'CLI fallback cannot turn an unverified VPN route into readiness.'
+
+Reset-Fixture
+$script:DesktopPresent = $false
+$script:Rules.Remove($script:OldRule)
+$status = & { $Mode = 'StatusOverview'; & $statusDispatch }
+Assert-Check (-not $status.Ready -and $status.CanRepair -and $script:ExitChecks -eq 0) 'CLI fallback preserves missing firewall coverage.'
+
+Reset-Fixture
+$script:DesktopPresent = $false
+$script:MockExitResult = [pscustomobject]@{ Ok = $true; PolicyAllowed = $false; Message = 'Fixture exit mismatch.' }
+$status = & { $Mode = 'StatusOverview'; & $statusDispatch }
+Assert-Check (-not $status.Ready -and $status.ExitStatus -ceq 'Policy mismatch' -and $script:ExitChecks -eq 1) 'CLI fallback preserves exit rejection without a second probe.'
+
+Reset-Fixture
+$script:DesktopPresent = $false
+$script:CurrentZone = 'Pacific Standard Time'
+$status = & { $Mode = 'StatusOverview'; & $statusDispatch }
+Assert-Check (-not $status.Ready -and $status.TimeZoneStatus -ceq 'Mismatch') 'CLI fallback preserves the required startup time-zone match.'
+
 Reset-Fixture
 $script:FixtureState = $null
 $status = Get-GuardNativeStatus
@@ -533,6 +614,8 @@ Assert-Check (
         [CmdletBinding()]
         param([string]$Name, [string]$CommandType)
         if ($Name -cne 'claude.exe' -or $CommandType -ne 'Application') { throw 'Unexpected fixture executable lookup.' }
+        if ($missingFromPath) { return }
+        if ($shadowed) { [pscustomobject]@{ Path = 'C:\NativeGuardFixture\Shadowed\claude.exe' } }
         [pscustomobject]@{ Path = $script:FixtureExe }
     }
     function Test-GuardAnthropicSignature([string]$Path) { $signed -and $Path -ieq $script:FixtureExe }
@@ -582,6 +665,18 @@ Assert-Check (
         [IO.File]::WriteAllText($cliPath, 'Inert Native Guard inventory fixture')
         $script:FixtureExe = $cliPath
         Reset-Fixture
+        $missingFromPath = $true
+        $shadowed = $false
+        $inventory = Get-GuardInventory
+        Assert-Check (-not $inventory.CliPath -and $inventory.CliDiscovery -ceq 'Missing') 'Native CLI inventory recognizes that PATH has no candidate.'
+
+        $missingFromPath = $false
+        $shadowed = $true
+        $signed = $true
+        $inventory = Get-GuardInventory
+        Assert-Check (-not $inventory.CliPath -and $inventory.CliDiscovery -ceq 'Rejected') 'Native CLI inventory rejects the first PATH candidate without selecting a later binary.'
+
+        $shadowed = $false
         $signed = $false
         $inventory = Get-GuardInventory
         Assert-Check (-not $inventory.CliPath -and -not $inventory.Programs.Count) 'Native CLI inventory skips an executable without a verified signature.'

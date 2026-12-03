@@ -533,10 +533,12 @@ function Get-GuardInventory {
     $cliPath = $null
     $cliProcessPaths = @()
     $command = Get-Command -Name 'claude.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $cliDiscovery = if ($command) { 'Rejected' } else { 'Missing' }
     if ($command -and (Test-GuardAnthropicSignature $command.Path)) {
         $resolved = [ClaudeGuardNative.ApplicationInterop]::FinalPath($command.Path)
         if ($resolved -ieq $command.Path -or (Test-GuardAnthropicSignature $resolved)) {
             $cliPath = $resolved
+            $cliDiscovery = 'Verified'
             $cliProcessPaths = @($command.Path, $cliPath | Sort-Object -Unique)
             $null = $programs.Add($command.Path)
             $null = $programs.Add($cliPath)
@@ -554,6 +556,7 @@ function Get-GuardInventory {
         DesktopCodePaths = @($desktopCodePaths | Sort-Object)
         DesktopCodeRoots = @($desktopCodeRoots | Sort-Object)
         CliPath = $cliPath
+        CliDiscovery = $cliDiscovery
         CliProcessPaths = $cliProcessPaths
         Packages = $packages.ToArray()
         InstallationRoots = @($roots | Sort-Object)

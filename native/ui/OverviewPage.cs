@@ -1,5 +1,4 @@
 using System;
-using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -59,6 +58,7 @@ namespace ClaudeGuardNative
         private readonly Button configureBtn = new Button();
         private readonly Button openCliBtn = new Button();
         private readonly Button openDesktopBtn = new Button();
+        private readonly TextBlock cliHint = new TextBlock();
 
         private bool suppressToggleEvents;
         private DateTime? lastCheckedUtc;
@@ -434,7 +434,14 @@ namespace ClaudeGuardNative
             Grid.SetColumn(rightBtns, 2);
             grid.Children.Add(rightBtns);
 
-            dock.Child = grid;
+            cliHint.FontSize = 12;
+            cliHint.Foreground = BrushFrom("#4B5162");
+            cliHint.Margin = new Thickness(0, 6, 0, 0);
+            cliHint.TextWrapping = TextWrapping.Wrap;
+            var dockContents = new StackPanel();
+            dockContents.Children.Add(grid);
+            dockContents.Children.Add(cliHint);
+            dock.Child = dockContents;
             Grid.SetRow(dock, 5);
             Children.Add(dock);
         }
@@ -510,6 +517,21 @@ namespace ClaudeGuardNative
                 (r != null && r.CanConfigure && !r.Ready) ? "SecondaryButtonStyle" : "GhostButtonStyle");
             openDesktopBtn.IsEnabled = idle && !claudeRunning && GuardMainWindow.CanLaunchDesktop(r, currentSessionZone);
             openCliBtn.IsEnabled = idle && !claudeRunning && hasSiblingConsole && GuardMainWindow.CanLaunchCli(r, currentSessionZone);
+            string cliHelp = "";
+            if (idle && !claudeRunning && r != null)
+            {
+                if (r.CliReady && !hasSiblingConsole)
+                    cliHelp = UiStrings.T("Keep the Claude Guard console executable beside this app to launch the CLI.",
+                        "请将 Claude Guard 控制台程序放在本程序同一目录，才能启动 CLI。");
+                else if (r.CliDiscovery == "Missing")
+                    cliHelp = UiStrings.T("The native Claude Code executable was not found on PATH. If you just installed it, reopen Guard and re-check.",
+                        "在 PATH 中找不到原生 Claude Code 程序。如果刚完成安装，请重新打开 Guard 再检查。");
+                else if (r.CliDiscovery == "Rejected")
+                    cliHelp = UiStrings.T("The first claude.exe on PATH could not be verified. Check that PATH points to the official native Claude Code executable.",
+                        "未能验证 PATH 中排在首位的 claude.exe。请检查 PATH 是否指向官方的原生 Claude Code 程序。");
+            }
+            cliHint.Text = cliHelp;
+            cliHint.Visibility = cliHelp.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
 
             // Loading / Guarding state
             if (!idle)
@@ -537,7 +559,7 @@ namespace ClaudeGuardNative
                 }
                 if (!monitored)
                 {
-                    SetNode(0, NodeTone.Idle, "Claude Desktop", UiStrings.T("Scanning...", "扫描中..."), RailKind.Muted, false);
+                    SetNode(0, NodeTone.Idle, "Claude", UiStrings.T("Scanning...", "扫描中..."), RailKind.Muted, false);
                     SetNode(1, NodeTone.Idle, UiStrings.T("Firewall lock", "防火墙锁"), UiStrings.T("Checking...", "检查中..."), RailKind.Muted, false);
                     SetNode(2, NodeTone.Idle, "VPN / TUN", UiStrings.T("Checking...", "检查中..."), RailKind.Muted, false);
                     SetNode(3, NodeTone.Idle, UiStrings.T("Public exit", "独享 VPS 出口"), UiStrings.T("Waiting...", "等待核验"), RailKind.Muted, false);
@@ -552,7 +574,7 @@ namespace ClaudeGuardNative
                 headline.Text = UiStrings.T("Waiting for protection check", "等待执行本地安全核验");
                 subtitle.Text = UiStrings.T("Click Re-check to inspect VPN route, firewall lock, and exit policy.", "点击「重新检查」验证 VPN 路由、防火墙锁定与出口策略");
                 SetChip(NodeTone.Idle, UiStrings.T("Unchecked", "未检查"));
-                SetNode(0, NodeTone.Idle, "Claude Desktop", UiStrings.T("Unchecked", "未检查"), RailKind.Muted, false);
+                SetNode(0, NodeTone.Idle, "Claude", UiStrings.T("Unchecked", "未检查"), RailKind.Muted, false);
                 SetNode(1, NodeTone.Idle, UiStrings.T("Firewall lock", "防火墙锁"), UiStrings.T("Unchecked", "未检查"), RailKind.Muted, false);
                 SetNode(2, NodeTone.Idle, "VPN / TUN", UiStrings.T("Unchecked", "未检查"), RailKind.Muted, false);
                 SetNode(3, NodeTone.Idle, UiStrings.T("Public exit", "独享 VPS 出口"), UiStrings.T("Unchecked", "未检查"), RailKind.Muted, false);
@@ -565,6 +587,8 @@ namespace ClaudeGuardNative
             bool routeOk = String.Equals(r.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase);
             bool fwOk = String.Equals(r.Firewall, "Effective blocks verified", StringComparison.OrdinalIgnoreCase);
             bool fwNeedSetup = String.Equals(r.Firewall, "Setup required", StringComparison.OrdinalIgnoreCase);
+            bool fwRepairable = r.CanRepair && String.Equals(r.Firewall, "Repair required", StringComparison.OrdinalIgnoreCase);
+            bool fwNeedsConfiguration = !fwOk && (fwNeedSetup || r.CanConfigure);
             bool exitOk = String.Equals(r.ExitStatus, "Verified", StringComparison.OrdinalIgnoreCase);
             bool exitDisabled = String.Equals(r.ExitStatus, "Disabled", StringComparison.OrdinalIgnoreCase);
             bool exitFailed = String.Equals(r.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase) ||
@@ -573,8 +597,8 @@ namespace ClaudeGuardNative
             bool zoneUnknown = r.TimeZoneStatus == "Unknown";
             bool exitZoneKnown = !String.IsNullOrEmpty(r.ExitTimeZone);
             bool selectedZoneConflicts = r.TimeZoneStatus == "Matched" && GuardMainWindow.SessionTimeZoneConflicts(r, currentSessionZone);
-            bool desktopFound = r.DesktopReady || String.Equals(r.Claude, "Desktop verified", StringComparison.OrdinalIgnoreCase) ||
-                                String.Equals(r.Claude, "Already running", StringComparison.OrdinalIgnoreCase);
+            bool desktopFound = r.DesktopReady || String.Equals(r.Claude, "Desktop verified", StringComparison.OrdinalIgnoreCase);
+            bool clientFound = desktopFound || r.CliReady || claudeRunning;
 
             string vpnLabel = String.IsNullOrWhiteSpace(r.VpnName) ? "VPN / TUN" : r.VpnName;
             string shownIp = ShowFullIp ? r.ExitIp : r.ExitMaskedIp;
@@ -596,12 +620,22 @@ namespace ClaudeGuardNative
                     subtitle.Text = UiStrings.T("The exit requires " + r.ExitTimeZone + ".", "出口要求 " + r.ExitTimeZone + "。");
                     SetChip(NodeTone.Danger, UiStrings.T("Time zone mismatch", "时区不符"));
                 }
+                else if (r.Ready && r.CliReady && !r.DesktopReady && !hasSiblingConsole)
+                {
+                    headline.Text = UiStrings.T("Guard console required", "需要 Guard 控制台程序");
+                    subtitle.Text = UiStrings.T("Protection checks passed for Claude Code.", "Claude Code 已通过防护核验。");
+                    SetChip(NodeTone.Warn, UiStrings.T("Action needed", "需处理"));
+                }
                 else if (r.Ready)
                 {
-                    headline.Text = UiStrings.T("Conduit ready — launch Claude Desktop", "通道就绪，可以启动 Claude Desktop");
+                    headline.Text = r.DesktopReady
+                        ? (r.CliReady && hasSiblingConsole
+                            ? UiStrings.T("Ready to launch Desktop or CLI", "可以启动 Claude Desktop 或 CLI")
+                            : UiStrings.T("Ready to launch Claude Desktop", "可以启动 Claude Desktop"))
+                        : UiStrings.T("Ready to launch Claude Code", "可以启动 Claude Code");
                     subtitle.Text = UiStrings.T(
-                        "Public IPv4 traffic is locked to " + vpnLabel + "; non-VPN adapters and IPv6 are blocked.",
-                        "所有公网 IPv4 流量已锁定经由 " + vpnLabel + " 出口，非 VPN 网卡与 IPv6 已封锁");
+                        "For verified Claude apps, public IPv4 uses " + vpnLabel + " and IPv6 is blocked.",
+                        "已核验的 Claude 程序通过 " + vpnLabel + " 连接公网 IPv4，IPv6 已封锁。");
                     SetChip(NodeTone.Ok, UiStrings.T("All checks passed", "全部核验通过"));
                 }
                 else if (proxyConflict)
@@ -642,7 +676,7 @@ namespace ClaudeGuardNative
                         "请先开启 Bettbox 等全隧道 TUN 虚拟网卡，再点击「重新检查」");
                     SetChip(NodeTone.Danger, UiStrings.T("Blocked", "已阻止放行"));
                 }
-                else if (r.CanRepair)
+                else if (fwRepairable && !exitFailed)
                 {
                     headline.Text = UiStrings.T("Firewall coverage needs repair", "防火墙规则需要修复");
                     subtitle.Text = UiStrings.T(
@@ -650,7 +684,7 @@ namespace ClaudeGuardNative
                         "点击启动，Windows 会请求管理员权限，修复已保存 VPN 的防火墙规则后再核验并启动。");
                     SetChip(NodeTone.Warn, UiStrings.T("Repair needed", "待修复防火墙"));
                 }
-                else if (fwNeedSetup || r.CanConfigure)
+                else if (fwNeedsConfiguration && !exitFailed)
                 {
                     headline.Text = UiStrings.T("Firewall lock setup required", "待配置 Windows 防火墙出站锁定");
                     subtitle.Text = UiStrings.T(
@@ -668,13 +702,13 @@ namespace ClaudeGuardNative
                 }
                 else
                 {
-                    headline.Text = !desktopFound
-                        ? UiStrings.T("Claude Desktop not found on this PC", "未在本机检测到 Claude Desktop")
+                    headline.Text = !clientFound
+                        ? UiStrings.T("No verified Claude app found", "未找到通过验证的 Claude 程序")
                         : UiStrings.T("Launch blocked — review checks below", "已拦截启动 — 请查看下方核验详情");
-                    subtitle.Text = !desktopFound
+                    subtitle.Text = !clientFound
                         ? UiStrings.T(
-                            "VPN route (" + vpnLabel + ") is verified; install official signed Claude Desktop to configure firewall and launch.",
-                            "已核验 " + vpnLabel + " 全隧道；安装官方签名版 Claude Desktop 后即可配置防火墙并启动")
+                            "Install the official Claude Desktop app or standalone Claude Code CLI, then re-check.",
+                            "请安装官方的 Claude Desktop 或独立版 Claude Code CLI，然后重新检查。")
                         : (!String.IsNullOrWhiteSpace(r.Message)
                             ? r.Message
                             : UiStrings.T("Review the diagnostic details below.", "请查看下方详细核验状态"));
@@ -683,12 +717,12 @@ namespace ClaudeGuardNative
             }
 
             // --- 4-Node Connected-Rail Conduit Schematic ---
-            NodeTone n0Tone = desktopFound ? (claudeRunning && !monitored ? NodeTone.Warn : NodeTone.Ok) : NodeTone.Idle;
+            NodeTone n0Tone = clientFound ? (claudeRunning && !monitored ? NodeTone.Warn : NodeTone.Ok) : NodeTone.Idle;
             string n0Sub = claudeRunning
                 ? UiStrings.T("Running (" + (runningCount > 0 ? runningCount.ToString() : "1") + ")", "运行中 (" + (runningCount > 0 ? runningCount.ToString() : "1") + ")")
                 : (desktopFound
                     ? (r.CliReady ? UiStrings.T("Desktop + CLI signed", "桌面端 + CLI 已签名") : UiStrings.T("Signed Desktop ready", "官方签名已核验"))
-                    : (r.CliReady ? UiStrings.T("CLI only (Desktop missing)", "仅 CLI（未装桌面端）") : UiStrings.T("Not installed", "未检测到安装")));
+                    : (r.CliReady ? UiStrings.T("Signed native CLI", "原生 CLI 签名已核验") : UiStrings.T("No verified app", "未找到通过验证的程序")));
 
             NodeTone n1Tone;
             string n1Title;
@@ -706,20 +740,20 @@ namespace ClaudeGuardNative
                 n1Tone = NodeTone.Ok;
                 n1Title = UiStrings.T("Firewall lock", "防火墙锁");
                 n1Sub = UiStrings.T(r.BlockedAdapterCount + " NICs + IPv6 blocked", "已封锁 " + r.BlockedAdapterCount + " 网卡 + IPv6");
-                r01 = desktopFound ? RailKind.Ok : RailKind.Muted;
+                r01 = clientFound ? RailKind.Ok : RailKind.Muted;
             }
-            else if (fwNeedSetup || r.CanConfigure)
+            else if (fwNeedsConfiguration || fwRepairable)
             {
                 n1Tone = NodeTone.Warn;
                 n1Title = UiStrings.T("Firewall lock", "防火墙待配置");
-                n1Sub = r.CanRepair ? UiStrings.T("Repair required", "需修复出站规则") : UiStrings.T("Setup required", "需应用出站规则");
+                n1Sub = fwRepairable ? UiStrings.T("Repair required", "需修复出站规则") : UiStrings.T("Setup required", "需应用出站规则");
                 r01 = RailKind.Warn;
             }
-            else if (!desktopFound && String.Equals(r.Firewall, "Unverified", StringComparison.OrdinalIgnoreCase))
+            else if (!clientFound && String.Equals(r.Firewall, "Unverified", StringComparison.OrdinalIgnoreCase))
             {
                 n1Tone = NodeTone.Idle;
                 n1Title = UiStrings.T("Firewall lock", "防火墙锁");
-                n1Sub = UiStrings.T("Waiting for Desktop", "等待安装桌面端");
+                n1Sub = UiStrings.T("Waiting for a Claude app", "等待安装 Claude 程序");
                 r01 = RailKind.Muted;
             }
             else
@@ -776,7 +810,8 @@ namespace ClaudeGuardNative
                 r23 = RailKind.Muted;
             }
 
-            SetNode(0, n0Tone, "Claude Desktop", n0Sub, r01, false);
+            string clientTitle = r.CliReady && !desktopFound ? "Claude Code" : (desktopFound && !r.CliReady ? "Claude Desktop" : "Claude");
+            SetNode(0, n0Tone, clientTitle, n0Sub, r01, false);
             SetNode(1, n1Tone, n1Title, n1Sub, r12, proxyConflict);
             SetNode(2, n2Tone, n2Title, n2Sub, r23, !routeOk && !proxyConflict);
             SetNode(3, n3Tone, UiStrings.T("Public exit", "独享 VPS 出口"), n3Sub, RailKind.Muted, exitFailed);
@@ -830,7 +865,7 @@ namespace ClaudeGuardNative
                     UiStrings.T("Open System", "打开系统与维护"),
                     delegate { if (NavigateToTabRequested != null) NavigateToTabRequested(3); });
             }
-            else if (!r.CanRepair && (fwNeedSetup || (r.CanConfigure && !fwOk)))
+            else if (!fwRepairable && fwNeedsConfiguration && !exitFailed)
             {
                 ShowAlert(
                     false,
@@ -858,16 +893,11 @@ namespace ClaudeGuardNative
                     UiStrings.T("Open Desktop hygiene", "前往桌面卫生"),
                     delegate { if (NavigateToTabRequested != null) NavigateToTabRequested(2); });
             }
-            else if (!r.Ready && !String.IsNullOrWhiteSpace(r.Message))
+            else if (!r.Ready && (clientFound || !routeOk) && !String.IsNullOrWhiteSpace(r.Message))
             {
-                string alertBody = (!desktopFound && routeOk)
-                    ? UiStrings.T(
-                        "Install official Anthropic-signed Claude Desktop (Microsoft Store or installer), then click Re-check to configure firewall rules and launch safely.",
-                        "请先安装官方签名版 Claude Desktop（Microsoft Store 或官网安装程序），安装完成后点击「重新检查」即可一键配置防火墙并受守卫启动。")
-                    : r.Message;
                 ShowAlert(
                     !routeOk,
-                    alertBody,
+                    r.Message,
                     claudeRunning ? UiStrings.T("Stop Claude", "停止 Claude") : UiStrings.T("Re-check", "重新检查"),
                     delegate
                     {

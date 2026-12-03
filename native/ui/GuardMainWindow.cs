@@ -641,8 +641,8 @@ namespace ClaudeGuardNative
                 try
                 {
                     result = mode == "Configure" || mode == "Repair"
-                        ? GuardEngine.RequestConfiguration(repair: mode == "Repair")
-                        : GuardEngine.Run(mode, requestedZone, null, onMonitoringUpdate);
+                        ? GuardEngine.RequestConfiguration("StatusOverview", repair: mode == "Repair")
+                        : GuardEngine.Run(mode == "Status" ? "StatusOverview" : mode, requestedZone, null, onMonitoringUpdate);
                 }
                 catch (Exception ex)
                 {
@@ -791,17 +791,28 @@ namespace ClaudeGuardNative
 
         internal static bool CanLaunchDesktop(GuardResult result, string requestedZone)
         {
-            return result != null && TimeZoneAllowsLaunch(result, requestedZone) &&
-                (result.Ready || result.CanRepair || (result.DesktopReady && result.TimeZoneStatus == "Mismatch"));
+            return result != null && result.DesktopReady && CanStartGuardedLaunch(result, requestedZone);
         }
 
         internal static bool CanLaunchCli(GuardResult result, string requestedZone)
         {
-            return result != null && result.CliReady && TimeZoneAllowsLaunch(result, requestedZone) &&
-                (result.CanRepair || String.Equals(result.Firewall, "Effective blocks verified", StringComparison.OrdinalIgnoreCase)) &&
-                String.Equals(result.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase) &&
-                !String.Equals(result.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase) &&
-                !String.Equals(result.ExitStatus, "Probe failed", StringComparison.OrdinalIgnoreCase);
+            return result != null && result.CliReady && CanStartGuardedLaunch(result, requestedZone);
+        }
+
+        private static bool CanStartGuardedLaunch(GuardResult result, string requestedZone)
+        {
+            bool proxyConflict = !String.IsNullOrEmpty(result.ProxyIssue) &&
+                !String.Equals(result.ProxyIssue, "None", StringComparison.OrdinalIgnoreCase);
+            if (proxyConflict || !String.Equals(result.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(result.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(result.ExitStatus, "Probe failed", StringComparison.OrdinalIgnoreCase) ||
+                !TimeZoneAllowsLaunch(result, requestedZone))
+                return false;
+
+            if (result.CanRepair && String.Equals(result.Firewall, "Repair required", StringComparison.OrdinalIgnoreCase))
+                return true;
+            return String.Equals(result.Firewall, "Effective blocks verified", StringComparison.OrdinalIgnoreCase) &&
+                (result.Ready || result.TimeZoneStatus == "Mismatch");
         }
 
         internal static bool SessionTimeZoneConflicts(GuardResult result, string requestedZone)

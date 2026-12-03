@@ -35,6 +35,7 @@ namespace ClaudeGuardNative
         public int ProtectedTargetCount;
         public bool DesktopReady;
         public bool CliReady;
+        public string CliDiscovery;
         public string ProxyIssue;
         public string ExitStatus;
         public string ExitFailureStage;
@@ -286,6 +287,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 ProtectedTargetCount = ReadOptionalProperty<int>(result, "ProtectedTargetCount", 0),
                 DesktopReady = ReadOptionalProperty<bool>(result, "DesktopReady", false),
                 CliReady = ReadOptionalProperty<bool>(result, "CliReady", false),
+                CliDiscovery = ReadOptionalProperty<string>(result, "CliDiscovery", ""),
                 ProxyIssue = ReadOptionalProperty<string>(result, "ProxyIssue", "None"),
                 ExitStatus = ReadOptionalProperty<string>(result, "ExitStatus", "Not checked"),
                 ExitFailureStage = ReadOptionalProperty<string>(result, "ExitFailureStage", ""),

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Status','StatusCli','Configure','Repair','Launch','LaunchCli','Adopt','Refresh','RemoveRules','StopClaude')][string]$Mode,
+    [ValidateSet('Status','StatusCli','StatusOverview','Configure','Repair','Launch','LaunchCli','Adopt','Refresh','RemoveRules','StopClaude')][string]$Mode,
     [string]$TimeZoneId,
     [string[]]$CliArguments,
     [Action[System.Management.Automation.PSObject]]$OnMonitoringStarted
@@ -32,6 +32,7 @@ function New-GuardResult([string]$Message = 'Checking local protection.') {
         ProtectedTargetCount = 0
         DesktopReady = $false
         CliReady = $false
+        CliDiscovery = ''
         ProxyIssue = 'None'
         ExitStatus = 'Not checked'
         ExitFailureStage = ''
@@ -267,7 +268,7 @@ function Get-GuardNativeCli($Inventory) {
     [pscustomobject]@{ Path = $Inventory.CliPath; AppId = $null }
 }
 
-function Get-GuardNativeContext([string]$Pin, $Status, [switch]$Cli, [switch]$Setup, [switch]$AllowVpnDown, $CachedInventory, [switch]$CoverageOnly) {
+function Get-GuardNativeContext([string]$Pin, $Status, [switch]$Cli, [switch]$Setup, [switch]$AllowVpnDown, $CachedInventory, [switch]$CoverageOnly, [switch]$Overview) {
     if ($AllowVpnDown) {
         if (-not $Pin) { throw 'A saved VPN is required for background refresh.' }
         $vpn = Get-GuardPinnedVpnAdapter $Pin
@@ -285,15 +286,26 @@ function Get-GuardNativeContext([string]$Pin, $Status, [switch]$Cli, [switch]$Se
         $Status.BlockedAdapterCount = @($adapters | Where-Object { $_.Ipv4Present -ne $false }).Count
     }
     $inventory = if ($null -ne $CachedInventory) { $CachedInventory } else { Get-GuardInventory }
+    $verifiedDesktop = $null
+    $verifiedCli = $null
     if ($Status) {
         $Status.ProtectedTargetCount = @($inventory.Programs).Count + @($inventory.Packages).Count
-        try { $null = Get-GuardNativeDesktop $inventory; $Status.DesktopReady = $true } catch { $Status.DesktopReady = $false }
-        try { $null = Get-GuardNativeCli $inventory; $Status.CliReady = $true } catch { $Status.CliReady = $false }
+        try { $verifiedDesktop = Get-GuardNativeDesktop $inventory; $Status.DesktopReady = $true } catch { $Status.DesktopReady = $false }
+        try { $verifiedCli = Get-GuardNativeCli $inventory; $Status.CliReady = $true } catch { $Status.CliReady = $false }
+        $Status.CliDiscovery = if (-not $Status.CliReady -and $inventory.CliDiscovery -eq 'Verified') { 'Rejected' } else { [string]$inventory.CliDiscovery }
     }
     $desktop = $null
+    $usingCli = $Cli
     if (-not $CoverageOnly) {
         if ($Cli) {
             $desktop = Get-GuardNativeCli $inventory
+        } elseif ($Overview) {
+            $desktop = $verifiedDesktop
+            if (-not $desktop) {
+                if (-not $verifiedCli) { throw 'No supported, publisher-verified Claude Desktop or native Claude Code executable was found.' }
+                $desktop = $verifiedCli
+                $usingCli = $true
+            }
         } elseif ($Setup) {
             try { $desktop = Get-GuardNativeDesktop $inventory }
             catch { $desktop = Get-GuardNativeCli $inventory }
@@ -301,7 +313,7 @@ function Get-GuardNativeContext([string]$Pin, $Status, [switch]$Cli, [switch]$Se
             $desktop = Get-GuardNativeDesktop $inventory
         }
     }
-    if ($Status -and -not $CoverageOnly) { $Status.Claude = if ($Cli) { 'Claude Code verified' } else { 'Desktop verified' } }
+    if ($Status -and -not $CoverageOnly) { $Status.Claude = if ($usingCli) { 'Claude Code verified' } else { 'Desktop verified' } }
     $specifications = @(Get-GuardSpecifications $inventory $adapters)
     if (-not $specifications.Count) { throw 'No Claude firewall coverage could be determined.' }
     [pscustomobject]@{ Vpn = $vpn; Adapters = $adapters; Inventory = $inventory; Desktop = $desktop; Rules = $specifications }
@@ -370,7 +382,7 @@ function Get-GuardNativeClientProcesses($Inventory, [switch]$DetectNewWorkers) {
     $running | Where-Object { !$excluded.Contains($_.Id) }
 }
 
-function Get-GuardNativeStatus([switch]$Cli) {
+function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
     $answer = New-GuardResult
     $answer.RefreshTaskState = Get-GuardRefreshTaskState
     $answer.DesktopAutoStart = Test-GuardDesktopAutoStart
@@ -380,7 +392,7 @@ function Get-GuardNativeStatus([switch]$Cli) {
         $inventory = Get-GuardInventory
         $runningClients = @(Get-GuardNativeClientProcesses $inventory)
         $answer.RunningClaudeCount = $runningClients.Count
-        $context = Get-GuardNativeContext '' $answer -Cli:$Cli -CachedInventory $inventory -CoverageOnly:($runningClients.Count -gt 0)
+        $context = Get-GuardNativeContext '' $answer -Cli:$Cli -Overview:$Overview -CachedInventory $inventory -CoverageOnly:($runningClients.Count -gt 0)
         Assert-GuardProfiles
         if ($runningClients.Count) {
             $answer.Claude = 'Already running'
@@ -631,8 +643,7 @@ function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
             $answer.Firewall = 'Effective blocks verified'
             return $answer
         }
-        $answer = Get-GuardNativeStatus
-        if (-not $answer.Ready) { $answer = Get-GuardNativeStatus -Cli }
+        $answer = Get-GuardNativeStatus -Overview
         if ($answer.Ready) { return $answer }
         $answer.Firewall = 'Rules applied'
         $answer.Ok = $true
@@ -822,7 +833,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         if (-not $Adopt -and $running.Count) {
             throw 'Close the existing Claude session before opening a guarded one.'
         }
-        if ($Adopt -and -not $running.Count) { return (Get-GuardNativeStatus) }
+        if ($Adopt -and -not $running.Count) { return (Get-GuardNativeStatus -Overview) }
         Assert-GuardProfiles
         try {
             Assert-GuardNativeCoverage $state $context
@@ -868,7 +879,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         }
         $running = @(Get-GuardNativeClientProcesses $beforeSession.Inventory)
         if ($Adopt) {
-            if (-not $running.Count) { return (Get-GuardNativeStatus) }
+            if (-not $running.Count) { return (Get-GuardNativeStatus -Overview) }
             $null = Update-GuardSessionScope $scope $running $beforeSession.Inventory $ownerSid
         } else {
             if ($running.Count) { throw 'Claude opened while Guard was verifying the session.' }
@@ -1026,7 +1037,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         $answer.ExitCode = $exitCode
         return $answer
     }
-    $answer = Get-GuardNativeStatus
+    $answer = Get-GuardNativeStatus -Overview:$Adopt
     if ($answer.Ready) { $answer.Message = 'The guarded Claude session ended.' }
     $answer
 }
@@ -1040,7 +1051,7 @@ function Stop-GuardClaudeSessions {
     $inventory = Get-GuardInventory
     $clients = @(Get-GuardNativeClientProcesses $inventory)
     if (-not $clients.Count) {
-        $answer = Get-GuardNativeStatus
+        $answer = Get-GuardNativeStatus -Overview
         $answer.Ok = $true
         $answer.Message = 'No running Claude Desktop or CLI sessions were found.'
         return $answer
@@ -1062,7 +1073,7 @@ function Stop-GuardClaudeSessions {
     if ($remaining.Count) {
         throw "Stopped $stopped process tree(s), but $($remaining.Count) Claude process(es) are still running."
     }
-    $answer = Get-GuardNativeStatus
+    $answer = Get-GuardNativeStatus -Overview
     $answer.Ok = $true
     $answer.Message = "Stopped $stopped Claude process tree(s). " + $answer.Message
     $answer
@@ -1080,6 +1091,7 @@ try {
     switch ($Mode) {
         'Status' { Get-GuardNativeStatus }
         'StatusCli' { Get-GuardNativeStatus -Cli }
+        'StatusOverview' { Get-GuardNativeStatus -Overview }
         'Configure' { Set-GuardNativeProtection }
         'Repair' { Set-GuardNativeProtection -Repair }
         'Launch' { Invoke-GuardNativeDesktop -Zone $TimeZoneId }

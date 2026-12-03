@@ -630,6 +630,103 @@ try {
     Assert-Case (
         $timestamp.Text.StartsWith("Last check: $thirdLocal") -and $timestamp.Text.EndsWith("Last ready: $firstLocal")
     ) 'A status error still records that its check attempt completed.'
+
+    # Drive the compiled result adapter and actual button guards without launching either client.
+    $pageType = $overview.GetType()
+    $update = $pageType.GetMethod('UpdateState', $instanceNonPublic)
+    $pageLocalize = $pageType.GetMethod('ApplyLocalization', $instanceNonPublic)
+    $headline = $pageType.GetField('headline', $instanceNonPublic).GetValue($overview)
+    $subtitle = $pageType.GetField('subtitle', $instanceNonPublic).GetValue($overview)
+    $cliHint = $pageType.GetField('cliHint', $instanceNonPublic).GetValue($overview)
+    $desktopButton = $pageType.GetField('openDesktopBtn', $instanceNonPublic).GetValue($overview)
+    $cliButton = $pageType.GetField('openCliBtn', $instanceNonPublic).GetValue($overview)
+    $configureButton = $pageType.GetField('configureBtn', $instanceNonPublic).GetValue($overview)
+    $clientCases = @(
+        @{ Name = 'CLI only'; Desktop = $false; Cli = $true; Discovery = 'Verified'; Console = $true; Headline = 'Ready to launch Claude Code'; Hint = '' }
+        @{ Name = 'CLI only without Guard console'; Desktop = $false; Cli = $true; Discovery = 'Verified'; Console = $false; Headline = 'Guard console required'; Hint = '*console executable beside this app*' }
+        @{ Name = 'Desktop and CLI'; Desktop = $true; Cli = $true; Discovery = 'Verified'; Console = $true; Headline = 'Ready to launch Desktop or CLI'; Hint = '' }
+        @{ Name = 'Desktop without CLI on PATH'; Desktop = $true; Cli = $false; Discovery = 'Missing'; Console = $true; Headline = 'Ready to launch Claude Desktop'; Hint = '*not found on PATH*' }
+        @{ Name = 'Neither client verified'; Desktop = $false; Cli = $false; Discovery = 'Rejected'; Console = $true; Headline = 'No verified Claude app found'; Hint = '*first claude.exe on PATH could not be verified*' }
+    )
+    foreach ($clientCase in $clientCases) {
+        $fixtureStatus = [pscustomobject]@{
+            Ok = $true; Ready = $clientCase.Desktop -or $clientCase.Cli; CanRepair = $false
+            CanConfigure = $clientCase.Desktop -or $clientCase.Cli; ExitCode = 0
+            Route = 'VPN route verified'; Firewall = 'Effective blocks verified'; Claude = 'Not checked'
+            ExitStatus = 'Verified'; TimeZoneStatus = 'Matched'; Message = 'Fixture Overview status'
+            DesktopReady = $clientCase.Desktop; CliReady = $clientCase.Cli; CliDiscovery = $clientCase.Discovery
+        }
+        $clientResult = $readResult.Invoke($null, [System.Management.Automation.PSObject[]]@($fixtureStatus))
+        $null = $update.Invoke($overview, [object[]]@($clientResult, $null, $null, $clientCase.Console, $null, $null))
+        Assert-Case (
+            $desktopButton.IsEnabled -eq $clientCase.Desktop -and
+            $cliButton.IsEnabled -eq ($clientCase.Cli -and $clientCase.Console) -and
+            $headline.Text -ceq $clientCase.Headline -and $cliHint.Text -like $clientCase.Hint
+        ) "Overview shows the correct launch choices and guidance for $($clientCase.Name)."
+        if ($clientCase.Name -ceq 'CLI only') {
+            Assert-Case ($subtitle.Text.StartsWith('For verified Claude apps,')) 'The Overview ready message scopes coverage to verified Claude apps.'
+            $clientResult.Message = 'No running Claude Desktop or CLI sessions were found.'
+            $lastResult.SetValue($window, $clientResult)
+            $null = $redraw.Invoke($window, $null)
+            $findSibling = $guardAssembly.GetType('ClaudeGuardNative.GuardEngine').GetMethod('FindSiblingConsole', $staticNonPublic)
+            $hasConsole = $null -ne $findSibling.Invoke($null, $null)
+            $cachedHeadline = if ($hasConsole) { 'Ready to launch Claude Code' } else { 'Guard console required' }
+            Assert-Case ($cliButton.IsEnabled -eq $hasConsole -and -not $desktopButton.IsEnabled -and $headline.Text -ceq $cachedHeadline) 'A cached stop result preserves CLI-only readiness subject to the Guard console being present.'
+        }
+    }
+    $prefs.Language = 'zh'
+    $null = $pageLocalize.Invoke($overview, $null)
+    Assert-Case ($cliHint.Text -like '*claude.exe*' -and $cliHint.Text -notlike '*could not be verified*') 'Overview renders PATH rejection guidance in Chinese.'
+    $prefs.Language = 'en'
+
+    $ready.DesktopReady = $false
+    $ready.CliReady = $true
+    $ready.Ready = $false
+    $ready.CanConfigure = $true
+    $ready.Route = 'VPN route verified'
+    $ready.Firewall = 'Setup required'
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    Assert-Case ($configureButton.IsEnabled -and -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) 'CLI-only Overview offers firewall setup before allowing a launch.'
+    $ready.Firewall = 'Repair required'
+    $ready.CanRepair = $true
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    Assert-Case (-not $desktopButton.IsEnabled -and $cliButton.IsEnabled) 'CLI-only repair is available through the guarded CLI entry point without enabling Desktop.'
+    $ready.Firewall = 'Effective blocks verified'
+    $ready.CanRepair = $false
+    $ready.ExitStatus = 'Policy mismatch'
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    Assert-Case (-not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled -and $headline.Text -like '*exit policy mismatch*') 'Overview exit rejection disables launching the verified CLI.'
+
+    $ready.DesktopReady = $true
+    $ready.CanRepair = $true
+    $ready.Firewall = 'Repair required'
+    $faultCases = @(
+        @{ Name = 'a known route fault'; Route = 'Unverified'; Proxy = 'None'; Exit = 'Not checked' }
+        @{ Name = 'an explicit proxy conflict'; Route = 'VPN route verified'; Proxy = 'AutoDetect'; Exit = 'Not checked' }
+        @{ Name = 'a policy rejection'; Route = 'VPN route verified'; Proxy = 'None'; Exit = 'Policy mismatch' }
+        @{ Name = 'a failed exit probe'; Route = 'VPN route verified'; Proxy = 'None'; Exit = 'Probe failed' }
+    )
+    foreach ($fault in $faultCases) {
+        $ready.Route = $fault.Route
+        $ready.ProxyIssue = $fault.Proxy
+        $ready.ExitStatus = $fault.Exit
+        $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+        Assert-Case (-not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled -and $headline.Text -like 'Launch blocked*') "Overview blocks both launch controls with CanRepair and $($fault.Name)."
+    }
+    $ready.ExitStatus = 'Not checked'
+    $ready.Firewall = 'Unverified'
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    Assert-Case (-not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) 'A generic repair flag cannot enable launch without repairable firewall coverage.'
+
+    $ready.CanRepair = $false
+    $ready.Firewall = 'Effective blocks verified'
+    $ready.ExitStatus = 'Verified'
+    $ready.TimeZoneStatus = 'Mismatch'
+    $ready.ExitTimeZone = 'Tokyo Standard Time'
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    $blockedWithoutRecovery = -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, 'Auto', $true, $null, $null))
+    Assert-Case ($blockedWithoutRecovery -and $desktopButton.IsEnabled -and $cliButton.IsEnabled) 'Both clients can use explicitly selected time-zone recovery after verified firewall and exit checks.'
 } finally {
     if ($null -ne $window) {
         $activeMode.SetValue($window, $null)
