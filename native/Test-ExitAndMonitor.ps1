@@ -696,6 +696,11 @@ try {
     $ready.ExitStatus = 'Policy mismatch'
     $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
     Assert-Case (-not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled -and $headline.Text -like '*exit policy mismatch*') 'Overview exit rejection disables launching the verified CLI.'
+    $alertButton = $pageType.GetField('alertButton', $instanceNonPublic).GetValue($overview)
+    Assert-Case ($alertButton.Content -ceq 'Open exit policy') 'A policy mismatch offers the configured policy.'
+    $ready.ExitStatus = 'Probe failed'
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    Assert-Case ($headline.Text -like '*public exit probe failed*' -and $alertButton.Content -ceq 'Re-check') 'A probe failure offers a retry in the same Overview.'
 
     $ready.DesktopReady = $true
     $ready.CanRepair = $true

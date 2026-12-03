@@ -20,6 +20,8 @@ A new guarded Desktop or CLI launch requires Windows to report the time zone for
 
 When an exit probe fails, the local event log records the failure stage and attempt count, such as `exitStage=TLS exitAttempts=3`. The `shutdown` field records `Confirmed`, `Unconfirmed`, or `NotAttempted`.
 
+The Overview offers **Re-check** after a probe failure and opens the configured exit policy after an allowlist mismatch. For release acceptance, run `New-ReleaseSignoff.ps1` with the candidate version, report path, and observed results. The report records the Git commit, package checksums, offline and live results, and the release decision.
+
 With background refresh enabled, Guard can add and verify the missing rules while a client is open. The Guard window can take over an already running, verified session after the saved VPN, firewall coverage, and any enabled exit policy pass. The overview reports when monitoring has actually started. A session awaiting verification keeps its own processes and Windows time zone.
 
 Version 2.0.3 adds firewall coverage for the Anthropic-signed Code worker installed by the Microsoft Store edition of Claude Desktop. Refresh the firewall rules after Desktop downloads a worker to a new path.
