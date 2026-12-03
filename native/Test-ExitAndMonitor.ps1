@@ -4,10 +4,10 @@ param()
 
 $ErrorActionPreference = 'Stop'
 
-# The compiled Guard uses .NET Framework types that PowerShell 7 cannot load.
-if ($PSVersionTable.PSEdition -ne 'Desktop') {
+# The compiled Guard uses .NET Framework and its WPF controls need an STA thread.
+if ($PSVersionTable.PSEdition -ne 'Desktop' -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $PSCommandPath
+    & $windowsPowerShell -NoProfile -NonInteractive -STA -ExecutionPolicy RemoteSigned -File $PSCommandPath
     if ($LASTEXITCODE -ne 0) { throw "The Windows PowerShell tests exited with code $LASTEXITCODE." }
     return
 }
@@ -549,4 +549,93 @@ try {
     $proc.Dispose()
 }
 
-Write-Output "$script:Checks offline exit-policy, event-watcher, and CLI checks passed."
+# --- 7. Overview status check timestamps ---
+Add-Type -AssemblyName PresentationFramework
+$instanceNonPublic = [Reflection.BindingFlags]::Instance -bor [Reflection.BindingFlags]::NonPublic
+$windowType = $guardAssembly.GetType('ClaudeGuardNative.GuardMainWindow', $true)
+$windowConstructor = $windowType.GetConstructor($instanceNonPublic, $null, [type[]]@([bool]), $null)
+$recordCheck = $windowType.GetMethod('RecordCheckCompletion', $instanceNonPublic)
+$redraw = $windowType.GetMethod('SyncVisualState', $instanceNonPublic)
+$localize = $windowType.GetMethod('ApplyLocalization', $instanceNonPublic)
+$lastResult = $windowType.GetField('lastResult', $instanceNonPublic)
+$activeMode = $windowType.GetField('activeMode', $instanceNonPublic)
+$sessionZone = $windowType.GetField('sessionZone', $instanceNonPublic)
+$uiStringsType = $guardAssembly.GetType('ClaudeGuardNative.UiStrings', $true)
+$prefs = $uiStringsType.GetField('cachedPrefs', $staticNonPublic).GetValue($null)
+$oldLanguage = $prefs.Language
+$prefs.Language = 'en'
+$window = $null
+try {
+    # Keep the window unloaded, so no session polling or host checks run.
+    $window = $windowConstructor.Invoke([object[]]@($false))
+    $overview = $windowType.GetField('overviewPage', $instanceNonPublic).GetValue($window)
+    $timestamp = $overview.GetType().GetField('lastCheckedText', $instanceNonPublic).GetValue($overview)
+    $makeResult = $guardAssembly.GetType('ClaudeGuardNative.GuardResult').GetMethod('Failure', $staticNonPublic)
+    $ready = $makeResult.Invoke($null, [object[]]@('Fixture ready'))
+    $ready.Ok = $true
+    $ready.Ready = $true
+    $blocked = $makeResult.Invoke($null, [object[]]@('Fixture blocked'))
+    $blocked.Ok = $true
+    $monitor = $makeResult.Invoke($null, [object[]]@('Fixture monitored'))
+    $monitor.SessionMonitored = $true
+    $first = [DateTime]::new(2026, 1, 1, 4, 5, 6, [DateTimeKind]::Utc)
+    $second = $first.AddMinutes(3)
+    $third = $second.AddMinutes(3)
+    $firstLocal = $first.ToLocalTime().ToString('HH:mm:ss')
+    $secondLocal = $second.ToLocalTime().ToString('HH:mm:ss')
+
+    Assert-Case ($timestamp.Text -ceq 'Not checked yet') 'Overview starts without a completed check time.'
+    $activeMode.SetValue($window, 'Status')
+    $null = $redraw.Invoke($window, $null)
+    Assert-Case ($timestamp.Text -ceq 'Checking...') 'Overview indicates a status check in progress.'
+
+    $null = $recordCheck.Invoke($window, [object[]]@('Status', $ready, $first))
+    $lastResult.SetValue($window, $ready)
+    $activeMode.SetValue($window, $null)
+    $null = $redraw.Invoke($window, $null)
+    Assert-Case ($timestamp.Text -ceq "Last check: $firstLocal") 'Overview shows the completed worker time in local time.'
+
+    $sessionZone.SetValue($window, 'Auto')
+    $null = $redraw.Invoke($window, $null)
+    Assert-Case ($timestamp.Text -ceq "Last check: $firstLocal") 'A session setting redraw preserves the completed time.'
+    $prefs.Language = 'zh'
+    $null = $localize.Invoke($window, $null)
+    Assert-Case ($timestamp.Text.EndsWith($firstLocal) -and $timestamp.Text -cne "Last check: $firstLocal") 'Relocalizing Overview preserves the completed time.'
+    $prefs.Language = 'en'
+    $null = $localize.Invoke($window, $null)
+
+    $activeMode.SetValue($window, 'Adopt')
+    $lastResult.SetValue($window, $monitor)
+    $null = $redraw.Invoke($window, $null)
+    Assert-Case ($timestamp.Text -ceq 'Active monitoring') 'Overview shows active monitoring while a session is monitored.'
+    $null = $recordCheck.Invoke($window, [object[]]@('Adopt', $monitor, $second))
+    $null = $recordCheck.Invoke($window, [object[]]@('Configure', $ready, $second))
+    $lastResult.SetValue($window, $ready)
+    $activeMode.SetValue($window, $null)
+    $null = $redraw.Invoke($window, $null)
+    Assert-Case ($timestamp.Text -ceq "Last check: $firstLocal") 'Session and firewall operation completions preserve the check time.'
+
+    $null = $recordCheck.Invoke($window, [object[]]@('Status', $blocked, $second))
+    $lastResult.SetValue($window, $blocked)
+    $null = $redraw.Invoke($window, $null)
+    Assert-Case (
+        $timestamp.Text.StartsWith("Last check: $secondLocal") -and $timestamp.Text.EndsWith("Last ready: $firstLocal")
+    ) 'A blocked status records its completion and preserves the previous ready time.'
+
+    $failed = $makeResult.Invoke($null, [object[]]@('Fixture status error'))
+    $null = $recordCheck.Invoke($window, [object[]]@('Status', $failed, $third))
+    $lastResult.SetValue($window, $failed)
+    $null = $redraw.Invoke($window, $null)
+    $thirdLocal = $third.ToLocalTime().ToString('HH:mm:ss')
+    Assert-Case (
+        $timestamp.Text.StartsWith("Last check: $thirdLocal") -and $timestamp.Text.EndsWith("Last ready: $firstLocal")
+    ) 'A status error still records that its check attempt completed.'
+} finally {
+    if ($null -ne $window) {
+        $activeMode.SetValue($window, $null)
+        $window.Close()
+    }
+    $prefs.Language = $oldLanguage
+}
+
+Write-Output "$script:Checks offline exit-policy, event-watcher, CLI, and Overview checks passed."

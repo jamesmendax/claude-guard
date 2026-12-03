@@ -62,6 +62,7 @@ namespace ClaudeGuardNative
 
         private bool suppressToggleEvents;
         private DateTime? lastCheckedUtc;
+        private DateTime? lastReadyCheckUtc;
         private GuardResult currentResult;
         private string currentActiveMode;
         private string currentSessionZone;
@@ -456,16 +457,15 @@ namespace ClaudeGuardNative
             RenderState();
         }
 
-        internal void UpdateState(GuardResult result, string activeMode, string sessionZone, bool siblingConsolePresent)
+        internal void UpdateState(GuardResult result, string activeMode, string sessionZone, bool siblingConsolePresent,
+            DateTime? checkedUtc, DateTime? readyCheckUtc)
         {
             currentResult = result;
             currentActiveMode = activeMode;
             currentSessionZone = sessionZone;
             hasSiblingConsole = siblingConsolePresent;
-            DateTime checkedTime;
-            lastCheckedUtc = result != null && DateTime.TryParseExact(result.CheckedUtc, "O",
-                CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out checkedTime) && checkedTime.Kind == DateTimeKind.Utc
-                ? (DateTime?)checkedTime.ToLocalTime() : null;
+            lastCheckedUtc = checkedUtc;
+            lastReadyCheckUtc = readyCheckUtc;
             RenderState();
         }
 
@@ -476,7 +476,6 @@ namespace ClaudeGuardNative
             bool monitored = r != null && r.SessionMonitored;
             subtitle.TextWrapping = r != null && r.TimeZoneStatus == "Mismatch" ? TextWrapping.Wrap : TextWrapping.NoWrap;
 
-            // Update timestamp
             if (!idle)
             {
                 lastCheckedText.Text = monitored
@@ -485,7 +484,11 @@ namespace ClaudeGuardNative
             }
             else if (lastCheckedUtc.HasValue)
             {
-                lastCheckedText.Text = UiStrings.T("Last check: ", "上次校验：") + lastCheckedUtc.Value.ToString("HH:mm:ss");
+                lastCheckedText.Text = UiStrings.T("Last check: ", "上次校验：") +
+                    lastCheckedUtc.Value.ToLocalTime().ToString("HH:mm:ss");
+                if (lastReadyCheckUtc.HasValue && lastReadyCheckUtc != lastCheckedUtc)
+                    lastCheckedText.Text += UiStrings.T("  ·  Last ready: ", "  ·  上次就绪：") +
+                        lastReadyCheckUtc.Value.ToLocalTime().ToString("HH:mm:ss");
             }
             else
             {

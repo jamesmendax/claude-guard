@@ -67,6 +67,8 @@ namespace ClaudeGuardNative
         private string activeMode;
         private string sessionZone;
         private GuardResult lastResult;
+        private DateTime? lastCheckUtc;
+        private DateTime? lastReadyCheckUtc;
         private bool pendingAutoLaunch;
         private readonly DispatcherTimer sessionPoll = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         private string observedClients;
@@ -647,7 +649,8 @@ namespace ClaudeGuardNative
                     result = GuardResult.Failure(ex.Message);
                 }
 
-                Dispatcher.BeginInvoke(new Action(delegate { ActionCompleted(mode, result); }));
+                DateTime completedUtc = DateTime.UtcNow;
+                Dispatcher.BeginInvoke(new Action(delegate { ActionCompleted(mode, result, completedUtc); }));
             });
         }
 
@@ -675,10 +678,20 @@ namespace ClaudeGuardNative
                     Forms.ToolTipIcon.Info);
         }
 
-        private void ActionCompleted(string finishedMode, GuardResult result)
+        private void RecordCheckCompletion(string finishedMode, GuardResult result, DateTime completedUtc)
+        {
+            if (finishedMode != "Status")
+                return;
+            lastCheckUtc = completedUtc;
+            if (result != null && result.Ready)
+                lastReadyCheckUtc = completedUtc;
+        }
+
+        private void ActionCompleted(string finishedMode, GuardResult result, DateTime completedUtc)
         {
             if (!IsLoaded)
                 return;
+            RecordCheckCompletion(finishedMode, result, completedUtc);
             bool monitored = (lastResult != null && lastResult.SessionMonitored) ||
                 (result != null && result.AdoptedSession);
             activeMode = null;
@@ -730,7 +743,7 @@ namespace ClaudeGuardNative
         private void SyncVisualState()
         {
             bool hasConsole = GuardEngine.FindSiblingConsole() != null;
-            overviewPage.UpdateState(lastResult, activeMode, sessionZone, hasConsole);
+            overviewPage.UpdateState(lastResult, activeMode, sessionZone, hasConsole, lastCheckUtc, lastReadyCheckUtc);
             systemPage.UpdateStatus(lastResult);
             systemPage.SetBusy(activeMode != null);
 
