@@ -243,15 +243,17 @@ function Initialize-GuardApplicationInterop {
 
         public static void StopProcess(Microsoft.Win32.SafeHandles.SafeWaitHandle handle)
         {
+            const uint confirmationWaitMs = 2000;
             if (!IsProcessRunning(handle, 0)) return;
             if (!TerminateProcess(handle, 1))
             {
                 int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-                if (IsProcessRunning(handle, 0))
+                // Windows can deny termination during teardown. Wait on the same process object.
+                if (IsProcessRunning(handle, error == 5 ? confirmationWaitMs : 0))
                     throw new System.ComponentModel.Win32Exception(error);
                 return;
             }
-            if (IsProcessRunning(handle, 2000))
+            if (IsProcessRunning(handle, confirmationWaitMs))
                 throw new System.InvalidOperationException("Windows did not confirm that a guarded process stopped.");
         }
 '@

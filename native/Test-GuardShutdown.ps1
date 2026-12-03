@@ -22,6 +22,44 @@ function Assert-ShutdownCase([bool]$Condition, [string]$Description) {
     Write-Output "PASS: $Description"
 }
 
+function Test-ConcurrentExit($Control) {
+    $info = [Diagnostics.ProcessStartInfo]::new($windowsPowerShell,
+        '-NoProfile -NonInteractive -Command "[Console]::WriteLine(''ready''); [void][Console]::ReadLine(); [Threading.Thread]::Sleep(500)"')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $child = [Diagnostics.Process]::Start($info)
+    $handle = $null
+    try {
+        $ready = $child.StandardOutput.ReadLineAsync()
+        if (-not $ready.Wait(15000) -or $ready.Result -cne 'ready') { throw 'The concurrent-exit fixture did not start.' }
+        $created = [ClaudeGuardNative.ApplicationInterop]::ProcessCreation($child)
+        # The exact process can be queried and waited on, but this handle cannot terminate it.
+        $open = [ClaudeGuardNative.ApplicationInterop].GetMethod('OpenMatchingProcess',
+            [Reflection.BindingFlags]'NonPublic,Static', $null, [type[]]@([int],[long],[uint32]), $null)
+        $handle = $open.Invoke($null, [object[]]@([int]$child.Id, [long]$created, [uint32]0x101000))
+        $failure = $null
+        try { [ClaudeGuardNative.ApplicationInterop]::StopProcess($handle) }
+        catch { $failure = $_.Exception.GetBaseException() }
+        Assert-ShutdownCase ($failure -is [ComponentModel.Win32Exception] -and $failure.NativeErrorCode -eq 5 -and !$child.HasExited) 'Windows access denied remains an error while the exact process is still alive.'
+
+        $child.StandardInput.WriteLine('exit')
+        $child.StandardInput.Flush()
+        $failure = $null
+        try { [ClaudeGuardNative.ApplicationInterop]::StopProcess($handle) }
+        catch { $failure = $_.Exception.GetBaseException() }
+        Assert-ShutdownCase ($child.WaitForExit(3000) -and !$Control.HasExited) 'The exact child exited independently and its unrelated control survived.'
+        if ($failure) { throw "The exact process signalled within the bounded wait but StopProcess reported $($failure.Message) (native error $($failure.NativeErrorCode))." }
+        Assert-ShutdownCase $true 'Windows confirmed that the same process exited within the bounded wait.'
+    } finally {
+        if ($handle) { $handle.Dispose() }
+        try {
+            if (!$child.HasExited) { $child.Kill(); $null = $child.WaitForExit(2000) }
+        } finally { $child.Dispose() }
+    }
+}
+
 $startInfo = [Diagnostics.ProcessStartInfo]::new($windowsPowerShell,
     '-NoLogo -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"')
 $startInfo.UseShellExecute = $false
@@ -60,6 +98,7 @@ try {
 
     Stop-GuardRunningProcesses $null $fixture $stale
     Assert-ShutdownCase (-not $fixture.HasExited -and $script:ProcessTableReads -eq 0) 'The stale identity cannot stop the live fixture or trigger process enumeration.'
+    Test-ConcurrentExit $fixture
 
     Stop-GuardRunningProcesses $null $fixture $identity
     Assert-ShutdownCase ($fixture.HasExited -and $script:ProcessTableReads -eq 1 -and

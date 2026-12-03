@@ -1,11 +1,13 @@
 # Claude Guard Native 2.0.9
 
-Version 2.0.9 fixes Windows Overview and route verification issues.
+Version 2.0.9 fixes Windows Overview, route verification and shutdown confirmation issues.
 
 - On a CLI-only installation the Overview selects the verified native Claude Code executable. Returning from setup, rechecking or stopping a session preserves the client selection. Guard continues to verify the route and effective firewall rules before allowing a launch.
 - The completed check time survives changes to the language, settings and session display. After a failed check the Overview shows both the attempt time and the last ready time. After an exit probe failure the Overview offers a retry.
 
 When Windows 10 omits a connected adapter metric, Guard reads its numeric IPv4 metric from Windows IP Helper. The adapter GUID and current index must both match. Equal costs and unverifiable route preferences still block guarded use.
+
+If Windows returns access denied while stopping an identified process, Guard waits up to two seconds for the original process handle to signal exit. A confirmed exit lets the descendant scan proceed. A live process still produces the original Windows error.
 
 Version 2.0.8 improved Windows package recognition and local exit checks.
 

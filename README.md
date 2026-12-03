@@ -2,6 +2,8 @@
 
 **Version 2.0.9** updates the Windows Overview. It selects the verified native Claude Code CLI on computers without Desktop. Refreshing the screen or switching languages preserves the check time. A failed check shows its completion time and the last ready time. The Overview also offers a retry for an exit probe failure. When Windows omits a tunnel metric, Guard checks the numeric route preference reported by Windows IP Helper.
 
+If Windows denies a stop request while a guarded process is exiting, Guard waits up to two seconds for Windows to confirm that the same process exited. A process that is still running leaves shutdown unconfirmed.
+
 **Version 2.0.8** added support for the official MSIX's verified Cowork background service during firewall setup. The service stays covered by the app's firewall rules. That version added support for official MSIX installs on other Windows drives, interface-bound exit probes, eight exit time zones, and timestamps for route and exit checks. See [comparison and validation scope](docs/windows-local-improvements.md).
 
 [English](README.md) · [简体中文](README.zh-CN.md)
