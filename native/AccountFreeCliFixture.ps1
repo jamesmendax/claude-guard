@@ -89,7 +89,21 @@ function Start-GuardAccountFreeCli {
             $start.EnvironmentVariables[$entry.Key] = $entry.Value
         }
 
-        $fixture.Process = [Diagnostics.Process]::Start($start)
+        # A UTF-8 BOM before the first JSON request prevents the CLI handshake.
+        $utf8 = [Text.UTF8Encoding]::new($false)
+        if ($start.PSObject.Properties['StandardInputEncoding']) {
+            $start.StandardInputEncoding = $utf8
+            $fixture.Process = [Diagnostics.Process]::Start($start)
+        } else {
+            # .NET Framework takes its redirected stdin encoding from Console.InputEncoding.
+            $priorEncoding = [Console]::InputEncoding
+            try {
+                [Console]::InputEncoding = $utf8
+                $fixture.Process = [Diagnostics.Process]::Start($start)
+            } finally {
+                [Console]::InputEncoding = $priorEncoding
+            }
+        }
         if (-not $fixture.Process) { throw 'Windows did not start the CLI fixture.' }
         $process = $fixture.Process
         $fixture.Identity = Get-GuardStartedProcessIdentity $process $exe
