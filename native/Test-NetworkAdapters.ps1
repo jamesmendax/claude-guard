@@ -22,6 +22,41 @@ function New-Route([string]$Prefix, [int]$Index, [int]$Metric = 0, [string]$Stat
     [pscustomobject]@{ DestinationPrefix = $Prefix; InterfaceIndex = $Index; RouteMetric = $Metric; State = $State }
 }
 
+& {
+    $tunnelId = [guid]'d9db59de-d0ad-4b12-92ff-9d86d5ada528'
+    $lanId = [guid]'84a16aa9-d088-4a78-b9ab-000b0e149cfe'
+    $defaults = @((New-Route '0.0.0.0/0' 14), (New-Route '0.0.0.0/0' 6))
+    function Get-NetIPInterface {
+        [pscustomobject]@{ InterfaceIndex = 14; InterfaceAlias = 'Lab Tunnel'; AddressFamily = 'IPv4'; ConnectionState = 'Connected'; InterfaceMetric = $null }
+        [pscustomobject]@{ InterfaceIndex = 6; InterfaceAlias = 'Lab LAN'; AddressFamily = 'IPv4'; ConnectionState = 'Connected'; InterfaceMetric = 25 }
+    }
+    function Get-NetAdapter {
+        [pscustomobject]@{ ifIndex = 14; InterfaceGuid = $tunnelId; Name = 'Lab Tunnel'; InterfaceType = 53 }
+        [pscustomobject]@{ ifIndex = 6; InterfaceGuid = $lanId; Name = 'Lab LAN'; InterfaceType = 6 }
+    }
+    function Get-GuardWindowsIpv4Metrics {
+        if ($nativeFailure) { throw 'IP Helper unavailable for this fixture.' }
+        $nativeRow
+    }
+    function Get-FixtureBestRoute {
+        Get-GuardPublicRouteIndex $defaults (Get-GuardNetworkSnapshot).Ipv4Interfaces
+    }
+    $nativeFailure = $false
+    $nativeRow = [pscustomobject]@{ InterfaceIndex = 14; AdapterGuid = $tunnelId; Metric = [uint32]0 }
+    Assert-NetworkCase ((Get-FixtureBestRoute) -eq 14) 'A verified native zero outranks an Ethernet metric of 25 when CIM omits the tunnel metric.'
+    $nativeRow.Metric = 25
+    Assert-NetworkFailure { Get-FixtureBestRoute } 'ambiguous across network interfaces'
+    $nativeRow.Metric = 0
+    $nativeRow.AdapterGuid = $lanId
+    Assert-NetworkFailure { Get-FixtureBestRoute } 'ambiguous across network interfaces'
+    $nativeRow.AdapterGuid = $tunnelId
+    $nativeRow.InterfaceIndex = 6
+    Assert-NetworkFailure { Get-FixtureBestRoute } 'ambiguous across network interfaces'
+    $nativeRow.InterfaceIndex = 14
+    $nativeFailure = $true
+    Assert-NetworkFailure { Get-FixtureBestRoute } 'ambiguous across network interfaces'
+}
+
 function Get-GuardNetworkSnapshot { $script:Snapshot }
 function Get-NetRoute {
     [CmdletBinding()]

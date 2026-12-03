@@ -43,6 +43,7 @@ $compilerArguments = @(
     (Join-Path $PSScriptRoot 'UiStrings.cs'),
     (Join-Path $PSScriptRoot 'ExitProbe.cs'),
     (Join-Path $PSScriptRoot 'NetworkMonitor.cs'),
+    (Join-Path $PSScriptRoot 'WindowsIpv4Metric.cs'),
     (Join-Path $PSScriptRoot 'DesktopHygiene.cs'),
     (Join-Path $PSScriptRoot 'ui\AppIcons.cs'),
     (Join-Path $PSScriptRoot 'ui\OverviewPage.cs'),

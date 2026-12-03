@@ -1,4 +1,12 @@
 # Read the Windows route table without contacting any remote host.
+function Get-GuardWindowsIpv4Metrics {
+    if (-not ('ClaudeGuardNative.WindowsIpv4Metric' -as [type])) {
+        # The standalone network-check script runs outside the compiled Guard.
+        Add-Type -Path (Join-Path $PSScriptRoot 'WindowsIpv4Metric.cs') -ErrorAction Stop
+    }
+    [ClaudeGuardNative.WindowsIpv4Metric]::Read()
+}
+
 function Get-GuardNetworkSnapshot {
     $ipInterfaces = @(Get-NetIPInterface -PolicyStore ActiveStore -ErrorAction Stop)
     $byIndex = @{}
@@ -16,12 +24,28 @@ function Get-GuardNetworkSnapshot {
     }
 
     $known = [Collections.Generic.HashSet[int]]::new()
+    $nativeMetrics = $null
     $adapters = @(foreach ($device in Get-NetAdapter -IncludeHidden -ErrorAction Stop) {
         $index = [int]$device.ifIndex
         if ($index -le 0 -or [int]$device.InterfaceType -eq 24) { continue }
         if (-not $known.Add($index)) { throw 'Windows reported a duplicate network adapter index.' }
         if ($byIndex.ContainsKey($index) -and $byIndex[$index] -ine $device.Name) {
             throw 'A network interface changed while Windows was reading its settings.'
+        }
+        $interface = $ipv4[$index]
+        if ($interface -and $null -eq $interface.InterfaceMetric -and [string]$interface.ConnectionState -eq 'Connected') {
+            # Windows 10 CIM may omit a real zero metric. IP Helper retains the numeric value.
+            if ($null -eq $nativeMetrics) {
+                try { $nativeMetrics = @(Get-GuardWindowsIpv4Metrics) }
+                catch { $nativeMetrics = @() }
+            }
+            $id = [guid]::Empty
+            if ([guid]::TryParse([string]$device.InterfaceGuid, [ref]$id) -and $id -ne [guid]::Empty) {
+                $matches = @($nativeMetrics | Where-Object { $_.InterfaceIndex -eq $index -or $_.AdapterGuid -eq $id })
+                if ($matches.Count -eq 1 -and $matches[0].InterfaceIndex -eq $index -and $matches[0].AdapterGuid -eq $id) {
+                    $ipv4[$index] = [pscustomobject]@{ ConnectionState = $interface.ConnectionState; InterfaceMetric = $matches[0].Metric }
+                }
+            }
         }
         [pscustomobject]@{
             InterfaceGuid = [string]$device.InterfaceGuid
