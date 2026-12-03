@@ -34,7 +34,7 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
 }
 
 $buildDir = Join-Path $PSScriptRoot '.build'
-$consoleExe = Join-Path $buildDir 'ClaudeGuardNativeConsole-2.0.5-x64.exe'
+$consoleExe = Join-Path $buildDir 'ClaudeGuardNativeConsole-2.0.7-x64.exe'
 if (-not (Test-Path -LiteralPath $consoleExe -PathType Leaf)) {
     throw "Build Native Guard first with ./native/Build-NativeGuard.ps1 (missing $consoleExe)."
 }
@@ -262,6 +262,68 @@ foreach ($property in @('ExitFailureStage', 'ExitProbeAttempts', 'ShutdownStatus
 $guardResult = $readResult.Invoke($null, [System.Management.Automation.PSObject[]]@($fixture))
 Assert-Case ($guardResult.ExitFailureStage -ceq '' -and $guardResult.ExitProbeAttempts -eq 0 -and
     $guardResult.ShutdownStatus -ceq '') 'The result adapter accepts older results with no diagnostic fields.'
+
+# Manual probe preflight must fail before DNS/TCP when local route evidence is absent.
+& {
+    $nativeAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'NativeGuard.ps1'), [ref]$null, [ref]$null)
+    $definition = $nativeAst.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Invoke-GuardExitCheck'
+    }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+    $expectedGuid = 'e66722c7-d6e4-460c-b254-22c1abb25e45'
+    function Get-GuardVpnAdapter([string]$Pin) {
+        if ($Pin -cne $expectedGuid) { throw 'The expected original VPN GUID was not supplied.' }
+        throw 'Fixture original VPN no longer owns the route, even with the same source IP.'
+    }
+    Assert-Throws { Invoke-GuardExitCheck $countryPolicy $false '198.18.0.1' $expectedGuid } 'original VPN no longer owns'
+}
+$checkAfterPreflight = [ClaudeGuardNative.ExitProbe].GetMethod('CheckAfterPreflight', $staticNonPublic)
+$routeDenied = [Func[ClaudeGuardNative.ExitProbeBinding]]{ throw 'Fixture tunnel disconnected.' }
+$routeFailure = $checkAfterPreflight.Invoke($null, [object[]]@($disabledPolicy, $routeDenied))
+Assert-Case (-not $routeFailure.Ok -and -not $routeFailure.PolicyAllowed -and
+    -not $routeFailure.TransientFailure -and $routeFailure.Attempts -eq 0 -and
+    $routeFailure.FailureStage -ceq 'Route' -and $routeFailure.CheckedUtc -and
+    -not $routeFailure.Ip) 'A disconnected tunnel skips the manual external probe with zero attempts and explicit route evidence.'
+foreach ($invalidSource in @('', 'garbage', '::1')) {
+    $sourceValue = $invalidSource
+    $badSource = [Func[ClaudeGuardNative.ExitProbeBinding]]{ return [ClaudeGuardNative.ExitProbeBinding]@{
+        Address = $sourceValue; InterfaceIndex = 1; InterfaceId = 'fixture' } }
+    $invalidResult = $checkAfterPreflight.Invoke($null, [object[]]@($disabledPolicy, $badSource))
+    Assert-Case (-not $invalidResult.Ok -and $invalidResult.Attempts -eq 0 -and
+        $invalidResult.FailureStage -ceq 'Route') 'Missing or invalid VPN sources never fall back to an unbound manual probe.'
+}
+Assert-Throws { [ClaudeGuardNative.ExitProbe]::CheckWithPolicy($disabledPolicy, 1000, $false, 'garbage') } 'Invalid IPv4 source binding'
+$bindToInterface = [ClaudeGuardNative.ExitProbe].GetMethod('BindToInterface', $staticNonPublic)
+$testSocket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,
+    [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
+try {
+    foreach ($badAddress in @('0.0.0.0', '127.0.0.1', '::1')) {
+        Assert-Throws { $bindToInterface.Invoke($null, [object[]]@($testSocket, [Net.IPAddress]::Parse($badAddress), 0, $null)) } 'specific VPN IPv4'
+    }
+    Assert-Case (-not $testSocket.IsBound) 'Rejected interface bindings leave the socket unbound without sending traffic.'
+} finally { $testSocket.Dispose() }
+
+# Exercise real Windows socket interface pinning without connecting or sending a packet.
+$sourceInterface = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {
+    $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback' -and
+    @($_.GetIPProperties().UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' }).Count
+}) | Select-Object -First 1
+if ($sourceInterface) {
+    $sourceIp = @($sourceInterface.GetIPProperties().UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' })[0].Address
+    $sourceIndex = $sourceInterface.GetIPProperties().GetIPv4Properties().Index
+    $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,
+        [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
+    try {
+        Assert-Throws { $bindToInterface.Invoke($null, [object[]]@($socket, $sourceIp, ($sourceIndex + 1), $sourceInterface.Id)) } 'identity changed'
+        Assert-Throws { $bindToInterface.Invoke($null, [object[]]@($socket, $sourceIp, $sourceIndex, ([guid]::NewGuid().ToString()))) } 'identity changed'
+        $null = $bindToInterface.Invoke($null, [object[]]@($socket, $sourceIp, $sourceIndex, $sourceInterface.Id))
+        $pinnedIndex = $socket.GetSocketOption([Net.Sockets.SocketOptionLevel]::IP, [Net.Sockets.SocketOptionName]31)
+        Assert-Case (
+            $pinnedIndex -eq $sourceIndex -and $socket.IsBound -and
+            $socket.LocalEndPoint.Address.Equals($sourceIp) -and -not $socket.Connected
+        ) 'Windows reports the exact verified interface index and source bind without an external connection.'
+    } finally { $socket.Dispose() }
+} else { Write-Output 'SKIP: No active non-loopback IPv4 interface for the socket binding check.' }
 
 # --- 4c. DesktopHygiene scan, MCP-safe quarantine, restore, and shortcut creation ---
 $hygieneRoot = Join-Path ([IO.Path]::GetTempPath()) ('desktop-hygiene-fixture-' + [guid]::NewGuid().ToString('N'))

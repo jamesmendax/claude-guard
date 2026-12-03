@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -461,8 +462,10 @@ namespace ClaudeGuardNative
             currentActiveMode = activeMode;
             currentSessionZone = sessionZone;
             hasSiblingConsole = siblingConsolePresent;
-            if (activeMode == null && result != null)
-                lastCheckedUtc = DateTime.Now;
+            DateTime checkedTime;
+            lastCheckedUtc = result != null && DateTime.TryParseExact(result.CheckedUtc, "O",
+                CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out checkedTime) && checkedTime.Kind == DateTimeKind.Utc
+                ? (DateTime?)checkedTime.ToLocalTime() : null;
             RenderState();
         }
 
@@ -624,8 +627,8 @@ namespace ClaudeGuardNative
                     subtitle.Text = exitZoneKnown
                         ? UiStrings.T("Windows could not report its time zone. The exit requires " + r.ExitTimeZone + ".",
                             "无法读取 Windows 当前时区。出口要求 " + r.ExitTimeZone + "。")
-                        : UiStrings.T("A verified Japan exit is required to determine the startup time zone.",
-                            "Guard 需要先核验日本出口，才能确定启动所需时区。");
+                        : UiStrings.T("Guard needs a verified exit whose time zone is supported and installed in Windows.",
+                            "Guard 需要先核验出口，并确认其对应的时区受支持且已在 Windows 中安装。");
                     SetChip(NodeTone.Danger, UiStrings.T("Time zone unverified", "时区未核验"));
                 }
                 else if (!routeOk)
@@ -810,7 +813,8 @@ namespace ClaudeGuardNative
                 else
                 {
                     ShowAlert(true,
-                        UiStrings.T("Enable exit verification and use a verified Japan exit before launching.", "请先开启出口核验，并通过日本出口核验，再启动 Claude。"),
+                        UiStrings.T("Enable exit verification, then verify an exit in JP, SG, KR, TW, HK, GB, DE, or FR.",
+                            "开启出口核验后，请验证日本、新加坡、韩国、台湾、香港、英国、德国或法国的出口。"),
                         UiStrings.T("Open exit policy", "打开出口策略"),
                         delegate { if (NavigateToTabRequested != null) NavigateToTabRequested(1); });
                 }

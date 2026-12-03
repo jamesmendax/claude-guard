@@ -262,24 +262,27 @@ function Test-GuardPathWithin([string]$Path, [string]$Root) {
     $Path.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
 }
 
-function Test-GuardAnthropicSignature([string]$Path) {
+function Test-GuardAnthropicSignature([string]$Path, [string]$ExpectedPublisher) {
     if ($Path -notmatch '^[A-Za-z]:\\' -or [IO.Path]::GetExtension($Path) -ine '.exe') { return $false }
     Initialize-GuardApplicationInterop
     if (-not $script:GuardSignatureCache) { $script:GuardSignatureCache = @{} }
     try {
         $revision = [ClaudeGuardNative.ApplicationInterop]::FileRevision($Path)
         $cached = $script:GuardSignatureCache[$Path]
-        if ($revision -and $cached -and $cached.Revision -ceq $revision) { return $cached.Valid }
+        if ($revision -and $cached -and $cached.Revision -ceq $revision) {
+            return $cached.Valid -and (!$ExpectedPublisher -or $cached.Publisher -ceq $ExpectedPublisher)
+        }
         $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
         $certificate = $signature.SignerCertificate
         $valid = $signature.Status -eq 'Valid' -and $certificate -and (
             $certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ceq 'Anthropic, PBC'
         )
         if ($revision -and $revision -cne [ClaudeGuardNative.ApplicationInterop]::FileRevision($Path)) { return $false }
+        $publisher = if ($valid) { $certificate.Subject }
         if ($revision) {
-            $script:GuardSignatureCache[$Path] = @{ Revision = $revision; Valid = $valid }
+            $script:GuardSignatureCache[$Path] = @{ Revision = $revision; Valid = $valid; Publisher = $publisher }
         }
-        return $valid
+        return $valid -and (!$ExpectedPublisher -or $publisher -ceq $ExpectedPublisher)
     } catch {
         return $false
     }
@@ -432,17 +435,38 @@ function Get-GuardInventory {
     $programs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $roots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $desktopPaths = [Collections.Generic.List[string]]::new()
+    $directDesktops = @{}
     $desktopProcessPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $desktopCodePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $desktopCodeRoots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $packages = [Collections.Generic.List[object]]::new()
     $local = [Environment]::GetFolderPath('LocalApplicationData')
-    $families = @('AnthropicPBC.Claude_fnn82j28hfe8t', 'Claude_pzs8sxrjxfjjc')
+    $directFamily = 'Claude_pzs8sxrjxfjjc'
+    $directPublisher = 'CN="Anthropic, PBC", O="Anthropic, PBC", L=San Francisco, S=California, C=US, SERIALNUMBER=4860621, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.2=Delaware, OID.1.3.6.1.4.1.311.60.2.1.3=US'
+    $families = @('AnthropicPBC.Claude_fnn82j28hfe8t', $directFamily)
     foreach ($package in (Get-AppxPackage -ErrorAction Stop | Where-Object PackageFamilyName -In $families)) {
-        if ([string]$package.SignatureKind -ne 'Store' -or $package.IsDevelopmentMode -or [string]$package.Status -ne 'Ok') {
-            throw 'A known Claude package is missing a healthy Microsoft Store registration.'
+        # Windows labels valid publisher-signed MSIX packages outside the Store as Developer.
+        $direct = [string]$package.SignatureKind -eq 'Developer' -and $package.PackageFamilyName -ceq $directFamily -and
+            $package.Publisher -ceq $directPublisher -and $package.IsDevelopmentMode -eq $false
+        if (([string]$package.SignatureKind -ne 'Store' -and !$direct) -or
+            $package.IsDevelopmentMode -or [string]$package.Status -ne 'Ok') {
+            throw 'A known Claude package has no healthy, trusted Windows registration.'
+        }
+        $manifest = Get-AppxPackageManifest -Package $package.PackageFullName -ErrorAction Stop
+        $entries = $manifest.Package.Applications.Application
+        if ($direct) {
+            if ($manifest.Package.Identity.Publisher -cne $directPublisher) {
+                throw 'The registered Claude Desktop manifest publisher could not be verified.'
+            }
+            $entries = @($entries | Where-Object Id -CEQ 'Claude')
+            if ($entries.Count -ne 1 -or $entries[0].EntryPoint -cne 'Windows.FullTrustApplication' -or
+                !$entries[0].Executable -or [IO.Path]::IsPathRooted($entries[0].Executable) -or
+                [IO.Path]::GetFileName($entries[0].Executable) -ine 'Claude.exe') {
+                throw 'Windows did not expose a valid registered Claude Desktop launcher.'
+            }
         }
         $root = [IO.Path]::GetFullPath($package.InstallLocation).TrimEnd('\')
+        $directRoot = if ($direct) { [ClaudeGuardNative.ApplicationInterop]::FinalPath($root) }
         Add-GuardInstallInventory $root $programs $roots
         foreach ($path in Get-GuardDesktopCodeExecutables $local $package.PackageFamilyName $desktopCodeRoots) {
             $null = $programs.Add($path)
@@ -453,13 +477,15 @@ function Get-GuardInventory {
             Root = $root
             Sid = [ClaudeGuardNative.ApplicationInterop]::PackageSid($package.PackageFamilyName)
         })
-        $manifest = Get-AppxPackageManifest -Package $package.PackageFullName -ErrorAction Stop
-        foreach ($entry in $manifest.Package.Applications.Application) {
+        foreach ($entry in $entries) {
             if (!$entry.Executable -or [IO.Path]::GetFileName($entry.Executable) -ine 'Claude.exe') { continue }
             $path = [IO.Path]::GetFullPath((Join-Path $root $entry.Executable))
             if (Test-GuardPathWithin $path $root) {
                 if (-not $programs.Contains($path)) { throw 'Windows did not expose the registered Claude Desktop executable.' }
                 $desktopPaths.Add($path)
+                if ($direct) { $directDesktops[$path] = Join-Path $directRoot $path.Substring($root.Length + 1) }
+            } elseif ($direct) {
+                throw 'The registered Claude Desktop launcher resolves outside its registered package.'
             }
         }
     }
@@ -486,7 +512,15 @@ function Get-GuardInventory {
 
     foreach ($path in $desktopPaths) {
         $resolved = [ClaudeGuardNative.ApplicationInterop]::FinalPath($path)
-        if (!$programs.Contains($resolved) -or -not (Test-GuardAnthropicSignature $resolved)) { continue }
+        $registeredPath = $directDesktops[$path]
+        if ($registeredPath -and $resolved -ine $registeredPath) {
+            throw 'The registered Claude Desktop executable resolved outside its expected installed path.'
+        }
+        $publisher = if ($registeredPath) { $directPublisher }
+        if (!$programs.Contains($resolved) -or -not (Test-GuardAnthropicSignature $resolved $publisher)) {
+            if ($publisher) { throw 'The registered Claude Desktop executable signature could not be verified.' }
+            continue
+        }
         if ([ClaudeGuardNative.ApplicationInterop]::FinalPath($path) -ine $resolved) {
             throw 'The Claude Desktop executable changed its path during verification.'
         }

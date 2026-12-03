@@ -545,7 +545,7 @@ namespace ClaudeGuardNative
             {
                 ExitProbeResult probe = null;
                 Exception error = null;
-                try { probe = ExitProbe.CheckWithPolicy(draft, 6000, false, null); }
+                try { probe = GuardEngine.CheckExit(draft); }
                 catch (Exception ex) { error = ex; }
 
                 Dispatcher.BeginInvoke(new Action(delegate

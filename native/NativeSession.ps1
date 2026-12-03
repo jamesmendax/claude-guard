@@ -1,6 +1,18 @@
 # A timezone change is a choice for an individual guarded session.
 function Get-GuardExitWindowsTimeZone($Probe) {
-    if ($Probe.Ok -and $Probe.PolicyAllowed -and [string]$Probe.Country -ceq 'JP') { 'Tokyo Standard Time' }
+    if (-not $Probe.Ok -or -not $Probe.PolicyAllowed) { return }
+    # A country code is sufficient only where it identifies a single Windows time zone.
+    $id = switch -CaseSensitive ([string]$Probe.Country) {
+        'JP' { 'Tokyo Standard Time' }
+        'SG' { 'Singapore Standard Time' }
+        'KR' { 'Korea Standard Time' }
+        'TW' { 'Taipei Standard Time' }
+        'HK' { 'China Standard Time' }
+        'GB' { 'GMT Standard Time' }
+        'DE' { 'W. Europe Standard Time' }
+        'FR' { 'Romance Standard Time' }
+    }
+    if ($id -and (Test-GuardSessionZoneInstalled $id)) { $id }
 }
 
 function Get-GuardSessionZone {
@@ -10,9 +22,13 @@ function Get-GuardSessionZone {
     $value
 }
 
-function Assert-GuardSessionZone([string]$Id) {
+function Test-GuardSessionZoneInstalled([string]$Id) {
     $baseId = $Id -replace '_dstoff$', ''
-    if (-not @([TimeZoneInfo]::GetSystemTimeZones() | Where-Object Id -ceq $baseId).Count) {
+    return @([TimeZoneInfo]::GetSystemTimeZones() | Where-Object Id -ceq $baseId).Count -gt 0
+}
+
+function Assert-GuardSessionZone([string]$Id) {
+    if (-not (Test-GuardSessionZoneInstalled $Id)) {
         throw 'Select a Windows time zone from the installed list.'
     }
 }

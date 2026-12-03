@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Security;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
@@ -268,10 +269,75 @@ namespace ClaudeGuardNative
         }
     }
 
+    public sealed class ExitProbeBinding
+    {
+        public string Address;
+        public int InterfaceIndex;
+        public string InterfaceId;
+    }
+
     public static class ExitProbe
     {
         private const int MaxResponseBytes = 16384;
         private static readonly Regex CountryPattern = new Regex(@"^[A-Z]{2}$", RegexOptions.Compiled);
+
+        internal static ExitProbeResult CheckAfterPreflight(ExitPolicy policy, Func<ExitProbeBinding> preflight)
+        {
+            ExitPolicy clean = ExitPolicyStore.NormalizeAndValidate(policy);
+            ExitProbeBinding binding;
+            try
+            {
+                binding = preflight();
+                if (binding == null || ParseOptionalIpv4(binding.Address) == null ||
+                    binding.InterfaceIndex <= 0 || String.IsNullOrWhiteSpace(binding.InterfaceId))
+                    throw new InvalidOperationException("The verified VPN has no usable IPv4 address.");
+                FindSourceInterface(ParseOptionalIpv4(binding.Address), binding.InterfaceIndex, binding.InterfaceId);
+            }
+            catch (Exception error)
+            {
+                return new ExitProbeResult {
+                    FailureStage = "Route", Attempts = 0, Host = clean.TargetHost,
+                    CheckedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                    Message = "Exit probe skipped: local VPN route verification failed. " + error.Message
+                };
+            }
+            return CheckOnInterface(clean, 6000, false, binding.Address, binding.InterfaceIndex, binding.InterfaceId);
+        }
+
+        private static int FindSourceInterface(IPAddress address, int expectedIndex, string expectedId)
+        {
+            if (address == null || address.AddressFamily != AddressFamily.InterNetwork ||
+                address.Equals(IPAddress.Any) || IPAddress.IsLoopback(address))
+                throw new InvalidOperationException("A specific VPN IPv4 source address is required.");
+            int index = 0;
+            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                IPInterfaceProperties properties = nic.GetIPProperties();
+                foreach (UnicastIPAddressInformation unicast in properties.UnicastAddresses)
+                {
+                    if (!address.Equals(unicast.Address)) continue;
+                    IPv4InterfaceProperties ipv4 = properties.GetIPv4Properties();
+                    if (ipv4 == null || ipv4.Index <= 0 || (index != 0 && index != ipv4.Index))
+                        throw new InvalidOperationException("The VPN source address has no unique interface identity.");
+                    if ((expectedIndex > 0 && ipv4.Index != expectedIndex) ||
+                        (!String.IsNullOrEmpty(expectedId) && !String.Equals(nic.Id.Trim('{', '}'), expectedId.Trim('{', '}'), StringComparison.OrdinalIgnoreCase)))
+                        throw new InvalidOperationException("The VPN source interface identity changed after verification.");
+                    index = ipv4.Index;
+                }
+            }
+            if (index == 0)
+                throw new InvalidOperationException("The VPN source interface is no longer available.");
+            return index;
+        }
+
+        internal static void BindToInterface(Socket socket, IPAddress address, int expectedIndex, string expectedId)
+        {
+            int index = FindSourceInterface(address, expectedIndex, expectedId);
+            // IP_UNICAST_IF uses an interface index in network byte order (Windows Winsock).
+            socket.SetSocketOption(SocketOptionLevel.IP, (SocketOptionName)31, IPAddress.HostToNetworkOrder(index));
+            socket.Bind(new IPEndPoint(address, 0));
+        }
 
         public static ExitProbeResult ParseTrace(string host, string body, int latencyMs)
         {
@@ -441,6 +507,14 @@ namespace ClaudeGuardNative
             return CheckWithPolicyCore(policy, timeoutMs, allowRetryOnTransient, localBindIpv4, 2000, null);
         }
 
+        public static ExitProbeResult CheckOnInterface(ExitPolicy policy, int timeoutMs, bool allowRetryOnTransient,
+            string localBindIpv4, int interfaceIndex, string interfaceId)
+        {
+            if (interfaceIndex <= 0 || String.IsNullOrWhiteSpace(interfaceId) || ParseOptionalIpv4(localBindIpv4) == null)
+                throw new InvalidOperationException("The verified VPN interface identity is required.");
+            return CheckWithPolicyCore(policy, timeoutMs, allowRetryOnTransient, localBindIpv4, 2000, null, interfaceIndex, interfaceId);
+        }
+
         public static ExitProbeResult CheckWithProbe(
             ExitPolicy policy,
             bool allowRetryOnTransient,
@@ -458,7 +532,7 @@ namespace ClaudeGuardNative
             bool allowRetryOnTransient,
             string localBindIpv4,
             int retryDelayMs,
-            Func<int, ExitProbeResult> customProbe)
+            Func<int, ExitProbeResult> customProbe, int interfaceIndex = 0, string interfaceId = null)
         {
             ExitPolicy clean = policy == null ? ExitPolicy.CreateDefault() : ExitPolicyStore.NormalizeAndValidate(policy);
             IPAddress bindIp = ParseOptionalIpv4(localBindIpv4);
@@ -473,7 +547,7 @@ namespace ClaudeGuardNative
             {
                 ExitProbeResult sample = customProbe != null
                     ? customProbe(attempt)
-                    : Probe(clean.TargetHost, timeoutMs, bindIp);
+                    : ProbeOnInterface(clean.TargetHost, timeoutMs, bindIp, interfaceIndex, interfaceId);
                 last = Evaluate(sample, clean);
                 last.Attempts = attempt;
 
@@ -497,6 +571,11 @@ namespace ClaudeGuardNative
         }
 
         public static ExitProbeResult Probe(string host, int timeoutMs, IPAddress localBindIpv4)
+        {
+            return ProbeOnInterface(host, timeoutMs, localBindIpv4, 0, null);
+        }
+
+        private static ExitProbeResult ProbeOnInterface(string host, int timeoutMs, IPAddress localBindIpv4, int interfaceIndex, string interfaceId)
         {
             string targetHost;
             try { targetHost = ExitPolicyStore.NormalizeHost(host); }
@@ -523,6 +602,12 @@ namespace ClaudeGuardNative
             string failureStage = "DNS";
             try
             {
+                if (localBindIpv4 != null)
+                {
+                    failureStage = "Bind";
+                    FindSourceInterface(localBindIpv4, interfaceIndex, interfaceId);
+                }
+                failureStage = "DNS";
                 IPAddress remoteIp = ResolveIpv4(targetHost, timeoutMs);
                 int remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
                 if (remaining < 500)
@@ -536,7 +621,7 @@ namespace ClaudeGuardNative
                     if (localBindIpv4 != null && localBindIpv4.AddressFamily == AddressFamily.InterNetwork)
                     {
                         failureStage = "Bind";
-                        socket.Bind(new IPEndPoint(localBindIpv4, 0));
+                        BindToInterface(socket, localBindIpv4, interfaceIndex, interfaceId);
                     }
 
                     failureStage = "TCP";
@@ -559,7 +644,7 @@ namespace ClaudeGuardNative
                         failureStage = "HTTP";
                         string request = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                             "Host: " + targetHost + "\r\n" +
-                            "User-Agent: ClaudeGuardNative/2.0.5\r\n" +
+                            "User-Agent: ClaudeGuardNative/2.0.7\r\n" +
                             "Accept: text/plain\r\n" +
                             "Connection: close\r\n\r\n";
                         byte[] payload = Encoding.ASCII.GetBytes(request);
@@ -617,7 +702,7 @@ namespace ClaudeGuardNative
             IPAddress ip;
             if (IPAddress.TryParse(text.Trim(), out ip) && ip.AddressFamily == AddressFamily.InterNetwork)
                 return ip;
-            return null;
+            throw new InvalidOperationException("Invalid IPv4 source binding; an unbound fallback is not allowed.");
         }
 
         private static IPAddress ResolveIpv4(string host, int timeoutMs)

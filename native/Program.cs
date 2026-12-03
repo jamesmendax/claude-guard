@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.0.5.0")]
-[assembly: AssemblyFileVersion("2.0.5.0")]
+[assembly: AssemblyVersion("2.0.7.0")]
+[assembly: AssemblyFileVersion("2.0.7.0")]
 
 namespace ClaudeGuardNative
 {
@@ -47,6 +47,8 @@ namespace ClaudeGuardNative
         public string ExitMaskedIp;
         public string ExitCountry;
         public string ExitColo;
+        public string CheckedUtc;
+        public string ExitCheckedUtc;
         public string RefreshTaskState;
         public bool DesktopAutoStart;
         public int RunningClaudeCount;
@@ -81,7 +83,43 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.0.5";
+        internal const string VersionText = "2.0.7";
+
+        internal static ExitProbeResult CheckExit(ExitPolicy policy)
+        {
+            return ExitProbe.CheckAfterPreflight(policy, delegate
+            {
+                using (Runspace session = RunspaceFactory.CreateRunspace(
+                    CreateSessionState("CimCmdlets", "NetAdapter", "NetTCPIP")))
+                {
+                    session.Open();
+                    using (PowerShell shell = PowerShell.Create())
+                    {
+                        shell.Runspace = session;
+                        shell.AddScript(ReadResource("NetworkCore.ps1"), false);
+                        Invoke(shell);
+                        shell.Commands.Clear();
+                        // Verify locally before resolving or contacting the external probe host.
+                        shell.AddScript(@"
+$ErrorActionPreference = 'Stop'
+$vpn = Get-GuardVpnAdapter
+$addresses = @(Get-NetIPAddress -InterfaceIndex $vpn.ifIndex -AddressFamily IPv4 -ErrorAction Stop |
+    Where-Object { $_.AddressState -eq 'Preferred' -and $_.IPAddress -notlike '169.254.*' -and $_.IPAddress -ne '127.0.0.1' })
+if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 address.' }
+[pscustomobject]@{ Address = [string]$addresses[0].IPAddress; InterfaceIndex = [int]$vpn.ifIndex; InterfaceId = [string]$vpn.InterfaceGuid }
+");
+                        Collection<PSObject> values = Invoke(shell);
+                        if (values.Count != 1)
+                            throw new InvalidOperationException("The VPN source address could not be verified.");
+                        return new ExitProbeBinding {
+                            Address = ReadProperty<string>(values[0], "Address"),
+                            InterfaceIndex = ReadProperty<int>(values[0], "InterfaceIndex"),
+                            InterfaceId = ReadProperty<string>(values[0], "InterfaceId")
+                        };
+                    }
+                }
+            });
+        }
 
         internal static string ReadResource(string name)
         {
@@ -260,6 +298,8 @@ namespace ClaudeGuardNative
                 ExitMaskedIp = ReadOptionalProperty<string>(result, "ExitMaskedIp", ""),
                 ExitCountry = ReadOptionalProperty<string>(result, "ExitCountry", ""),
                 ExitColo = ReadOptionalProperty<string>(result, "ExitColo", ""),
+                CheckedUtc = ReadOptionalProperty<string>(result, "CheckedUtc", ""),
+                ExitCheckedUtc = ReadOptionalProperty<string>(result, "ExitCheckedUtc", ""),
                 RefreshTaskState = ReadOptionalProperty<string>(result, "RefreshTaskState", "Not checked"),
                 DesktopAutoStart = ReadOptionalProperty<bool>(result, "DesktopAutoStart", false),
                 RunningClaudeCount = ReadOptionalProperty<int>(result, "RunningClaudeCount", 0),
@@ -562,7 +602,7 @@ namespace ClaudeGuardNative
                 }
                 if (hasOverride)
                     policy = ExitPolicyStore.NormalizeAndValidate(policy);
-                ExitProbeResult result = ExitProbe.CheckWithPolicy(policy, 6000, false, null);
+                ExitProbeResult result = GuardEngine.CheckExit(policy);
                 Console.WriteLine(new JavaScriptSerializer().Serialize(result));
                 return (result.Ok && result.PolicyAllowed) ? 0 : 1;
             }

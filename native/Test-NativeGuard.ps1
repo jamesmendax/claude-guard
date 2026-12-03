@@ -353,6 +353,39 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
     throw "Expected failure containing '$Expected'."
 }
 
+$supportedExitZones = [ordered]@{
+    JP = 'Tokyo Standard Time'
+    SG = 'Singapore Standard Time'
+    KR = 'Korea Standard Time'
+    TW = 'Taipei Standard Time'
+    HK = 'China Standard Time'
+    GB = 'GMT Standard Time'
+    DE = 'W. Europe Standard Time'
+    FR = 'Romance Standard Time'
+}
+foreach ($zone in $supportedExitZones.GetEnumerator()) {
+    $probe = [pscustomobject]@{ Ok = $true; PolicyAllowed = $true; Country = $zone.Key }
+    Assert-Check ((Get-GuardExitWindowsTimeZone $probe) -ceq $zone.Value) "A verified $($zone.Key) exit resolves to its installed Windows time zone."
+}
+foreach ($country in 'US', 'CA', 'AU', 'ZZ', 'sg', '', 'SGP') {
+    $probe = [pscustomobject]@{ Ok = $true; PolicyAllowed = $true; Country = $country }
+    Assert-Check (-not (Get-GuardExitWindowsTimeZone $probe)) "Exit code '$country' leaves the startup zone unknown."
+}
+$probe = [pscustomobject]@{ Ok = $false; PolicyAllowed = $true; Country = 'SG' }
+Assert-Check (-not (Get-GuardExitWindowsTimeZone $probe)) 'A failed probe cannot determine the Windows time zone.'
+$probe.Ok = $true
+$probe.PolicyAllowed = $false
+Assert-Check (-not (Get-GuardExitWindowsTimeZone $probe)) 'A policy-denied exit cannot determine the Windows time zone.'
+Assert-Check (-not (Get-GuardExitWindowsTimeZone $null)) 'A missing exit probe leaves the startup zone unknown.'
+& {
+    function Test-GuardSessionZoneInstalled([string]$Id) {
+        if ($Id -cne 'Singapore Standard Time') { throw 'Unexpected Windows time zone lookup.' }
+        $false
+    }
+    $probe = [pscustomobject]@{ Ok = $true; PolicyAllowed = $true; Country = 'SG' }
+    Assert-Check (-not (Get-GuardExitWindowsTimeZone $probe)) 'A mapped zone missing from Windows leaves the startup zone unknown.'
+}
+
 Reset-Fixture
 $status = Get-GuardNativeStatus
 Assert-Check ($status.Ready -and $status.CanConfigure) 'Verified local state enables guarded launch.'
@@ -821,6 +854,24 @@ Assert-Check ($script:CreateCount -eq 0 -and $script:WriteCount -eq 0) 'Refresh 
             -not [IO.File]::Exists($script:SessionJournal)
         ) 'An automatic change must read back as the correct Windows zone before launch.'
         $script:IgnoreZoneChange = $false
+
+        Reset-Fixture
+        $script:MockExitResult.Country = 'SG'
+        $script:CurrentZone = 'Singapore Standard Time'
+        $status = Get-GuardNativeStatus
+        Assert-Check (
+            $status.Ready -and $status.TimeZoneStatus -ceq 'Matched' -and
+            $status.ExitTimeZone -ceq 'Singapore Standard Time'
+        ) 'A verified Singapore exit with a matching Windows time zone allows launch readiness.'
+        $script:CurrentZone = 'Pacific Standard Time'
+        $script:ExitChecks = 0
+        $script:FailExitDuringSession = $true
+        $script:SimulateEventWake = $true
+        Assert-Throws { Invoke-GuardNativeDesktop -Zone Auto } 'Exit verification failed during this session'
+        Assert-Check (
+            $script:Started -and $script:StopRequested -and $script:CurrentZone -ceq 'Pacific Standard Time' -and
+            -not [IO.File]::Exists($script:SessionJournal)
+        ) 'Auto uses the Singapore exit time zone and restores the prior zone after a stopped session.'
 
         Reset-Fixture
         $script:MockExitResult.Country = 'US'

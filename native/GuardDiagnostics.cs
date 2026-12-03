@@ -92,6 +92,13 @@ namespace ClaudeGuardNative
             return file.Length;
         }
 
+        private static string FormatCheckedUtc(string value)
+        {
+            DateTime time;
+            return DateTime.TryParseExact(value, "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out time)
+                && time.Kind == DateTimeKind.Utc ? time.ToString("O", CultureInfo.InvariantCulture) : "Unknown";
+        }
+
         internal static void Export(string path, GuardResult last)
         {
             using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
@@ -99,6 +106,8 @@ namespace ClaudeGuardNative
             {
                 writer.WriteLine("Claude Guard Native " + GuardEngine.VersionText);
                 writer.WriteLine("Created " + DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                writer.WriteLine("Status checked UTC: " + FormatCheckedUtc(last == null ? null : last.CheckedUtc));
+                writer.WriteLine("Exit probe UTC: " + FormatCheckedUtc(last == null ? null : last.ExitCheckedUtc));
                 if (last != null)
                 {
                     writer.WriteLine("Route: " + last.Route + (String.IsNullOrEmpty(last.VpnName) ? "" : " (" + last.VpnName + ")"));

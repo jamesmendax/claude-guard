@@ -44,6 +44,8 @@ function New-GuardResult([string]$Message = 'Checking local protection.') {
         ExitMaskedIp = ''
         ExitCountry = ''
         ExitColo = ''
+        CheckedUtc = [DateTime]::UtcNow.ToString('O')
+        ExitCheckedUtc = ''
         RefreshTaskState = 'Not checked'
         DesktopAutoStart = $false
         RunningClaudeCount = 0
@@ -105,13 +107,18 @@ function Get-GuardAdapterIpv4($Vpn) {
     $null
 }
 
-function Invoke-GuardExitCheck($Policy, [bool]$AllowRetry, [string]$LocalIpv4) {
+function Invoke-GuardExitCheck($Policy, [bool]$AllowRetry, [string]$LocalIpv4, [string]$ExpectedVpnGuid) {
     if (-not $Policy -or -not $Policy.Enabled) { return $null }
     if (-not ('ClaudeGuardNative.ExitProbe' -as [type])) { return $null }
     if (-not $LocalIpv4) {
         throw (New-GuardExitFailure 'Windows did not expose an IPv4 address on the verified VPN for the exit check.' 'Bind')
     }
-    [ClaudeGuardNative.ExitProbe]::CheckWithPolicy($Policy, 6000, $AllowRetry, $LocalIpv4)
+    if (-not $ExpectedVpnGuid) { throw (New-GuardExitFailure 'The expected VPN identity is missing.' 'Bind') }
+    $vpn = Get-GuardVpnAdapter $ExpectedVpnGuid
+    if ((Get-GuardAdapterIpv4 $vpn) -cne $LocalIpv4) {
+        throw (New-GuardExitFailure 'The verified VPN source changed before the exit check.' 'Bind')
+    }
+    [ClaudeGuardNative.ExitProbe]::CheckOnInterface($Policy, 6000, $AllowRetry, $LocalIpv4, [int]$vpn.ifIndex, [string]$vpn.InterfaceGuid)
 }
 
 function New-GuardExitFailure([string]$Message, [string]$Stage, [int]$Attempts = 0, [switch]$Mismatch) {
@@ -130,7 +137,7 @@ function Add-GuardFailureContext([string]$Message, [Exception]$Cause) {
 
 function Set-GuardFailureDetails($Answer, [Exception]$Failure) {
     foreach ($field in @('ProxyIssue', 'ExitStatus', 'ExitFailureStage', 'ExitProbeAttempts', 'ShutdownStatus',
-            'TimeZoneStatus', 'WindowsTimeZone', 'ExitTimeZone')) {
+            'TimeZoneStatus', 'WindowsTimeZone', 'ExitTimeZone', 'ExitCheckedUtc')) {
         if ($Failure.Data.Contains($field)) { $Answer.$field = $Failure.Data[$field] }
     }
 }
@@ -141,7 +148,7 @@ function Get-GuardStartupTimeZone($Probe) {
     if (-not $required -or -not $current) {
         $status = 'Unknown'
         $message = if (-not $required) {
-            'The expected Windows time zone cannot be determined. This build requires a verified Japan exit.'
+            'The expected Windows time zone cannot be determined. Verify an exit in JP, SG, KR, TW, HK, GB, DE, or FR and make sure its time zone is installed in Windows.'
         } else {
             'Windows could not report its current system time zone.'
         }
@@ -233,12 +240,12 @@ function Get-GuardNativeDesktop($Inventory) {
         $registered = @($Inventory.Packages | Where-Object {
             $path.StartsWith($_.Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
         })
-        if ($registered.Count -gt 1) { throw 'More than one Store package matched Claude.' }
+        if ($registered.Count -gt 1) { throw 'More than one Windows package matched Claude Desktop.' }
         $appId = $null
         if ($registered.Count -eq 1) {
             $family = $registered[0].Family
             $package = @(Get-AppxPackage -ErrorAction Stop | Where-Object PackageFamilyName -eq $family)
-            if ($package.Count -ne 1) { throw 'Claude Store registration changed.' }
+            if ($package.Count -ne 1) { throw 'The Claude Desktop package registration changed.' }
             $manifest = Get-AppxPackageManifest -Package $package[0].PackageFullName -ErrorAction Stop
             $entry = @($manifest.Package.Applications.Application | Where-Object {
                 $_.Id -and $_.Executable -and ([IO.Path]::GetFullPath((Join-Path $package[0].InstallLocation $_.Executable)) -ieq $path)
@@ -396,7 +403,7 @@ function Get-GuardNativeStatus([switch]$Cli) {
         $exitPolicy = Get-GuardExitPolicy
         if ($exitPolicy -and $exitPolicy.Enabled) {
             $localIpv4 = Get-GuardAdapterIpv4 $context.Vpn
-            $exitResult = Invoke-GuardExitCheck $exitPolicy $true $localIpv4
+            $exitResult = Invoke-GuardExitCheck $exitPolicy $true $localIpv4 ([string]$context.Vpn.InterfaceGuid)
             if (-not $exitResult) {
                 throw (New-GuardExitFailure 'The configured exit policy could not be verified.' 'Configuration')
             }
@@ -406,6 +413,7 @@ function Get-GuardNativeStatus([switch]$Cli) {
             $answer.ExitMaskedIp = [string]$exitResult.MaskedIp
             $answer.ExitCountry = [string]$exitResult.Country
             $answer.ExitColo = [string]$exitResult.Colo
+            $answer.ExitCheckedUtc = [string]$exitResult.CheckedUtc
             if (-not $exitResult.PolicyAllowed) {
                 $answer.ExitStatus = if ($exitResult.Ok) { 'Policy mismatch' } else { 'Probe failed' }
                 $answer.Message = [string]$exitResult.Message
@@ -653,12 +661,14 @@ function Remove-GuardNativeProtection {
     }
 }
 
-function Confirm-GuardSessionExit($Policy, [string]$LocalIpv4) {
+function Confirm-GuardSessionExit($Policy, [string]$LocalIpv4, [string]$ExpectedVpnGuid) {
     if (-not $Policy -or -not $Policy.Enabled) { return $null }
-    $probe = Invoke-GuardExitCheck $Policy $true $LocalIpv4
+    $probe = Invoke-GuardExitCheck $Policy $true $LocalIpv4 $ExpectedVpnGuid
     if (-not $probe) { throw (New-GuardExitFailure 'The configured exit policy could not be verified.' 'Configuration') }
     if (-not $probe.PolicyAllowed) {
-        throw (New-GuardExitFailure ([string]$probe.Message) ([string]$probe.FailureStage) ([int]$probe.Attempts) -Mismatch:([bool]$probe.Ok))
+        $failure = New-GuardExitFailure ([string]$probe.Message) ([string]$probe.FailureStage) ([int]$probe.Attempts) -Mismatch:([bool]$probe.Ok)
+        $failure.Data['ExitCheckedUtc'] = [string]$probe.CheckedUtc
+        throw $failure
     }
     $probe
 }
@@ -770,6 +780,7 @@ function Publish-GuardMonitoring($Context, $Running, $Probe, [bool]$Adopted) {
         $answer.ExitMaskedIp = [string]$Probe.MaskedIp
         $answer.ExitCountry = [string]$Probe.Country
         $answer.ExitColo = [string]$Probe.Colo
+        $answer.ExitCheckedUtc = [string]$Probe.CheckedUtc
     }
     $OnMonitoringStarted.Invoke([System.Management.Automation.PSObject]$answer)
 }
@@ -826,7 +837,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         $watcher = New-GuardNetworkWatcher
         $exitPolicy = Get-GuardExitPolicy
         $localIpv4 = if ($exitPolicy -and $exitPolicy.Enabled) { Get-GuardAdapterIpv4 $context.Vpn }
-        $probe = Confirm-GuardSessionExit $exitPolicy $localIpv4
+        $probe = Confirm-GuardSessionExit $exitPolicy $localIpv4 ([string]$state.VpnGuid)
         if (-not $Adopt) {
             $zoneCheck = Get-GuardStartupTimeZone $probe
             if ($zoneCheck.TimeZoneStatus -eq 'Unknown') { throw (New-GuardTimeZoneFailure $zoneCheck) }
@@ -932,7 +943,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 $interval = if ($currentPolicy.MonitorIntervalSeconds -ge 15) { [int]$currentPolicy.MonitorIntervalSeconds } else { 45 }
                 $currentIpv4 = Get-GuardAdapterIpv4 $current.Vpn
                 if ($policyChanged -or $wokeByEvent -or $addedRoot -or $currentIpv4 -ne $localIpv4 -or $exitClock.Elapsed.TotalSeconds -ge $interval) {
-                    try { $probe = Confirm-GuardSessionExit $currentPolicy $currentIpv4 }
+                    try { $probe = Confirm-GuardSessionExit $currentPolicy $currentIpv4 ([string]$state.VpnGuid) }
                     catch { throw (Add-GuardFailureContext ('Exit verification failed during this session. ' + $_.Exception.Message) $_.Exception) }
                     $exitClock.Restart()
                     $localIpv4 = $currentIpv4
