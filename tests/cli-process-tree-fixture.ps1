@@ -10,16 +10,20 @@ try {
     [IO.File]::Move("$record.tmp", $record)
 } finally { $current.Dispose() }
 
+# The driver can trip as soon as every descendant is ready. Finish the pipe
+# round trip before creating them so a legitimate shutdown cannot truncate it.
+if ($Role -eq 'Root') {
+    [Console]::WriteLine("fixture-out $([Console]::ReadLine())")
+    [Console]::Out.Flush()
+    [Console]::Error.WriteLine('fixture-err')
+    [Console]::Error.Flush()
+}
 $next = switch ($Role) { 'Root' { 'Intermediate' } 'Intermediate' { 'Leaf' } 'Leaf' { 'Inner' } }
 if ($next) {
     $start = [Diagnostics.ProcessStartInfo]::new($shell, "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$PSCommandPath`" -Role $next")
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     [Diagnostics.Process]::Start($start).Dispose()
-}
-if ($Role -eq 'Root') {
-    [Console]::WriteLine("fixture-out $([Console]::ReadLine())")
-    [Console]::Error.WriteLine('fixture-err')
 }
 $clock = [Diagnostics.Stopwatch]::StartNew()
 while (-not [IO.File]::Exists((Join-Path $directory "release-$Role"))) {

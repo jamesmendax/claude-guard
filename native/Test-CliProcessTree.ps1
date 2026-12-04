@@ -145,12 +145,27 @@ try {
         $start.RedirectStandardError = $true
         $start.EnvironmentVariables['GUARD_TREE_TEST_DIRECTORY'] = $directory
         $start.EnvironmentVariables['GUARD_TREE_TEST_SCRIPT'] = $fixture
-        $guardHost = [Diagnostics.Process]::Start($start)
+        if ($start.PSObject.Properties['StandardInputEncoding']) {
+            $start.StandardInputEncoding = [Text.Encoding]::ASCII
+            $guardHost = [Diagnostics.Process]::Start($start)
+        } else {
+            # .NET Framework can write a BOM when Process.Start creates its stdin
+            # writer, before a caller can write to BaseStream.
+            $previousEncoding = [Console]::InputEncoding
+            try {
+                [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+                $guardHost = [Diagnostics.Process]::Start($start)
+            } finally { [Console]::InputEncoding = $previousEncoding }
+        }
         $stdout = $guardHost.StandardOutput.ReadToEndAsync()
         $stderr = $guardHost.StandardError.ReadToEndAsync()
         try {
-            $guardHost.StandardInput.WriteLine('input-from-driver')
-            $guardHost.StandardInput.Close()
+            Wait-TreeFile (Join-Path $directory 'Root') $guardHost
+            $inputBytes = [Text.Encoding]::ASCII.GetBytes("input-from-driver`r`n")
+            $pipe = $guardHost.StandardInput.BaseStream
+            $pipe.Write($inputBytes, 0, $inputBytes.Length)
+            $pipe.Flush()
+            $pipe.Close()
             foreach ($role in @('Root','Intermediate','Leaf','Inner')) {
                 $path = Join-Path $directory $role
                 Wait-TreeFile $path $guardHost
@@ -175,8 +190,19 @@ try {
             Assert-Tree ($guardHost.ExitCode -eq $exitCode) "Guard host returned $($guardHost.ExitCode) during $test."
             foreach ($child in $children.Values) { Assert-Tree ($child.HasExited) "A fixture process survived $test." }
             Assert-Tree (!$control.HasExited) "The unrelated shell was stopped by $test."
-            Assert-Tree ($stdout.Wait(3000) -and $stderr.Wait(3000) -and
-                $stdout.Result -like '*fixture-out input-from-driver*' -and $stderr.Result -like '*fixture-err*') "The CLI standard streams did not survive $test."
+            Assert-Tree ($stdout.Wait(3000)) "The fixture stdout pipe did not close after $test."
+            Assert-Tree ($stderr.Wait(3000)) "The fixture stderr pipe did not close after $test."
+            $lines = @($stdout.Result -split '\r?\n')
+            if ($lines -cnotcontains 'fixture-out input-from-driver') {
+                $echo = @($lines | Where-Object { $_.StartsWith('fixture-out ', [StringComparison]::Ordinal) })
+                $detail = 'no fixture echo'
+                if ($echo.Count) {
+                    $prefix = $echo[0].Substring(0, [Math]::Min(40, $echo[0].Length))
+                    $detail = 'fixture echo UTF-16LE bytes ' + [BitConverter]::ToString([Text.Encoding]::Unicode.GetBytes($prefix))
+                }
+                throw "The CLI stdin/stdout round trip failed during $test ($detail)."
+            }
+            Assert-Tree (($stderr.Result -split '\r?\n') -ccontains 'fixture-err') "The fixture stderr marker was missing after $test."
             if ($test -ne 'NaturalExit') {
                 $expected = if ($test -eq 'Disconnect') { 'Confirmed' } else { 'Unconfirmed' }
                 Assert-Tree ($stdout.Result -like "*shutdown $expected*") "Missing $expected result."
