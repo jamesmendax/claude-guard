@@ -10,7 +10,7 @@ if ($PSVersionTable.PSEdition -ne 'Desktop') {
     return
 }
 
-# Load the helper definitions. Only the process started below is eligible for this test.
+# Load the helper definitions. Only processes started by these fixtures are eligible for shutdown.
 . (Join-Path $PSScriptRoot 'ApplicationInventory.ps1')
 Initialize-GuardApplicationInterop
 $script:GuardShutdownConfirmSeconds = 2
@@ -20,6 +20,31 @@ function Get-GuardProcessTable { $script:ProcessTableReads++ }
 function Assert-ShutdownCase([bool]$Condition, [string]$Description) {
     if (-not $Condition) { throw "FAIL: $Description" }
     Write-Output "PASS: $Description"
+}
+
+function Assert-SessionVerificationRejected([scriptblock]$Verification, [string]$ExpectedMessage, [string]$Description) {
+    $failure = $null
+    try { $null = & $Verification } catch { $failure = $_.Exception.GetBaseException() }
+    Assert-ShutdownCase ($failure -is [InvalidOperationException] -and $failure.Message -like $ExpectedMessage) $Description
+}
+
+function Test-VerifiedSessionProcess($Identity, [string]$Path, [string]$OwnerSid) {
+    $verified = [ClaudeGuardNative.ApplicationInterop]::OpenVerifiedSessionProcess(
+        $Identity.Id, $Identity.Created, $Identity.SessionId, $Path, $OwnerSid)
+    if (!$verified) { return $false }
+    $verified.Dispose()
+    $true
+}
+
+function Assert-PathlessSnapshot($Identity, [string]$ActualPath, [bool]$ExpectedMatch, [string]$Description) {
+    $row = [pscustomobject]@{
+        ProcessId = $Identity.Id; ParentProcessId = 0; Name = 'claude.exe'; SessionId = $Identity.SessionId
+        CreationDate = [datetime]::FromFileTimeUtc($Identity.Created); ExecutablePath = $null
+    }
+    $inventory = [pscustomobject]@{ Programs = @($ActualPath, (Join-Path ([Environment]::SystemDirectory) 'claude.exe')) }
+    function Get-GuardProcessTable { $row }
+    $found = @(Get-GuardRunningProcesses $inventory)
+    Assert-ShutdownCase ($found.Count -eq [int]$ExpectedMatch -and (!$ExpectedMatch -or $found[0].Path -ieq $ActualPath)) $Description
 }
 
 function Test-ConcurrentExit($Control) {
@@ -60,6 +85,69 @@ function Test-ConcurrentExit($Control) {
     }
 }
 
+function Test-VerifiedRootExit($Control, [string]$OwnerSid) {
+    $rootCommand = @'
+$ProgressPreference = 'SilentlyContinue'
+$exe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+$child = Start-Process -FilePath $exe -ArgumentList '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"' -WindowStyle Hidden -PassThru
+[Console]::WriteLine($child.Id)
+$child.Dispose()
+[void][Console]::ReadLine()
+'@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($rootCommand))
+    $info = [Diagnostics.ProcessStartInfo]::new($windowsPowerShell, "-NoProfile -NonInteractive -EncodedCommand $encoded")
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $root = [Diagnostics.Process]::Start($info)
+    $child = $verified = $null
+    try {
+        $ready = $root.StandardOutput.ReadLineAsync()
+        $childId = 0
+        if (-not $ready.Wait(15000) -or -not [int]::TryParse($ready.Result, [ref]$childId)) {
+            throw 'The verified-root fixture did not start its child.'
+        }
+        $child = [Diagnostics.Process]::GetProcessById($childId)
+        $identity = [pscustomobject]@{
+            Id = $root.Id
+            SessionId = $root.SessionId
+            Created = [ClaudeGuardNative.ApplicationInterop]::ProcessCreation($root)
+        }
+        $verified = [ClaudeGuardNative.ApplicationInterop]::OpenVerifiedSessionProcess(
+            $identity.Id, $identity.Created, $identity.SessionId, $windowsPowerShell, $OwnerSid)
+        if (!$verified) { throw 'Windows did not verify the inert root before exit.' }
+        $table = @(
+            [pscustomobject]@{
+                ProcessId = $child.Id; ParentProcessId = $identity.Id; SessionId = $child.SessionId
+                CreationDate = [datetime]::FromFileTimeUtc([ClaudeGuardNative.ApplicationInterop]::ProcessCreation($child))
+            }
+            [pscustomobject]@{
+                ProcessId = $Control.Id; ParentProcessId = $PID; SessionId = $Control.SessionId
+                CreationDate = [datetime]::FromFileTimeUtc([ClaudeGuardNative.ApplicationInterop]::ProcessCreation($Control))
+            }
+        )
+        function Get-GuardProcessTable { $table }
+
+        $root.StandardInput.WriteLine('exit')
+        $root.StandardInput.Flush()
+        Assert-ShutdownCase ($root.WaitForExit(5000) -and $root.ExitCode -eq 0 -and !$child.HasExited) 'The verified root exits on its own while its process tree still has a live child.'
+        $root.Dispose()
+        $root = $null
+
+        Stop-GuardRunningProcesses $null $null $identity $verified
+        Assert-ShutdownCase ($child.HasExited -and !$Control.HasExited -and !$verified.IsClosed) 'The borrowed handle stops the exited root''s child, preserves the unrelated control, and stays open for its caller.'
+    } finally {
+        if ($verified) { $verified.Dispose() }
+        foreach ($process in @($root, $child)) {
+            if (!$process) { continue }
+            try {
+                if (!$process.HasExited) { $process.Kill(); $null = $process.WaitForExit(2000) }
+            } finally { $process.Dispose() }
+        }
+    }
+}
+
 $startInfo = [Diagnostics.ProcessStartInfo]::new($windowsPowerShell,
     '-NoLogo -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"')
 $startInfo.UseShellExecute = $false
@@ -71,9 +159,10 @@ $matchingHandle = $null
 try {
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent()
     try {
+        $ownerSid = $owner.User.Value
         $actualOwner = [ClaudeGuardNative.ApplicationInterop]::ProcessOwner($fixture)
         $actualPath = [ClaudeGuardNative.ApplicationInterop]::ProcessPath($fixture)
-        Assert-ShutdownCase ($actualOwner -ceq $owner.User.Value -and $actualPath -ieq $windowsPowerShell) 'The fixture is the exact idle process started by this Windows user.'
+        Assert-ShutdownCase ($actualOwner -ceq $ownerSid -and $actualPath -ieq $windowsPowerShell) 'The fixture is the exact idle process started by this Windows user.'
     } finally { $owner.Dispose() }
 
     $identity = [pscustomobject]@{
@@ -84,6 +173,21 @@ try {
     $matchingHandle = [ClaudeGuardNative.ApplicationInterop]::OpenMatchingProcess($identity.Id, $identity.Created)
     Assert-ShutdownCase ($null -ne $matchingHandle -and
         [ClaudeGuardNative.ApplicationInterop]::IsMatchingProcessRunning($identity.Id, $identity.Created)) 'The exact process identity matches a running process.'
+    Assert-ShutdownCase (Test-VerifiedSessionProcess $identity $actualPath $ownerSid) 'Desktop accepts the live snapshot with the same creation time, session, path and owner.'
+
+    Assert-SessionVerificationRejected {
+        Test-VerifiedSessionProcess $identity $actualPath 'S-1-0-0'
+    } '*another Windows user*' 'Desktop rejects a live exact process owned by a different Windows user.'
+    Assert-SessionVerificationRejected {
+        $unexpectedSession = [pscustomobject]@{
+            Id = $identity.Id; Created = $identity.Created; SessionId = $identity.SessionId + 1
+        }
+        Test-VerifiedSessionProcess $unexpectedSession $actualPath $ownerSid
+    } '*current interactive session*' 'Desktop rejects a live exact process in a different Windows session.'
+    Assert-SessionVerificationRejected {
+        Test-VerifiedSessionProcess $identity (Join-Path ([Environment]::SystemDirectory) 'cmd.exe') $ownerSid
+    } '*verify the image*' 'Desktop rejects a live exact process with a different executable path.'
+    Assert-PathlessSnapshot $identity $actualPath $true 'Inventory recovers an omitted executable path from the exact live process.'
 
     $stale = [pscustomobject]@{
         Id = $identity.Id
@@ -95,10 +199,13 @@ try {
         Assert-ShutdownCase ($null -eq $staleHandle -and
             -not [ClaudeGuardNative.ApplicationInterop]::IsMatchingProcessRunning($stale.Id, $stale.Created)) 'A matching process ID with the wrong creation time does not open a handle.'
     } finally { if ($staleHandle) { $staleHandle.Dispose() } }
+    Assert-ShutdownCase (!(Test-VerifiedSessionProcess $stale $actualPath $ownerSid) -and !$fixture.HasExited) 'Desktop skips a recycled PID even when the live replacement has the same executable.'
+    Assert-PathlessSnapshot $stale $actualPath $false 'Inventory skips a pathless snapshot if its PID now belongs to a different process.'
 
     Stop-GuardRunningProcesses $null $fixture $stale
     Assert-ShutdownCase (-not $fixture.HasExited -and $script:ProcessTableReads -eq 0) 'The stale identity cannot stop the live fixture or trigger process enumeration.'
     Test-ConcurrentExit $fixture
+    Test-VerifiedRootExit $fixture $ownerSid
 
     Stop-GuardRunningProcesses $null $fixture $identity
     Assert-ShutdownCase ($fixture.HasExited -and $script:ProcessTableReads -eq 1 -and
@@ -106,6 +213,7 @@ try {
 
     [ClaudeGuardNative.ApplicationInterop]::StopProcess($matchingHandle)
     Assert-ShutdownCase (-not [ClaudeGuardNative.ApplicationInterop]::IsMatchingProcessRunning($identity.Id, $identity.Created)) 'Rechecking and stopping an already exited process succeeds safely.'
+    Assert-ShutdownCase (!(Test-VerifiedSessionProcess $identity $actualPath $ownerSid)) 'Desktop skips a snapshot whose original process has signaled exit.'
 } finally {
     if ($matchingHandle) { $matchingHandle.Dispose() }
     try {
@@ -115,3 +223,5 @@ try {
         }
     } finally { $fixture.Dispose() }
 }
+Assert-ShutdownCase (!(Test-VerifiedSessionProcess $identity $actualPath $ownerSid)) 'Desktop skips a snapshot after Windows releases the original PID.'
+Assert-PathlessSnapshot $identity $actualPath $false 'Inventory skips an already exited pathless process without reporting an unverifiable live path.'

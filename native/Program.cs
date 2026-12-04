@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.0.11.0")]
-[assembly: AssemblyFileVersion("2.0.11.0")]
+[assembly: AssemblyVersion("2.0.12.0")]
+[assembly: AssemblyFileVersion("2.0.12.0")]
 
 namespace ClaudeGuardNative
 {
@@ -40,6 +40,7 @@ namespace ClaudeGuardNative
         public string ExitStatus;
         public string ExitFailureStage;
         public int ExitProbeAttempts;
+        public bool ProcessIdentityFailure;
         public string ShutdownStatus;
         public string TimeZoneStatus;
         public string WindowsTimeZone;
@@ -84,7 +85,7 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.0.11";
+        internal const string VersionText = "2.0.12";
 
         internal static ExitProbeResult CheckExit(ExitPolicy policy)
         {
@@ -292,6 +293,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 ExitStatus = ReadOptionalProperty<string>(result, "ExitStatus", "Not checked"),
                 ExitFailureStage = ReadOptionalProperty<string>(result, "ExitFailureStage", ""),
                 ExitProbeAttempts = ReadOptionalProperty<int>(result, "ExitProbeAttempts", 0),
+                ProcessIdentityFailure = ReadOptionalProperty<bool>(result, "ProcessIdentityFailure", false),
                 ShutdownStatus = ReadOptionalProperty<string>(result, "ShutdownStatus", ""),
                 TimeZoneStatus = ReadOptionalProperty<string>(result, "TimeZoneStatus", ""),
                 WindowsTimeZone = ReadOptionalProperty<string>(result, "WindowsTimeZone", ""),

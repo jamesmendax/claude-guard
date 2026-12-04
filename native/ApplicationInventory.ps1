@@ -61,6 +61,12 @@ function Initialize-GuardApplicationInterop {
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetProcessTimes(System.IntPtr process, out long created, out long exited, out long kernel, out long user);
 
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ProcessIdToSessionId(int process, out int session);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        private static extern int GetCurrentProcessId();
+
         [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
         private static extern bool OpenProcessToken(System.IntPtr process, uint access, out System.IntPtr token);
 
@@ -165,12 +171,6 @@ function Initialize-GuardApplicationInterop {
             return QueryFullProcessImageName(process, 0, path, ref length) ? path.ToString() : null;
         }
 
-        public static string ProcessPath(int id)
-        {
-            using (var handle = OpenProcess(QueryProcess, false, id))
-                return handle.IsInvalid ? null : ProcessPath(handle.DangerousGetHandle());
-        }
-
         public static string ProcessPath(System.Diagnostics.Process process)
         {
             return ProcessPath(process.Handle);
@@ -189,10 +189,10 @@ function Initialize-GuardApplicationInterop {
             return ProcessCreation(process.Handle);
         }
 
-        public static string ProcessOwner(System.Diagnostics.Process process)
+        private static string ProcessOwner(System.IntPtr process)
         {
             System.IntPtr token;
-            if (!OpenProcessToken(process.Handle, 0x0008, out token)) // TOKEN_QUERY
+            if (!OpenProcessToken(process, 0x0008, out token)) // TOKEN_QUERY
                 throw new System.ComponentModel.Win32Exception();
             try
             {
@@ -200,6 +200,11 @@ function Initialize-GuardApplicationInterop {
                     return identity.User.Value;
             }
             finally { CloseHandle(token); }
+        }
+
+        public static string ProcessOwner(System.Diagnostics.Process process)
+        {
+            return ProcessOwner(process.Handle);
         }
 
         public static Microsoft.Win32.SafeHandles.SafeWaitHandle OpenMatchingProcess(int id, long creation)
@@ -239,6 +244,59 @@ function Initialize-GuardApplicationInterop {
         {
             using (var handle = OpenMatchingProcess(id, creation, QueryProcess | Synchronize))
                 return handle != null && IsProcessRunning(handle, 0);
+        }
+
+        public static bool TryReadMatchingProcessPath(int id, long creation, out string path)
+        {
+            path = null;
+            using (var handle = OpenMatchingProcess(id, creation, QueryProcess | Synchronize))
+            {
+                if (handle == null || !IsProcessRunning(handle, 0)) return false;
+                path = ProcessPath(handle.DangerousGetHandle());
+                return IsProcessRunning(handle, 0);
+            }
+        }
+
+        public static Microsoft.Win32.SafeHandles.SafeWaitHandle OpenVerifiedSessionProcess(int id, long creation, int expectedSession,
+            string expectedPath, string expectedOwner)
+        {
+            // Pin the exact process from the snapshot during all checks. A recycled PID
+            // or a signaled handle cannot establish a new member of the session.
+            using (var handle = OpenMatchingProcess(id, creation, QueryProcess | Synchronize))
+            {
+                if (handle == null || !IsProcessRunning(handle, 0)) return null;
+                try
+                {
+                    var process = handle.DangerousGetHandle();
+                    string path = ProcessPath(process);
+                    if (System.String.IsNullOrEmpty(path) || System.String.IsNullOrEmpty(expectedPath) ||
+                        !System.String.Equals(FinalPath(path), FinalPath(expectedPath), System.StringComparison.OrdinalIgnoreCase))
+                        throw new System.InvalidOperationException("Windows could not verify the image of the running Claude process.");
+                    int session, callerSession;
+                    if (!ProcessIdToSessionId(id, out session) || !ProcessIdToSessionId(GetCurrentProcessId(), out callerSession))
+                        throw new System.ComponentModel.Win32Exception();
+                    if (session == 0 || session != expectedSession || session != callerSession)
+                        throw new System.InvalidOperationException("Windows did not verify Claude in the current interactive session.");
+                    if (ProcessOwner(process) != expectedOwner)
+                        throw new System.InvalidOperationException("The running Claude process belongs to another Windows user.");
+                    var stop = OpenMatchingProcess(id, creation);
+                    try
+                    {
+                        if (stop == null && IsProcessRunning(handle, 0))
+                            throw new System.InvalidOperationException("Windows could not open the verified Claude process for shutdown.");
+                        if (stop == null || !IsProcessRunning(stop, 0)) return null;
+                        var verified = stop;
+                        stop = null;
+                        return verified;
+                    }
+                    finally { if (stop != null) stop.Dispose(); }
+                }
+                catch
+                {
+                    if (!IsProcessRunning(handle, 0)) return null;
+                    throw;
+                }
+            }
         }
 
         public static void StopProcess(Microsoft.Win32.SafeHandles.SafeWaitHandle handle)
@@ -580,8 +638,15 @@ function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers) {
     }
     foreach ($process in Get-GuardProcessTable) {
         $path = [string]$process.ExecutablePath
-        if (!$path -and $names.Contains($process.Name)) {
-            $path = [ClaudeGuardNative.ApplicationInterop]::ProcessPath([int]$process.ProcessId)
+        if (!$path -and $process.CreationDate -and $names.Contains($process.Name)) {
+            $created = ([datetime]$process.CreationDate).ToFileTimeUtc()
+            try {
+                if (![ClaudeGuardNative.ApplicationInterop]::TryReadMatchingProcessPath([int]$process.ProcessId, $created, [ref]$path)) { continue }
+            } catch [System.Management.Automation.MethodInvocationException] {
+                # A registered session-zero service may only be inspectable through its deployment record.
+                if ($process.Name -ieq 'claude.exe' -or
+                    ($process.Name -ieq 'cowork-svc.exe' -and $process.SessionId -ne 0)) { throw }
+            }
         }
         $knownService = $false
         if ($process.SessionId -eq 0 -and $process.Name -ieq 'cowork-svc.exe') {
@@ -648,7 +713,8 @@ function Get-GuardStartedProcessIdentity([Diagnostics.Process]$Process, [string]
     } finally { $session.Dispose() }
 }
 
-function Stop-GuardRunningProcesses($Inventory, [Diagnostics.Process]$StartedProcess, $Identity) {
+function Stop-GuardRunningProcesses($Inventory, [Diagnostics.Process]$StartedProcess, $Identity,
+        [Microsoft.Win32.SafeHandles.SafeWaitHandle]$VerifiedRoot) {
     if (!$Identity) {
         if ($StartedProcess.HasExited) { return }
         try { $startedPath = [ClaudeGuardNative.ApplicationInterop]::ProcessPath($StartedProcess) }
@@ -667,10 +733,13 @@ function Stop-GuardRunningProcesses($Inventory, [Diagnostics.Process]$StartedPro
     $handles = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeWaitHandle]]::new()
     $watch = [Diagnostics.Stopwatch]::StartNew()
     try {
-        $root = [ClaudeGuardNative.ApplicationInterop]::OpenMatchingProcess($Identity.Id, $Identity.Created)
-        if (!$root) { return }
+        $root = $VerifiedRoot
+        if (!$root) {
+            $root = [ClaudeGuardNative.ApplicationInterop]::OpenMatchingProcess($Identity.Id, $Identity.Created)
+            if (!$root) { return }
+            $handles.Add($root)
+        }
         # Keep the original process object alive while matching descendants by parent PID.
-        $handles.Add($root)
         $verified.Add($Identity.Id, $Identity.Created)
         [ClaudeGuardNative.ApplicationInterop]::StopProcess($root)
         do {

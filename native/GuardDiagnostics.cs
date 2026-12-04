@@ -71,6 +71,8 @@ namespace ClaudeGuardNative
             }
             if (result.ExitProbeAttempts > 0 || (result.ExitProbeAttempts == 0 && fields.Length > 0))
                 fields.Append(" exitAttempts=").Append(result.ExitProbeAttempts.ToString(CultureInfo.InvariantCulture));
+            if (result.ProcessIdentityFailure)
+                fields.Append(" failureStage=ProcessIdentity");
             switch (result.ShutdownStatus)
             {
                 case "Confirmed":

@@ -34,7 +34,7 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
 }
 
 $buildDir = Join-Path $PSScriptRoot '.build'
-$consoleExe = Join-Path $buildDir 'ClaudeGuardNativeConsole-2.0.11-x64.exe'
+$consoleExe = Join-Path $buildDir 'ClaudeGuardNativeConsole-2.0.12-x64.exe'
 if (-not (Test-Path -LiteralPath $consoleExe -PathType Leaf)) {
     throw "Build Native Guard first with ./native/Build-NativeGuard.ps1 (missing $consoleExe)."
 }
@@ -258,10 +258,20 @@ $eventLine = $formatEvent.Invoke($null, [object[]]@('Adopt', $guardResult))
 Assert-Case ($eventLine -cnotmatch ' exitStage=| exitAttempts=| shutdown=' -and
     -not $eventLine.Contains($fixtureIp) -and -not $eventLine.Contains($fixtureCredential)) 'The event formatter rejects unexpected values in diagnostic fields.'
 
-foreach ($property in @('ExitFailureStage', 'ExitProbeAttempts', 'ShutdownStatus')) { $fixture.PSObject.Properties.Remove($property) }
+$fixture | Add-Member -NotePropertyName ProcessIdentityFailure -NotePropertyValue $true
+$fixture.ExitStatus = 'Not checked'
+$fixture.ShutdownStatus = 'Unconfirmed'
+$fixture.Message = 'Synthetic process 44099 at C:\Guard Fixture\Claude.exe'
+$guardResult = $readResult.Invoke($null, [System.Management.Automation.PSObject[]]@($fixture))
+$eventLine = $formatEvent.Invoke($null, [object[]]@('Launch', $guardResult))
+Assert-Case ($guardResult.ProcessIdentityFailure -and
+    $eventLine -cmatch ' Launch failed failureStage=ProcessIdentity shutdown=Unconfirmed\s*$' -and
+    -not $eventLine.Contains('44099') -and -not $eventLine.Contains('Guard Fixture')) 'The event log identifies a process verification failure without disclosing its PID, executable path, or an invented exit-probe result.'
+
+foreach ($property in @('ExitFailureStage', 'ExitProbeAttempts', 'ProcessIdentityFailure', 'ShutdownStatus')) { $fixture.PSObject.Properties.Remove($property) }
 $guardResult = $readResult.Invoke($null, [System.Management.Automation.PSObject[]]@($fixture))
 Assert-Case ($guardResult.ExitFailureStage -ceq '' -and $guardResult.ExitProbeAttempts -eq 0 -and
-    $guardResult.ShutdownStatus -ceq '') 'The result adapter accepts older results with no diagnostic fields.'
+    -not $guardResult.ProcessIdentityFailure -and $guardResult.ShutdownStatus -ceq '') 'The result adapter accepts older results with no diagnostic fields.'
 
 # Manual probe preflight must fail before DNS/TCP when local route evidence is absent.
 & {

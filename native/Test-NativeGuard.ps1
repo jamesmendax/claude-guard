@@ -1173,18 +1173,26 @@ Assert-Check ($script:InventoryCalls -eq 2) 'Tiered session monitoring caches in
         }
     }
     $rejectWorkerOwner = $false
+    $denyWorkerStop = $false
     $rejectWorkerSignature = $false
     $rejectWorkerCoverage = $false
+    $workerExited = $false
     function Test-GuardAnthropicSignature([string]$Path) {
         $Path -eq $script:FixtureExe -or ($Path -eq $worker.Path -and -not $rejectWorkerSignature)
     }
     function Confirm-GuardSessionRoot($Client, [string]$OwnerSid) {
         if ($OwnerSid -cne $script:FixtureState.OwnerSid) { throw 'Wrong fixture owner.' }
         $script:AdoptRoots.Add($Client.Id)
-        if ($Client.Id -eq $worker.Id -and $rejectWorkerOwner) { throw 'Fixture worker belongs to another Windows user.' }
+        if ($Client.Id -eq $worker.Id -and $rejectWorkerOwner) {
+            throw (New-GuardProcessIdentityFailure 'Fixture worker belongs to another Windows user.')
+        }
+        if ($Client.Id -eq $worker.Id -and $denyWorkerStop) {
+            throw (New-GuardProcessIdentityFailure 'Fixture terminate access denied.')
+        }
+        -not ($Client.Id -eq $worker.Id -and $workerExited)
     }
     function Test-GuardSessionProcessRunning($Identity) {
-        $script:AdoptStopped -notcontains $Identity.Id
+        $script:AdoptStopped -notcontains $Identity.Id -and -not ($Identity.Id -eq $worker.Id -and $workerExited)
     }
     function Stop-GuardRunningProcesses($Inventory, $Process, $Identity) {
         if ($Process -and $Process.Id -ne $Identity.Id) { throw 'A different fixture process was selected for shutdown.' }
@@ -1281,9 +1289,11 @@ Assert-Check ($script:InventoryCalls -eq 2) 'Tiered session monitoring caches in
     $cases = @(
         @{ Rejection = ''; Failure = 'effective rule missing'; Exits = 2; Confirmed = '130'
             Published = 2; Stopped = '120,130'; Description = 'Desktop launch includes verified independent Code roots in fail-closed shutdown.' }
-        @{ Rejection = 'Owner'; Failure = 'another Windows user'; Exits = 1; Confirmed = '130'
+        @{ Rejection = 'Owner'; Failure = 'another Windows user'; Exits = 1; Confirmed = '130'; IdentityFailure = $true
             Published = 1; Stopped = '120'; Description = 'Desktop launch leaves a separate worker alone if it belongs to another user.' }
-        @{ Rejection = 'Signature'; Failure = 'tied to a verified Desktop or native CLI process'; Exits = 1; Confirmed = ''
+        @{ Rejection = 'Access'; Failure = 'terminate access denied'; Exits = 1; Confirmed = '130'; IdentityFailure = $true
+            Published = 1; Stopped = '120'; Description = 'Desktop stops its verified root and reports unconfirmed shutdown if Windows denies termination access to a live worker.' }
+        @{ Rejection = 'Signature'; Failure = 'tied to a verified Desktop or native CLI process'; Exits = 1; Confirmed = ''; IdentityFailure = $true
             Published = 1; Stopped = '120'; Description = 'Desktop launch leaves an independent worker of unverified publisher alone.' }
         @{ Rejection = 'Coverage'; Failure = 'rule count changed'; Exits = 1; Confirmed = ''
             Published = 1; Stopped = '120'; Description = 'Desktop launch leaves an independent worker with missing firewall coverage alone.' }
@@ -1297,13 +1307,19 @@ Assert-Check ($script:InventoryCalls -eq 2) 'Tiered session monitoring caches in
         $script:AdoptPublished.Clear()
         $script:AdoptStopped.Clear()
         $rejectWorkerOwner = $case.Rejection -eq 'Owner'
+        $denyWorkerStop = $case.Rejection -eq 'Access'
         $rejectWorkerSignature = $case.Rejection -eq 'Signature'
         $rejectWorkerCoverage = $case.Rejection -eq 'Coverage'
         $script:FailExitDuringSession = $case.Rejection -eq 'Exit'
         $script:MockExitPolicy = [pscustomobject]@{ Enabled = $true; MonitorIntervalSeconds = 300 }
         $script:MockExitResult = [pscustomobject]@{ Ok = $true; PolicyAllowed = $true; Country = 'JP'; Message = 'Fixture exit verified.' }
-        Assert-Throws { Invoke-GuardNativeDesktop } $case.Failure
+        $desktopFailure = $null
+        try { $null = Invoke-GuardNativeDesktop }
+        catch { $desktopFailure = $_.Exception }
         Assert-Check (
+            $desktopFailure -and $desktopFailure.Message -like "*$($case.Failure)*" -and
+            (!$case.IdentityFailure -or ($desktopFailure.Data['ProcessIdentityFailure'] -and
+                $desktopFailure.Data['ShutdownStatus'] -ceq 'Unconfirmed')) -and
             $script:ExitChecks -eq $case.Exits -and
             ($script:AdoptRoots -join ',') -eq $case.Confirmed -and
             $script:AdoptPublished.Count -eq $case.Published -and
@@ -1312,23 +1328,127 @@ Assert-Check ($script:InventoryCalls -eq 2) 'Tiered session monitoring caches in
             ($script:AdoptStopped -join ',') -eq $case.Stopped
         ) $case.Description
     }
+
+    Reset-Fixture
+    $script:AdoptClients = @()
+    $script:AdoptRoots.Clear()
+    $script:AdoptPublished.Clear()
+    $script:AdoptStopped.Clear()
+    $workerExited = $true
+    Assert-Throws { Invoke-GuardNativeDesktop } 'effective rule missing'
+    Assert-Check (
+        $script:SleepCount -eq 2 -and $script:ExitChecks -eq 1 -and
+        ($script:AdoptStopped -join ',') -eq '120' -and
+        $script:AdoptPublished.Count -gt 0 -and -not @($script:AdoptPublished | Where-Object RunningClaudeCount -NE 1).Count
+    ) 'A vanished worker does not trip Desktop monitoring, affect its running count, or recheck the exit before a later firewall failure.'
+
+    $child = [pscustomobject]@{
+        Id = 140; ParentId = $worker.Id; Created = 3000L; SessionId = 1; Path = 'D:\NativeGuardFixture\Code\helper.exe'
+    }
+    $childInventory = [pscustomobject]@{ Programs = @($worker.Path, $child.Path); DesktopCodePaths = @($worker.Path) }
+    $knownScope = @{}
+    $knownScope[$worker.Id] = $worker
+    $childFailure = $null
+    try { $null = Update-GuardSessionScope $knownScope @($worker, $child) $childInventory $script:FixtureState.OwnerSid -Attach }
+    catch { $childFailure = $_.Exception }
+    Assert-Check (
+        $childFailure -and $childFailure.Data['ProcessIdentityFailure'] -and
+        $childFailure.Message -like '*could not be tied to a verified Desktop or native CLI process*' -and
+        $knownScope.ContainsKey($worker.Id) -and -not $knownScope.ContainsKey($child.Id)
+    ) 'An exited process stays in shutdown scope but cannot authorize a newly discovered child.'
+
+    & {
+        Reset-Fixture
+        $script:AdoptClients = @()
+        $script:AdoptPublished.Clear()
+        $script:AdoptStopped.Clear()
+        $startDesktopFixture = ${function:Start-Process}
+        function Start-Process {
+            [CmdletBinding()]
+            param([string]$FilePath, [switch]$PassThru)
+            $script:ClosingDesktop = & $startDesktopFixture @PSBoundParameters
+            $script:ClosingDesktop
+        }
+        function Wait-GuardMonitorTick {
+            $script:SleepCount++
+            if ($script:SleepCount -gt 1) { throw 'Desktop monitoring continued after its fixture exited.' }
+            $script:AdoptClients = @()
+            $script:ClosingDesktop.HasExited = $true
+            $false
+        }
+        function Test-GuardSessionProcessRunning($Identity) { $script:AdoptClients.Id -contains $Identity.Id }
+        $closed = Invoke-GuardNativeDesktop
+        Assert-Check (
+            $closed.Ok -and $closed.Message -like '*session ended*' -and
+            $script:AdoptPublished.Count -eq 1 -and $script:AdoptStopped.Count -eq 0
+        ) 'Desktop monitoring ends normally after the launched client closes on its own.'
+    }
+
+    & {
+        Reset-Fixture
+        $script:AdoptRoots.Clear()
+        $script:AdoptPublished.Clear()
+        $script:AdoptStopped.Clear()
+        $script:AdoptReadCount = 0
+        $script:NewProgram = $worker.Path
+        $script:FixtureState.Rules += $workerRule
+        $script:Rules[$workerRule] = 'Outbound Block'
+        $rejectedWorker = [pscustomobject]@{
+            Id = 140; ParentId = 111; Created = 3000L; SessionId = 1; ProcessName = 'claude'; Path = $worker.Path
+        }
+        function Get-GuardRunningProcesses {
+            $script:AdoptReadCount++
+            $desktop
+            if ($script:AdoptReadCount -ge 3) { $worker; $rejectedWorker }
+        }
+        function Confirm-GuardSessionRoot($Client, [string]$OwnerSid) {
+            if ($OwnerSid -cne $script:FixtureState.OwnerSid) { throw 'Wrong fixture owner.' }
+            $script:AdoptRoots.Add($Client.Id)
+            if ($Client.Id -eq $rejectedWorker.Id) {
+                throw (New-GuardProcessIdentityFailure 'Fixture worker belongs to another Windows user.')
+            }
+            $true
+        }
+        $workerExited = $false
+        $lostBeforePublication = Invoke-GuardNativeDesktop -Adopt
+        Assert-Check (
+            -not $lostBeforePublication.Ok -and $lostBeforePublication.Message -like '*another Windows user*' -and
+            $lostBeforePublication.ProcessIdentityFailure -and $lostBeforePublication.ShutdownStatus -ceq 'Unconfirmed' -and
+            $script:AdoptPublished.Count -eq 0 -and ($script:AdoptRoots -join ',') -eq '120,130,140' -and
+            ($script:AdoptStopped -join ',') -eq '120,130'
+        ) 'A first-tick identity failure stops the verified roots and reports that shutdown could not be confirmed.'
+    }
 }
 
 Reset-Fixture
 $script:Started = $true
 & {
-    function Get-Process {
-        param([int]$Id)
-        $p = [pscustomobject]@{ Id = $Id; HasExited = $false }
-        Add-Member -InputObject $p -MemberType ScriptMethod -Name Dispose -Value {}
-        $p
+    function Open-GuardSessionProcess($Client, [string]$OwnerSid) {
+        if ($Client.Id -ne 42 -or $Client.SessionId -ne 1 -or $Client.Path -cne $script:FixtureExe -or
+            $OwnerSid -cne $script:FixtureState.OwnerSid) {
+            throw 'Wrong fixture snapshot selected for stop verification.'
+        }
+        if ($Client.Created -ne 4200L) { return $null }
+        $script:ManualRootHandle = [pscustomobject]@{ Disposed = $false }
+        Add-Member -InputObject $script:ManualRootHandle -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed = $true }
+        $script:ManualRootHandle
     }
-    function Stop-GuardRunningProcesses($Inventory, $StartedProcess, $StartedIdentity) {
+    function Test-GuardSessionProcessRunning($Identity) {
+        $Identity.Id -eq 42 -and $Identity.Created -eq 4200L -and $script:Started
+    }
+    function Stop-GuardRunningProcesses($Inventory, $StartedProcess, $StartedIdentity, $VerifiedRoot) {
+        if ($StartedProcess -or $StartedIdentity.Id -ne 42 -or $StartedIdentity.Created -ne 4200L -or
+            -not [object]::ReferenceEquals($VerifiedRoot, $script:ManualRootHandle) -or $VerifiedRoot.Disposed) {
+            throw 'Manual stop failed to retain the verified fixture snapshot and its open handle.'
+        }
         $script:StopRequested = $true
         $script:Started = $false
     }
     $stoppedRes = Stop-GuardClaudeSessions
-    Assert-Check ($stoppedRes.Ok -and $script:StopRequested -and $stoppedRes.Message -like '*Stopped 1 Claude process tree*') 'Stop-GuardClaudeSessions terminates discovered Claude client process trees safely.'
+    Assert-Check (
+        $stoppedRes.Ok -and $script:StopRequested -and $script:ManualRootHandle.Disposed -and
+        $stoppedRes.Message -like '*Stopped 1 Claude process tree*'
+    ) 'Manual stop passes the exact handle to shutdown and disposes it after stopping the Desktop tree.'
     Reset-Fixture
     $script:Started = $true
     function Get-GuardInventory {
@@ -1339,9 +1459,35 @@ $script:Started = $true
     }
     $partial = Stop-GuardClaudeSessions
     Assert-Check (
-        $script:StopRequested -and -not $script:Started -and -not $partial.Ok -and -not $partial.Ready -and
+        $script:StopRequested -and -not $script:Started -and $script:ManualRootHandle.Disposed -and -not $partial.Ok -and -not $partial.Ready -and
         $partial.ShutdownStatus -ceq 'Unconfirmed' -and $partial.Message -like '*cannot verify all descendants*'
     ) 'Manual stop terminates the identified standalone CLI root and reports unverified descendants.'
+
+    & {
+        Reset-Fixture
+        $script:Started = $true
+        $script:StopDiscoveryCount = 0
+        function Get-GuardRunningProcesses($Inventory) {
+            $script:StopDiscoveryCount++
+            if ($script:StopDiscoveryCount -eq 1) {
+                [pscustomobject]@{ Id = 42; ParentId = 10; Created = 4100L; SessionId = 1; Path = $script:FixtureExe }
+            }
+        }
+        $staleStop = Stop-GuardClaudeSessions
+        Assert-Check (
+            -not $staleStop.Ok -and -not $staleStop.Ready -and $staleStop.ShutdownStatus -ceq 'Unconfirmed' -and
+            $staleStop.Message -like '*cannot verify all descendants*' -and
+            -not $script:StopRequested -and $script:Started -and $script:StopDiscoveryCount -ge 2
+        ) 'Manual stop skips a stale CLI snapshot, preserves its live replacement, and reports that CLI descendants remain unverified.'
+    }
+
+    & {
+        Reset-Fixture
+        $script:Started = $true
+        function Stop-GuardRunningProcesses { throw 'Fixture shutdown failed.' }
+        Assert-Throws { Stop-GuardClaudeSessions } 'Fixture shutdown failed.'
+        Assert-Check $script:ManualRootHandle.Disposed 'Manual stop disposes the verified handle when shutdown fails.'
+    }
 }
 
 Write-Output "$script:Passed offline Native Guard checks passed."
