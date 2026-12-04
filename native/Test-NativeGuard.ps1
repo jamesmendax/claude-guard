@@ -245,7 +245,16 @@ function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
     $script:ObservedArgs = $Arguments
     $process = [pscustomobject]@{ Id = 42; HasExited = $true; ExitCode = 17 }
     Add-Member -InputObject $process -MemberType ScriptMethod -Name Dispose -Value {}
-    $process
+    $process | Add-Member ScriptMethod WaitForExit { param($Timeout) $this.HasExited }
+    $job = [pscustomobject]@{ Root = $process }
+    $job | Add-Member ScriptMethod GetActiveProcessCount { [int](-not $this.Root.HasExited) }
+    $job | Add-Member ScriptMethod StopAndConfirm {
+        param($Timeout)
+        $script:StopRequested = $true
+        $this.Root.HasExited = $true
+    }
+    $job | Add-Member ScriptMethod Dispose {}
+    $job
 }
 
 function Get-GuardStartedProcessIdentity($StartedProcess, [string]$ExpectedPath) {
@@ -634,9 +643,10 @@ Assert-Check (
     }
     function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
         if ($cliFixture.WindowsZone -cne 'Tokyo Standard Time') { throw 'CLI started before the exit time zone matched.' }
-        $cliFixture.Process = & $startFixtureCli $Path $Arguments
+        $job = & $startFixtureCli $Path $Arguments
+        $cliFixture.Process = $job.Root
         $cliFixture.Process.HasExited = -not $keepRunning
-        $cliFixture.Process
+        $job
     }
     function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers) {
         if ($cliFixture.Process -and -not $cliFixture.Process.HasExited) {
@@ -1226,11 +1236,33 @@ Assert-Check ($script:InventoryCalls -eq 2) 'Tiered session monitoring caches in
     $script:MockExitPolicy = $null
     $lost = Invoke-GuardNativeDesktop -Adopt
     Assert-Check (
-        -not $lost.Ok -and $lost.AdoptedSession -and $lost.Message -like '*effective rule missing*' -and
+        -not $lost.Ok -and $lost.AdoptedSession -and $lost.ShutdownStatus -ceq 'Confirmed' -and
+        $lost.Message -like '*effective rule missing*' -and
         $script:AdoptPublished.Count -eq 2 -and $script:AdoptPublished[0].SessionMonitored -and
         $script:AdoptPublished[0].ExitStatus -eq 'Disabled' -and $script:AdoptPublished[1].RunningClaudeCount -eq 2 -and
         ($script:AdoptRoots -join ',') -eq '120,130' -and ($script:AdoptStopped -join ',') -eq '120,130'
     ) 'Adoption monitors verified clients in place, admits a newly covered worker, and stops scoped processes if enforcement fails.'
+
+    & {
+        Reset-Fixture
+        $script:MockExitPolicy = $null
+        $script:AdoptClients = @($desktop)
+        $script:AdoptStopped.Clear()
+        $script:AdoptPublished.Clear()
+        function Get-GuardInventory {
+            [pscustomobject]@{
+                DesktopPaths = @(); DesktopProcessPaths = @(); DesktopCodePaths = @(); Packages = @()
+                Programs = @($desktop.Path); CliProcessPaths = @($desktop.Path); CliPath = $desktop.Path
+            }
+        }
+        function Wait-GuardMonitorTick { $script:Rules.Remove($script:OldRule); $false }
+        $adoptedCli = Invoke-GuardNativeDesktop -Adopt
+        Assert-Check (
+            -not $adoptedCli.Ok -and $adoptedCli.AdoptedSession -and $adoptedCli.ShutdownStatus -ceq 'Unconfirmed' -and
+            $adoptedCli.Message -like '*effective rule missing*' -and $script:AdoptPublished.Count -eq 1 -and
+            $script:AdoptStopped.Count -eq 1 -and $script:AdoptStopped[0] -eq $desktop.Id
+        ) 'GUI adoption stops the identified standalone CLI root and reports its unverified descendants.'
+    }
 
     function Start-GuardSessionZone([string]$Id) {}
     function Restore-GuardSessionZone {}
@@ -1297,6 +1329,19 @@ $script:Started = $true
     }
     $stoppedRes = Stop-GuardClaudeSessions
     Assert-Check ($stoppedRes.Ok -and $script:StopRequested -and $stoppedRes.Message -like '*Stopped 1 Claude process tree*') 'Stop-GuardClaudeSessions terminates discovered Claude client process trees safely.'
+    Reset-Fixture
+    $script:Started = $true
+    function Get-GuardInventory {
+        [pscustomobject]@{
+            CliPath = $script:FixtureExe; CliDiscovery = 'Verified'; CliProcessPaths = @($script:FixtureExe)
+            Programs = @($script:FixtureExe); DesktopPaths = @(); DesktopProcessPaths = @(); Packages = @()
+        }
+    }
+    $partial = Stop-GuardClaudeSessions
+    Assert-Check (
+        $script:StopRequested -and -not $script:Started -and -not $partial.Ok -and -not $partial.Ready -and
+        $partial.ShutdownStatus -ceq 'Unconfirmed' -and $partial.Message -like '*cannot verify all descendants*'
+    ) 'Manual stop terminates the identified standalone CLI root and reports unverified descendants.'
 }
 
 Write-Output "$script:Passed offline Native Guard checks passed."

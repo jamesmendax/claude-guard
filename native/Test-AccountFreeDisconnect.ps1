@@ -12,6 +12,8 @@
     Its separate report is evidence for the Guard branch, not for the signed Desktop image.
     UseStagedDesktop uses a SHA-256-matched copy of the signed image without Store activation.
     UseExecutingCli runs a separate CLI process with an isolated profile and MCP initialization.
+    Its independently started root has no Guard job. This case requires Unconfirmed for the tree
+    and verifies the exact root's exit separately.
 #>
 [CmdletBinding()]
 param(
@@ -41,6 +43,7 @@ try {
 } finally { $identity.Dispose() }
 
 Add-Type -Path (Join-Path $PSScriptRoot 'AccountFreeProcessFixture.cs')
+Add-Type -Path (Join-Path $PSScriptRoot 'CliProcessJob.cs')
 . (Join-Path $PSScriptRoot 'ApplicationInventory.ps1')
 . (Join-Path $PSScriptRoot 'NativeSession.ps1')
 . (Join-Path $PSScriptRoot 'NativeGuard.ps1')
@@ -119,7 +122,38 @@ function New-TestTarget([string]$Path) {
     }
 }
 
-function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) { New-TestTarget $Path }
+function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
+    if ($UseExecutingCli) {
+        # This isolated handshake fixture owns redirected pipes and starts its root independently.
+        $root = New-TestTarget $Path
+        $scope = [pscustomobject]@{ Root = $root; Identity = $script:ExecutingTarget.Identity }
+        $scope | Add-Member ScriptMethod GetActiveProcessCount {
+            if (!$this.Root.HasExited) { return 1 }
+            throw 'No Windows job accounting is available for the independently started MCP fixture.'
+        }
+        $scope | Add-Member ScriptMethod StopAndConfirm {
+            param($milliseconds)
+            Stop-GuardRunningProcesses $script:TestContext.Inventory $this.Root $this.Identity
+            throw 'The exact MCP root stopped. Its descendants cannot be confirmed by this fixture.'
+        }
+        $scope | Add-Member ScriptMethod Dispose { $this.Root.Dispose() }
+        return $scope
+    }
+    # Keep the signed image suspended throughout the test, with the actual production Windows job.
+    $job = [ClaudeGuardNative.CliProcessJob]::new()
+    try {
+        Assert-Case ($Path -ceq $script:TestContext.Desktop.Path) 'Unexpected CLI fixture path.'
+        $job.StartSuspended($Path, '', (Split-Path $Path))
+        $observer = [Diagnostics.Process]::GetProcessById($job.Root.Id)
+        $script:Target = [pscustomobject]@{ Id = $observer.Id; Observer = $observer }
+        $script:Target | Add-Member ScriptMethod IsAlive { !$this.Observer.HasExited }
+        $script:Target | Add-Member ScriptMethod Dispose { $this.Observer.Dispose() }
+        Assert-Case ([ClaudeGuardNative.ApplicationInterop]::ProcessOwner($observer) -ceq $script:TestState.OwnerSid) 'Unexpected CLI fixture owner.'
+        $script:TargetCreated = [ClaudeGuardNative.ApplicationInterop]::ProcessCreation($observer)
+        $script:TargetSession = $observer.SessionId
+        $job
+    } catch { $job.Dispose(); throw }
+}
 
 function Start-GuardWindowsApplication([string]$AppId, [string]$Arguments) {
     Assert-Case ($AppId -ceq 'Fixture.Desktop') 'Guard selected unexpected desktop activation.'
@@ -230,9 +264,10 @@ function Invoke-AccountFreeCase([string]$Name, [string]$Path, [bool]$Cli, [bool]
             $result.DeadWithMatchingIdentityAfter = -not $script:Target.IsAlive() -and
                 -not [ClaudeGuardNative.ApplicationInterop]::IsMatchingProcessRunning($script:Target.Id, $script:TargetCreated)
             $result.UnrelatedControlAliveAfter = $control.IsAlive()
-            Assert-Case ($result.Shutdown -eq 'Confirmed' -and $result.AliveWithMatchingIdentityBefore -and
+            $expectedShutdown = if ($UseExecutingCli) { 'Unconfirmed' } else { 'Confirmed' }
+            Assert-Case ($result.Shutdown -eq $expectedShutdown -and $result.AliveWithMatchingIdentityBefore -and
                 $result.DeadWithMatchingIdentityAfter -and $result.UnrelatedControlAliveAfter) `
-                'Guard did not confirm shutdown of only the exact test target.'
+                'The exact target, unrelated control, or reported shutdown evidence did not match.'
         }
         $result.Passed = $true
     } catch {

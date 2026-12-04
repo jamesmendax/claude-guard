@@ -37,6 +37,7 @@ jobs:
           .\native\Test-NativeGuard.ps1
           .\native\Test-ExitAndMonitor.ps1
           .\native\Test-GuardShutdown.ps1
+          .\native\Test-CliProcessTree.ps1
           .\native\Test-EvidenceFreshness.ps1
 
       - name: Run offline test suites (PowerShell 7)
@@ -48,6 +49,7 @@ jobs:
           .\native\Test-NativeGuard.ps1
           .\native\Test-ExitAndMonitor.ps1
           .\native\Test-GuardShutdown.ps1
+          .\native\Test-CliProcessTree.ps1
           .\native\Test-EvidenceFreshness.ps1
 
       - name: Check Desktop Code worker inventory (Windows PowerShell 5.1)

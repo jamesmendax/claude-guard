@@ -752,6 +752,15 @@ function Test-GuardSessionProcessRunning($Identity) {
     [ClaudeGuardNative.ApplicationInterop]::IsMatchingProcessRunning($Identity.Id, $Identity.Created)
 }
 
+function Test-GuardStandaloneCliPresent($Running, $Inventory) {
+    foreach ($client in $Running) {
+        if ($Inventory.CliProcessPaths -icontains $client.Path -and
+            $Inventory.DesktopProcessPaths -inotcontains $client.Path -and
+            $Inventory.DesktopCodePaths -inotcontains $client.Path) { return $true }
+    }
+    $false
+}
+
 function Assert-GuardSessionProcessesGone($Scope, $Inventory) {
     foreach ($identity in $Scope.Values) {
         if ($Inventory -and $Inventory.Programs -icontains $identity.Path) { continue }
@@ -810,11 +819,13 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
     $startupLock = Enter-GuardNativeMutex $script:GuardFirewallMutexName
     if (-not $startupLock) { throw 'A guarded session or firewall setup is already running.' }
     $started = $null
+    $cliJob = $null
     $startedIdentity = $null
     $watcher = $null
     $zoneStarted = $false
     $failure = $null
     $monitored = $false
+    $externalCliSeen = $false
     $scope = @{}
     $running = @()
     $adoptionResult = if ($Adopt) { New-GuardResult }
@@ -853,6 +864,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         if ($Adopt) {
             if (-not $state.OwnerSid) { throw 'The saved firewall policy does not identify its Windows user.' }
             $adoptionResult.Firewall = 'Effective blocks verified'
+            $externalCliSeen = Test-GuardStandaloneCliPresent $running $context.Inventory
             $null = Update-GuardSessionScope $scope $running $context.Inventory $ownerSid -Attach
         }
         $watcher = New-GuardNetworkWatcher
@@ -880,6 +892,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         $running = @(Get-GuardNativeClientProcesses $beforeSession.Inventory)
         if ($Adopt) {
             if (-not $running.Count) { return (Get-GuardNativeStatus -Overview) }
+            $externalCliSeen = $externalCliSeen -or (Test-GuardStandaloneCliPresent $running $beforeSession.Inventory)
             $null = Update-GuardSessionScope $scope $running $beforeSession.Inventory $ownerSid
         } else {
             if ($running.Count) { throw 'Claude opened while Guard was verifying the session.' }
@@ -889,7 +902,8 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             $zoneCheck = Get-GuardStartupTimeZone $probe
             if ($zoneCheck.TimeZoneStatus -ne 'Matched') { throw (New-GuardTimeZoneFailure $zoneCheck) }
             if ($Cli) {
-                $started = Start-GuardNativeCli $context.Desktop.Path $Arguments
+                $cliJob = Start-GuardNativeCli $context.Desktop.Path $Arguments
+                $started = $cliJob.Root
             } elseif ($context.Desktop.AppId) {
                 $id = Start-GuardWindowsApplication $context.Desktop.AppId ''
                 $started = Get-Process -Id $id -ErrorAction Stop
@@ -897,7 +911,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 $started = Start-Process -FilePath $context.Desktop.Path -PassThru -ErrorAction Stop
             }
             if (-not $started) { throw 'Windows did not start the guarded process.' }
-            $startedIdentity = Get-GuardStartedProcessIdentity $started $context.Desktop.Path
+            if (-not $Cli) { $startedIdentity = Get-GuardStartedProcessIdentity $started $context.Desktop.Path }
         }
         $context = $beforeSession
         $startupLock.ReleaseMutex()
@@ -912,15 +926,22 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         $seen = $false
         $wokeByEvent = $false
         do {
-            if ($Cli -and $started.HasExited) {
-                $exitCode = $started.ExitCode
-                break
+            if ($Cli) {
+                if ($cliJob.GetActiveProcessCount() -eq 0) {
+                    $cliJob.StopAndConfirm(1000 * $script:GuardShutdownConfirmSeconds)
+                    if (-not $started.WaitForExit(1000)) { throw 'Windows did not confirm the guarded CLI root exited.' }
+                    $exitCode = $started.ExitCode
+                    break
+                }
+                # The verified root may have exited while its helpers are still running.
+                $seen = $true
             }
             $running = @(Get-GuardNativeClientProcesses $context.Inventory -DetectNewWorkers)
+            if (-not $Cli -and -not $externalCliSeen) { $externalCliSeen = Test-GuardStandaloneCliPresent $running $context.Inventory }
             if ($running.Count) { $seen = $true }
-            if (-not $running.Count -and ($Adopt -or ($started.HasExited -and $seen))) {
+            if (-not $Cli -and -not $running.Count -and ($Adopt -or ($started.HasExited -and $seen))) {
                 # A formerly covered path might have disappeared from discovery, while its process is still open.
-                if (-not $Cli) { Assert-GuardSessionProcessesGone $scope }
+                Assert-GuardSessionProcessesGone $scope
                 break
             }
             if (-not $seen -and $clock.Elapsed.TotalSeconds -gt 15) {
@@ -943,6 +964,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             if ($needFullInventory) {
                 $inventoryClock.Restart()
                 $running = @(Get-GuardNativeClientProcesses $current.Inventory -DetectNewWorkers)
+                if (-not $Cli -and -not $externalCliSeen) { $externalCliSeen = Test-GuardStandaloneCliPresent $running $current.Inventory }
                 if (-not $Cli) { Assert-GuardSessionProcessesGone $scope -Inventory $current.Inventory }
                 if ($started -and -not $started.HasExited -and $current.Inventory.Programs -inotcontains $beforeSession.Desktop.Path) {
                     throw 'The running Claude executable is outside the current firewall program scope.'
@@ -972,7 +994,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 }
             } else { $probe = $null }
             $exitPolicy = $currentPolicy
-            if ($running.Count -and (-not $monitored -or $needFullInventory -or $exitChecked -or $policyChanged -or $addedRoot)) {
+            if (($Cli -or $running.Count) -and (-not $monitored -or $needFullInventory -or $exitChecked -or $policyChanged -or $addedRoot)) {
                 $monitored = $true
                 Publish-GuardMonitoring $current $running $probe $Adopt
             }
@@ -984,7 +1006,10 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         $reason = $cause.Message
         $stopFailures = @()
         $handledRoot = $null
-        if ($started) {
+        if ($cliJob) {
+            try { $cliJob.StopAndConfirm(1000 * $script:GuardShutdownConfirmSeconds) }
+            catch { $stopFailures += $_.Exception.Message }
+        } elseif (-not $Cli -and $started) {
             try {
                 Stop-GuardRunningProcesses $context.Inventory $started $startedIdentity
                 if (-not $startedIdentity -or (Test-GuardSessionProcessRunning $startedIdentity)) {
@@ -997,11 +1022,14 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             try { Stop-GuardSessionProcesses $scope $handledRoot }
             catch { $stopFailures += $_.Exception.Message }
         }
-        $shutdown = 'NotAttempted'
+        if ($externalCliSeen -and ($started -or $monitored)) {
+            $stopFailures += 'Windows cannot verify all descendants of a Claude Code process started outside the guarded CLI job.'
+        }
+        $shutdown = if ($cause.Data.Contains('ShutdownStatus')) { $cause.Data['ShutdownStatus'] } else { 'NotAttempted' }
         if ($stopFailures.Count) {
             $shutdown = 'Unconfirmed'
             $reason += ' Protection verification failed and Claude may still be open. ' + ($stopFailures -join ' ')
-        } elseif ($started -or (-not $Cli -and $monitored)) {
+        } elseif ($cliJob -or (-not $Cli -and ($started -or $monitored))) {
             $shutdown = 'Confirmed'
         }
         $failure = Add-GuardFailureContext $reason $cause
@@ -1029,7 +1057,10 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 $message = $failure.Message + ' Windows time zone recovery failed. ' + $_.Exception.Message
                 throw (Add-GuardFailureContext $message $failure)
             }
-            finally { if ($started) { $started.Dispose() } }
+            finally {
+                if ($cliJob) { $cliJob.Dispose() }
+                elseif ($started) { $started.Dispose() }
+            }
         }
     }
     if ($Cli) {
@@ -1056,6 +1087,7 @@ function Stop-GuardClaudeSessions {
         $answer.Message = 'No running Claude Desktop or CLI sessions were found.'
         return $answer
     }
+    $standaloneCli = Test-GuardStandaloneCliPresent $clients $inventory
     $stopped = 0
     foreach ($client in $clients) {
         $proc = $null
@@ -1071,20 +1103,47 @@ function Stop-GuardClaudeSessions {
     }
     $remaining = @(Get-GuardNativeClientProcesses $inventory)
     if ($remaining.Count) {
+        if ($standaloneCli) { throw "$($remaining.Count) identified Claude process(es) are still running after the stop request." }
         throw "Stopped $stopped process tree(s), but $($remaining.Count) Claude process(es) are still running."
     }
     $answer = Get-GuardNativeStatus -Overview
+    if ($standaloneCli) {
+        $answer.Ok = $false
+        $answer.Ready = $false
+        $answer.ShutdownStatus = 'Unconfirmed'
+        $answer.Message = "Stopped $stopped identified Claude process(es). This stop command cannot verify all descendants of the running CLI."
+        return $answer
+    }
     $answer.Ok = $true
     $answer.Message = "Stopped $stopped Claude process tree(s). " + $answer.Message
     $answer
 }
 
 function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
-    $info = [Diagnostics.ProcessStartInfo]::new($Path)
-    $info.UseShellExecute = $false
-    $info.WorkingDirectory = (Get-Location).ProviderPath
-    $info.Arguments = Get-GuardNativeCliCommandLine $Arguments
-    [Diagnostics.Process]::Start($info)
+    $command = Get-GuardNativeCliCommandLine $Arguments
+    $job = [ClaudeGuardNative.CliProcessJob]::new()
+    try {
+        $job.StartSuspended($Path, $command, (Get-Location).ProviderPath)
+        if (-not (Get-GuardStartedProcessIdentity $job.Root $Path)) {
+            throw 'Windows did not verify the guarded CLI before startup.'
+        }
+        $job.Resume()
+        return $job
+    } catch {
+        $failure = $_.Exception
+        try {
+            if ($job.CreatedRoot) {
+                try {
+                    $job.StopAndConfirm(1000 * $script:GuardShutdownConfirmSeconds)
+                    $failure.Data['ShutdownStatus'] = 'Confirmed'
+                } catch {
+                    $failure = Add-GuardFailureContext ($failure.Message + ' ' + $_.Exception.Message) $failure
+                    $failure.Data['ShutdownStatus'] = 'Unconfirmed'
+                }
+            }
+        } finally { $job.Dispose() }
+        throw $failure
+    }
 }
 
 try {

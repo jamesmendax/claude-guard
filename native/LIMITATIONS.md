@@ -1,4 +1,4 @@
-# Known Limitations and Scope Boundaries (Native Guard 2.0.9)
+# Known Limitations and Scope Boundaries (Native Guard 2.0.10)
 
 This document records what **Claude Guard Native** verifies, what it does **not** cover, and which scenarios require live testing on your own Windows environment.
 
@@ -23,6 +23,7 @@ This document records what **Claude Guard Native** verifies, what it does **not*
 - **New executables and existing sessions**: Background refresh can extend the saved firewall policy while a client is open. The Guard window begins monitoring an existing session after verifying its processes, VPN, firewall rules and any enabled exit policy. A newly moved executable can run before Windows has rules for its path. Protection cannot be backdated to that interval. Moving a conversation or project does not move the executable.
 
 - Firewall rules cover discovered Anthropic-signed executables (`Claude.exe`, `claude.exe`, `cowork-svc.exe`, etc.) and recognized package identities (`AppContainer SID`). The official website MSIX must match the supported package family and have a healthy Windows registration and a publisher-verified launcher. Unverified sideloads and development registrations fail verification.
+- Guard tracks the signed native Claude Code session and the tools it starts in a Windows job. It continues monitoring if the CLI exits while a tool is still running. A failed shutdown verification is reported as unconfirmed. For a standalone CLI started outside Guard, monitoring can stop the processes it identifies, but cannot certify the entire pre-existing tree. Guard reports that shutdown as unconfirmed.
 - **Generic child processes**: Tools spawned by Claude Code (such as `git.exe`, `node.exe`, `python.exe`, `curl.exe`, `pwsh.exe`) are **not** signed by Anthropic and are **not** individually blocked by Native Guard's firewall rules (blocking them would break unrelated work on the same machine).
 - **npm-installed Claude Code**: Native Guard's CLI mode targets the standalone Anthropic-signed native `claude.exe` on `PATH`, not `node.exe`-hosted npm wrappers.
 - **Hyper-V / Cowork VM NAT**: While the host-side signed `cowork-svc.exe` service binary is included in firewall rules, any VM traffic forwarded by Windows Hyper-V NAT does not carry a per-application process identity in Windows Defender Firewall.
