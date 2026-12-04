@@ -11,7 +11,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$version = '2.0.12'
+$version = '2.0.13'
 $taskName = 'Claude Guard Native Refresh'
 $taskPath = '\'
 $files = [ordered]@{

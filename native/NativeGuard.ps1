@@ -2,7 +2,8 @@ param(
     [ValidateSet('Status','StatusCli','StatusOverview','Configure','Repair','Launch','LaunchCli','Adopt','Refresh','RemoveRules','StopClaude')][string]$Mode,
     [string]$TimeZoneId,
     [string[]]$CliArguments,
-    [Action[System.Management.Automation.PSObject]]$OnMonitoringStarted
+    [Action[System.Management.Automation.PSObject]]$OnMonitoringStarted,
+    [Func[bool]]$StudioStopRequested
 )
 
 $ErrorActionPreference = 'Stop'
@@ -843,9 +844,21 @@ function Publish-GuardMonitoring($Context, $Running, $Probe, [bool]$Adopted) {
     $OnMonitoringStarted.Invoke([System.Management.Automation.PSObject]$answer)
 }
 
-function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Arguments, [switch]$Adopt) {
+function Assert-GuardStudioRunActive([Func[bool]]$StopRequested) {
+    if ($StopRequested -and $StopRequested.Invoke()) {
+        $cancelled = [OperationCanceledException]::new('Studio requested a stop for this guarded Claude Code run.')
+        $cancelled.Data['StudioStopRequested'] = $true
+        throw $cancelled
+    }
+}
+
+function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Arguments, [switch]$Adopt, [Func[bool]]$StudioStopRequested) {
     $startupLock = Enter-GuardNativeMutex $script:GuardFirewallMutexName
-    if (-not $startupLock) { throw 'A guarded session or firewall setup is already running.' }
+    if (-not $startupLock) {
+        $busy = [InvalidOperationException]::new('A guarded session or firewall setup is already running.')
+        if ($StudioStopRequested) { $busy.Data['ShutdownStatus'] = 'NotAttempted' }
+        throw $busy
+    }
     $started = $null
     $cliJob = $null
     $startedIdentity = $null
@@ -859,7 +872,9 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
     $running = @()
     $adoptionResult = if ($Adopt) { New-GuardResult }
     $exitCode = 0
+    $studioShutdown = 'NotAttempted'
     try {
+        if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
         if ($Adopt) {
             $adoptionResult.RefreshTaskState = Get-GuardRefreshTaskState
             $adoptionResult.DesktopAutoStart = Test-GuardDesktopAutoStart
@@ -888,6 +903,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             $answer.Ok = $false
             $answer.CanRepair = $true
             $answer.Firewall = 'Repair required'
+            if ($StudioStopRequested) { $answer.ShutdownStatus = 'NotAttempted' }
             return $answer
         }
         if ($Adopt) {
@@ -933,6 +949,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             $zoneCheck = Get-GuardStartupTimeZone $probe
             if ($zoneCheck.TimeZoneStatus -ne 'Matched') { throw (New-GuardTimeZoneFailure $zoneCheck) }
             if ($Cli) {
+                if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
                 $cliJob = Start-GuardNativeCli $context.Desktop.Path $Arguments
                 $started = $cliJob.Root
             } elseif ($context.Desktop.AppId) {
@@ -1036,6 +1053,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 Publish-GuardMonitoring $current $running $probe $Adopt
             }
             $context = $current
+            if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
             $wokeByEvent = Wait-GuardMonitorTick $watcher 1000
         } while ($true)
     } catch {
@@ -1075,6 +1093,13 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         } elseif ($cliJob -or ($scopeArmed -and $scope.Count) -or (-not $Cli -and $started)) {
             $shutdown = 'Confirmed'
         }
+        $studioShutdown = $shutdown
+        if ($cause.Data['StudioStopRequested'] -and -not $stopFailures.Count) {
+            $answer = New-GuardResult $reason
+            $answer.ExitCode = 130
+            $answer.ShutdownStatus = $shutdown
+            return $answer
+        }
         $failure = Add-GuardFailureContext $reason $cause
         $failure.Data['ShutdownStatus'] = $shutdown
         if (-not $Adopt) { throw $failure }
@@ -1096,6 +1121,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         } finally {
             try { if ($zoneStarted) { Restore-GuardSessionZone } }
             catch {
+                if ($StudioStopRequested) { $_.Exception.Data['ShutdownStatus'] = $studioShutdown }
                 if (-not $failure) { throw }
                 $message = $failure.Message + ' Windows time zone recovery failed. ' + $_.Exception.Message
                 throw (Add-GuardFailureContext $message $failure)
@@ -1109,6 +1135,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
     if ($Cli) {
         $answer = New-GuardResult 'The guarded Claude Code session ended.'
         $answer.ExitCode = $exitCode
+        if ($StudioStopRequested) { $answer.ShutdownStatus = 'NotAttempted' }
         return $answer
     }
     $answer = Get-GuardNativeStatus -Overview:$Adopt
@@ -1194,7 +1221,7 @@ try {
         'Configure' { Set-GuardNativeProtection }
         'Repair' { Set-GuardNativeProtection -Repair }
         'Launch' { Invoke-GuardNativeDesktop -Zone $TimeZoneId }
-        'LaunchCli' { Invoke-GuardNativeDesktop -Cli -Zone $TimeZoneId -Arguments $CliArguments }
+        'LaunchCli' { Invoke-GuardNativeDesktop -Cli -Zone $TimeZoneId -Arguments $CliArguments -StudioStopRequested $StudioStopRequested }
         'Adopt' { Invoke-GuardNativeDesktop -Adopt }
         'Refresh' { Set-GuardNativeProtection -Refresh }
         'RemoveRules' { Remove-GuardNativeProtection }

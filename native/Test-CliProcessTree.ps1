@@ -1,6 +1,7 @@
 #Requires -Version 5.1
-param([ValidateSet('Driver','Disconnect','NaturalExit','QueryFailure')][string]$Scenario = 'Driver')
+param([ValidateSet('Driver','Disconnect','NaturalExit','QueryFailure','StudioCancel','StudioPrecancel','StudioNaturalExit')][string]$Scenario = 'Driver')
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $systemDir = [Environment]::SystemDirectory
 $windowsShell = Join-Path $systemDir 'WindowsPowerShell\v1.0\powershell.exe'
 $fixture = Join-Path (Split-Path $PSScriptRoot) 'tests\cli-process-tree-fixture.ps1'
@@ -16,6 +17,16 @@ if ($Scenario -ne 'Driver') {
     Initialize-GuardApplicationInterop
     Add-Type -Path (Join-Path $PSScriptRoot 'CliProcessJob.cs')
     Add-Type -Path (Join-Path (Split-Path $PSScriptRoot) 'tests\ConsoleHostWitness.cs')
+    $natural = $Scenario -in @('NaturalExit','StudioNaturalExit')
+    $studioRun = $studioStop = $null
+    if ($Scenario -like 'Studio*') {
+        $staticNonPublic = [Reflection.BindingFlags]'Static, NonPublic'
+        $instanceNonPublic = [Reflection.BindingFlags]'Instance, NonPublic'
+        $studioType = Add-Type -PassThru -WarningAction SilentlyContinue -Path (Join-Path $PSScriptRoot 'StudioCliRun.cs')
+        $studioRun = $studioType.GetMethod('FromEnvironment', $staticNonPublic).Invoke($null, $null)
+        $studioStop = [Delegate]::CreateDelegate([Func[bool]], $studioRun, $studioType.GetMethod('StopRequested', $instanceNonPublic))
+        Assert-Tree (-not [Environment]::GetEnvironmentVariable('CLAUDE_GUARD_STUDIO_RUN_DIR')) 'The control directory could leak into the CLI environment.'
+    }
     $directory = $env:GUARD_TREE_TEST_DIRECTORY
     $cmdPath = Join-Path $systemDir 'cmd.exe'
     $script:treeState = [pscustomobject]@{ OwnerSid = 'fixture'; VpnGuid = [guid]::NewGuid(); Rules = @() }
@@ -27,7 +38,7 @@ if ($Scenario -ne 'Driver') {
     $realStart = ${function:Start-GuardNativeCli}
     function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
         $script:cliJob = & $realStart $Path $Arguments
-        if ($Scenario -ne 'NaturalExit') {
+        if ($Scenario -in @('Disconnect','QueryFailure')) {
             $wrapper = [pscustomobject]@{ Root = $script:cliJob.Root }
             $wrapper | Add-Member ScriptMethod GetActiveProcessCount { $script:cliJob.GetActiveProcessCount() }
             $wrapper | Add-Member ScriptMethod StopAndConfirm {
@@ -96,17 +107,30 @@ if ($Scenario -ne 'Driver') {
     # Pass a space-free encoded command to cmd.exe so all descendant fixture paths can contain spaces.
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('& $env:GUARD_TREE_TEST_SCRIPT -Role Root; exit $LASTEXITCODE'))
     try {
-        $result = Invoke-GuardNativeDesktop -Cli -Arguments @('/d','/c',$windowsShell,'-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-EncodedCommand',$encoded)
-        Assert-Tree ($Scenario -eq 'NaturalExit' -and $result.Ok -and $result.ExitCode -eq 37) 'Guard lost the CLI exit code or ended monitoring early.'
+        $result = Invoke-GuardNativeDesktop -Cli -Arguments @('/d','/c',$windowsShell,'-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-EncodedCommand',$encoded) -StudioStopRequested $studioStop
+        if ($natural) {
+            Assert-Tree ($result.Ok -and $result.ExitCode -eq 37) 'Guard lost the CLI exit code or ended monitoring early.'
+        } elseif ($Scenario -eq 'StudioCancel') {
+            Assert-Tree ($result.Ok -and $result.ExitCode -eq 130 -and $result.ShutdownStatus -ceq 'Confirmed') 'The job was not confirmed stopped on a Studio request.'
+        } elseif ($Scenario -eq 'StudioPrecancel') {
+            Assert-Tree ($result.Ok -and $result.ExitCode -eq 130 -and $result.ShutdownStatus -ceq 'NotAttempted' -and !$script:cliJob) 'Guard did not honour the early Studio cancel before launching the CLI.'
+        } else { throw 'Guard returned success after a scheduled fixture trip.' }
+        if ($studioRun) {
+            $publish = $studioType.GetMethod('TryPublish', $instanceNonPublic)
+            Assert-Tree ($publish.Invoke($studioRun, @($result.Ok,$result.ShutdownStatus,$result.ExitCode))) 'The Studio run outcome could not be published.'
+            Assert-Tree (!$publish.Invoke($studioRun, @($false,'Unconfirmed',1))) 'A second write overwrote the Studio run outcome.'
+        }
         exit $result.ExitCode
     } catch {
         $status = $_.Exception.Data['ShutdownStatus']
-        if ($Scenario -eq 'NaturalExit' -or $_.Exception.Message -notlike '*Fixture disconnect*' -or
+        if ($studioRun -or $natural -or $_.Exception.Message -notlike '*Fixture disconnect*' -or
             $_.Exception.Data['ExitFailureStage'] -cne 'TCP') { throw }
         $expected = if ($Scenario -eq 'Disconnect') { 'Confirmed' } else { 'Unconfirmed' }
         Assert-Tree ($status -ceq $expected) "Guard returned '$status', expected '$expected'."
         [Console]::WriteLine("shutdown $status")
         exit 0
+    } finally {
+        if ($studioRun) { $studioRun.Dispose() }
     }
 }
 
@@ -116,6 +140,14 @@ function Wait-TreeFile([string]$Path, $HostProcess) {
         if ($HostProcess.HasExited -or $clock.Elapsed.TotalSeconds -gt 30) { throw "Guard did not reach $([IO.Path]::GetFileName($Path))." }
         [Threading.Thread]::Sleep(25)
     }
+}
+
+function Assert-StudioOutcome([string]$Directory, [string]$Shutdown, [int]$ExitCode) {
+    $outcome = Get-Content -LiteralPath (Join-Path $Directory 'outcome.json') -Raw | ConvertFrom-Json
+    $fields = @($outcome.PSObject.Properties.Name | Sort-Object) -join ','
+    Assert-Tree ($fields -ceq 'exitCode,ok,schema,shutdown' -and $outcome.schema -eq 1 -and
+        $outcome.ok -is [bool] -and $outcome.ok -and $outcome.shutdown -ceq $Shutdown -and
+        $outcome.exitCode -eq $ExitCode) 'Unexpected Studio run outcome.'
 }
 
 Add-Type -Path (Join-Path $PSScriptRoot 'CliProcessJob.cs')
@@ -134,8 +166,12 @@ $controlInfo.UseShellExecute = $false
 $controlInfo.CreateNoWindow = $true
 $control = [Diagnostics.Process]::Start($controlInfo)
 try {
-    foreach ($test in @('Disconnect','NaturalExit','QueryFailure')) {
-        $directory = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ("Guard CLI test " + [guid]::NewGuid().ToString('N')))).FullName
+    foreach ($test in @('Disconnect','NaturalExit','QueryFailure','StudioCancel','StudioPrecancel','StudioNaturalExit')) {
+        $studio = $test -like 'Studio*'
+        $natural = $test -in @('NaturalExit','StudioNaturalExit')
+        $temp = if ($studio -and $env:TEMP) { $env:TEMP } else { [IO.Path]::GetTempPath() }
+        $prefix = if ($studio) { 'studio-claude-guard-' } else { 'Guard CLI test ' }
+        $directory = [IO.Directory]::CreateDirectory((Join-Path $temp ($prefix + [guid]::NewGuid().ToString('N')))).FullName
         $children = @{}
         $start = [Diagnostics.ProcessStartInfo]::new($hostExe, "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$PSCommandPath`" -Scenario $test")
         $start.UseShellExecute = $false
@@ -145,6 +181,8 @@ try {
         $start.RedirectStandardError = $true
         $start.EnvironmentVariables['GUARD_TREE_TEST_DIRECTORY'] = $directory
         $start.EnvironmentVariables['GUARD_TREE_TEST_SCRIPT'] = $fixture
+        if ($studio) { $start.EnvironmentVariables['CLAUDE_GUARD_STUDIO_RUN_DIR'] = $directory }
+        if ($test -eq 'StudioPrecancel') { [IO.File]::WriteAllText((Join-Path $directory 'stop.request'), '') }
         if ($start.PSObject.Properties['StandardInputEncoding']) {
             $start.StandardInputEncoding = [Text.Encoding]::ASCII
             $guardHost = [Diagnostics.Process]::Start($start)
@@ -160,6 +198,13 @@ try {
         $stdout = $guardHost.StandardOutput.ReadToEndAsync()
         $stderr = $guardHost.StandardError.ReadToEndAsync()
         try {
+            if ($test -eq 'StudioPrecancel') {
+                Assert-Tree ($guardHost.WaitForExit(10000) -and $guardHost.ExitCode -eq 130) 'The pre-cancelled Studio run did not exit.'
+                Assert-Tree ($stdout.Wait(3000) -and $stdout.Result.Length -eq 0) 'Guard wrote to the Studio data stream for a pre-cancelled run.'
+                Assert-StudioOutcome $directory 'NotAttempted' 130
+                Write-Output "PASS $test ($($PSVersionTable.PSVersion))"
+                continue
+            }
             Wait-TreeFile (Join-Path $directory 'Root') $guardHost
             $inputBytes = [Text.Encoding]::ASCII.GetBytes("input-from-driver`r`n")
             $pipe = $guardHost.StandardInput.BaseStream
@@ -177,16 +222,19 @@ try {
             }
             [IO.File]::WriteAllText((Join-Path $directory 'release-Intermediate'), 'exit')
             Assert-Tree ($children.Intermediate.WaitForExit(5000) -and !$children.Leaf.HasExited -and !$children.Inner.HasExited) 'The intermediate parent must exit while both descendants stay alive.'
-            if ($test -eq 'NaturalExit') {
+            if ($natural) {
                 [IO.File]::WriteAllText((Join-Path $directory 'release-Root'), 'exit')
                 Wait-TreeFile (Join-Path $directory 'monitor-after-root') $guardHost
                 Assert-Tree (!$guardHost.HasExited -and !$children.Leaf.HasExited -and !$children.Inner.HasExited) 'Monitoring stopped before the remaining descendants exited.'
                 foreach ($role in @('Leaf','Inner')) { [IO.File]::WriteAllText((Join-Path $directory "release-$role"), 'exit') }
+            } elseif ($test -eq 'StudioCancel') {
+                Assert-Tree (![IO.File]::Exists((Join-Path $directory 'outcome.json'))) 'A Studio outcome was published while the CLI was active.'
+                [IO.File]::WriteAllText((Join-Path $directory 'stop.request'), '')
             } else {
                 [IO.File]::WriteAllText((Join-Path $directory 'disconnect'), 'trip')
             }
             Assert-Tree ($guardHost.WaitForExit(10000)) "Guard did not finish $test."
-            $exitCode = if ($test -eq 'NaturalExit') { 37 } else { 0 }
+            $exitCode = if ($natural) { 37 } elseif ($studio) { 130 } else { 0 }
             Assert-Tree ($guardHost.ExitCode -eq $exitCode) "Guard host returned $($guardHost.ExitCode) during $test."
             foreach ($child in $children.Values) { Assert-Tree ($child.HasExited) "A fixture process survived $test." }
             Assert-Tree (!$control.HasExited) "The unrelated shell was stopped by $test."
@@ -203,7 +251,11 @@ try {
                 throw "The CLI stdin/stdout round trip failed during $test ($detail)."
             }
             Assert-Tree (($stderr.Result -split '\r?\n') -ccontains 'fixture-err') "The fixture stderr marker was missing after $test."
-            if ($test -ne 'NaturalExit') {
+            if ($studio) {
+                $shutdown = if ($natural) { 'NotAttempted' } else { 'Confirmed' }
+                Assert-StudioOutcome $directory $shutdown $exitCode
+                Assert-Tree ($stdout.Result -notmatch '"schema"') 'Guard wrote a Studio outcome to the CLI data stream.'
+            } elseif (-not $natural) {
                 $expected = if ($test -eq 'Disconnect') { 'Confirmed' } else { 'Unconfirmed' }
                 Assert-Tree ($stdout.Result -like "*shutdown $expected*") "Missing $expected result."
                 $observed = [IO.File]::ReadAllText((Join-Path $directory 'live-at-return'))
@@ -220,7 +272,7 @@ try {
             foreach ($child in @($guardHost) + @($children.Values)) {
                 if (!$child.HasExited) { $child.Kill(); $null = $child.WaitForExit(3000) }
             }
-            if ($stderr.Wait(3000) -and $guardHost.ExitCode -notin @(0,37)) { Write-Warning $stderr.Result }
+            if ($stderr.Wait(3000) -and $guardHost.ExitCode -notin @(0,37,130)) { Write-Warning $stderr.Result }
             foreach ($child in @($guardHost) + @($children.Values)) { $child.Dispose() }
             foreach ($file in [IO.Directory]::GetFiles($directory)) { [IO.File]::Delete($file) }
             [IO.Directory]::Delete($directory)

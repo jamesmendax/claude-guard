@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.0.12.0")]
-[assembly: AssemblyFileVersion("2.0.12.0")]
+[assembly: AssemblyVersion("2.0.13.0")]
+[assembly: AssemblyFileVersion("2.0.13.0")]
 
 namespace ClaudeGuardNative
 {
@@ -85,7 +85,7 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.0.12";
+        internal const string VersionText = "2.0.13";
 
         internal static ExitProbeResult CheckExit(ExitPolicy policy)
         {
@@ -186,20 +186,21 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
         }
 
         internal static GuardResult Run(string mode, string timeZone, string[] cliArguments,
-            Action<GuardResult> onMonitoringUpdate = null)
+            Action<GuardResult> onMonitoringUpdate = null, Func<bool> studioStopRequested = null)
         {
-            GuardResult result = RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate);
+            GuardResult result = RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate, studioStopRequested);
             if (result.CanRepair && (mode == "Launch" || mode == "LaunchCli"))
             {
                 GuardResult repair = RequestConfiguration(repair: true);
-                result = repair.Ok ? RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate) : repair;
+                result = repair.Ok ? RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate, studioStopRequested) : repair;
+                if (!repair.Ok && studioStopRequested != null) result.ShutdownStatus = "NotAttempted";
             }
             GuardDiagnostics.Record(mode, result);
             return result;
         }
 
         private static GuardResult RunWindowsChecks(string mode, string timeZone, string[] cliArguments,
-            Action<GuardResult> onMonitoringUpdate)
+            Action<GuardResult> onMonitoringUpdate, Func<bool> studioStopRequested)
         {
             Mutex launchLock = null;
             bool lockAcquired = false;
@@ -209,7 +210,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 bool sessionMode = launching || mode == "Adopt";
                 bool maintenance = mode == "Refresh" || mode == "RemoveRules";
                 if (sessionMode && IsElevated())
-                    return GuardResult.Failure("Open Guard normally to monitor a Claude session.");
+                    return RejectBeforeLaunch("Open Guard normally to monitor a Claude session.", studioStopRequested);
                 if ((mode == "Configure" || mode == "Repair" || maintenance) && !IsElevated())
                     return GuardResult.Failure("Firewall setup requires administrator approval.");
                 if (mode == "Refresh" && !IsInstalledConsole())
@@ -221,7 +222,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                     try { lockAcquired = launchLock.WaitOne(0); }
                     catch (AbandonedMutexException) { lockAcquired = true; }
                     if (!lockAcquired)
-                        return GuardResult.Failure("A guarded session or firewall setup is already running.");
+                        return RejectBeforeLaunch("A guarded session or firewall setup is already running.", studioStopRequested);
                 }
 
                 string moduleRoot = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "Modules");
@@ -250,6 +251,8 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                         if (onMonitoringUpdate != null)
                             shell.AddParameter("OnMonitoringStarted",
                                 new Action<PSObject>(value => onMonitoringUpdate(ReadResult(value))));
+                        if (studioStopRequested != null)
+                            shell.AddParameter("StudioStopRequested", studioStopRequested);
                         Collection<PSObject> values = Invoke(shell);
                         if (values.Count != 1)
                             return GuardResult.Failure("The network check did not return one status result.");
@@ -268,6 +271,13 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 if (launchLock != null)
                     launchLock.Dispose();
             }
+        }
+
+        private static GuardResult RejectBeforeLaunch(string message, Func<bool> studioStopRequested)
+        {
+            GuardResult result = GuardResult.Failure(message);
+            if (studioStopRequested != null) result.ShutdownStatus = "NotAttempted";
+            return result;
         }
 
         private static GuardResult ReadResult(PSObject result)
@@ -564,15 +574,33 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             if (next != args.Length)
                 return PrintUsage(2);
 
-            // The child receives console control signals. Keep the guard alive for cleanup.
-            ConsoleCancelEventHandler keepGuardOpen = delegate(object sender, ConsoleCancelEventArgs e)
+            StudioCliRun studioRun = null;
+            if (cli)
             {
-                if (e.SpecialKey == ConsoleSpecialKey.ControlC)
-                    e.Cancel = true;
-            };
-            Console.CancelKeyPress += keepGuardOpen;
-            try { return Report(GuardEngine.Run(cli ? "LaunchCli" : "Launch", zone, childArguments)); }
-            finally { Console.CancelKeyPress -= keepGuardOpen; }
+                try { studioRun = StudioCliRun.FromEnvironment(); }
+                catch { return Report(GuardResult.Failure("Guard could not claim a new, safe Studio run directory.")); }
+            }
+            using (studioRun)
+            {
+                // The child receives console control signals. Keep the guard alive for cleanup.
+                ConsoleCancelEventHandler keepGuardOpen = delegate(object sender, ConsoleCancelEventArgs e)
+                {
+                    if (e.SpecialKey == ConsoleSpecialKey.ControlC)
+                        e.Cancel = true;
+                };
+                Console.CancelKeyPress += keepGuardOpen;
+                try
+                {
+                    Func<bool> stopRequested = studioRun == null ? (Func<bool>)null : studioRun.StopRequested;
+                    GuardResult result = GuardEngine.Run(cli ? "LaunchCli" : "Launch", zone, childArguments,
+                        studioStopRequested: stopRequested);
+                    int exitCode = Report(result);
+                    if (studioRun != null && !studioRun.TryPublish(result.Ok, result.ShutdownStatus, exitCode))
+                        Console.Error.WriteLine("Guard could not publish the Studio run outcome.");
+                    return exitCode;
+                }
+                finally { Console.CancelKeyPress -= keepGuardOpen; }
+            }
         }
 
         private static int RunExitCheck(string[] args)

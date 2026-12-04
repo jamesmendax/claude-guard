@@ -3,7 +3,7 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-$version = '2.0.12'
+$version = '2.0.13'
 $buildFolder = Join-Path $PSScriptRoot '.build'
 $corePath = Join-Path $buildFolder 'NetworkCore.ps1'
 $coreFiles = @(
@@ -41,6 +41,7 @@ $compilerArguments = @(
     "/resource:$(Join-Path $PSScriptRoot 'ui\Theme.xaml'),Theme.xaml",
     (Join-Path $PSScriptRoot 'Program.cs'),
     (Join-Path $PSScriptRoot 'CliProcessJob.cs'),
+    (Join-Path $PSScriptRoot 'StudioCliRun.cs'),
     (Join-Path $PSScriptRoot 'UiStrings.cs'),
     (Join-Path $PSScriptRoot 'ExitProbe.cs'),
     (Join-Path $PSScriptRoot 'NetworkMonitor.cs'),
