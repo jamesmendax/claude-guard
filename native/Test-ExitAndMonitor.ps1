@@ -34,7 +34,7 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
 }
 
 $buildDir = Join-Path $PSScriptRoot '.build'
-$consoleExe = Join-Path $buildDir 'ClaudeGuardNativeConsole-2.0.13-x64.exe'
+$consoleExe = Join-Path $buildDir 'ClaudeGuardNativeConsole-2.0.14-x64.exe'
 if (-not (Test-Path -LiteralPath $consoleExe -PathType Leaf)) {
     throw "Build Native Guard first with ./native/Build-NativeGuard.ps1 (missing $consoleExe)."
 }
@@ -711,6 +711,17 @@ try {
     $ready.ExitStatus = 'Probe failed'
     $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
     Assert-Case ($headline.Text -like '*public exit probe failed*' -and $alertButton.Content -ceq 'Re-check') 'A probe failure offers a retry in the same Overview.'
+
+    $identityFailure = $makeResult.Invoke($null, [object[]]@('Windows could not verify the path of a running Claude process.'))
+    $identityFailure.ProcessIdentityFailure = $true
+    $identityFailure.ShutdownStatus = 'Unconfirmed'
+    $nodes = $pageType.GetField('nodes', $instanceNonPublic).GetValue($overview)
+    $routeLabel = $nodes[2].GetType().GetField('Sub', $instanceNonPublic).GetValue($nodes[2])
+    $null = $update.Invoke($overview, [object[]]@($identityFailure, $null, $null, $true, $null, $null))
+    Assert-Case ($headline.Text -ceq 'Claude process identity could not be verified' -and
+        $subtitle.Text -like '*whether every Claude process stopped*' -and $routeLabel.Text -ceq 'Unchecked' -and
+        $alertButton.Content -ceq 'Re-check' -and -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) `
+        'Overview shows a process identity failure and unconfirmed shutdown without claiming the VPN disconnected.'
 
     $ready.DesktopReady = $true
     $ready.CanRepair = $true

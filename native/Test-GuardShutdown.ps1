@@ -47,6 +47,52 @@ function Assert-PathlessSnapshot($Identity, [string]$ActualPath, [bool]$Expected
     Assert-ShutdownCase ($found.Count -eq [int]$ExpectedMatch -and (!$ExpectedMatch -or $found[0].Path -ieq $ActualPath)) $Description
 }
 
+function Test-CoworkStartupCensus {
+    $path = Join-Path ([Environment]::SystemDirectory) 'cowork-svc.exe'
+    $row = [pscustomobject]@{
+        ProcessId = 4123; ParentProcessId = 0; Name = 'cowork-svc.exe'; SessionId = 0
+        CreationDate = $null; ExecutablePath = $null
+    }
+    $inventory = [pscustomobject]@{
+        Programs = @($path, (Join-Path ([Environment]::SystemDirectory) 'claude.exe'))
+        Services = @([pscustomobject]@{ Name = 'CoworkVMServiceStore'; Running = $false; Id = 0; Path = $path; ResolvedPath = $path })
+    }
+    $fresh = [pscustomobject]@{ Name = 'CoworkVMServiceStore'; Running = $true; Id = $row.ProcessId; Path = $path; ResolvedPath = $path }
+    $starting = [pscustomobject]@{ Name = 'CoworkVMServiceStore'; Running = $false; Id = $row.ProcessId; Path = $path; ResolvedPath = $path }
+    $state = [pscustomobject]@{ Queries = 0; RemainStarting = $false }
+    function Get-GuardProcessTable { $row }
+    # This fixture supplies records from the verified SCM reader, whose signature and path checks are exercised separately.
+    function Get-GuardRegisteredCoworkServices {
+        $state.Queries++
+        if ($state.RemainStarting -or $state.Queries -eq 1) { $starting } else { $fresh }
+    }
+
+    $found = @(Get-GuardRunningProcesses $inventory)
+    Assert-ShutdownCase ($found.Count -eq 1 -and $found[0].Id -eq $row.ProcessId -and $found[0].Path -ceq $path -and
+        $state.Queries -eq 2) 'Inventory waits for fresh verified SCM to assign the pathless Cowork PID to a Running service.'
+
+    $inventory.Services = @($fresh)
+    $state.Queries = 0
+    $found = @(Get-GuardRunningProcesses $inventory)
+    Assert-ShutdownCase ($found.Count -eq 1 -and $found[0].Path -ceq $path -and $state.Queries -eq 0) 'A pathless Cowork PID already in the verified Running snapshot needs no startup retry.'
+
+    $inventory.Services = @()
+    $state.Queries = 0
+    $state.RemainStarting = $true
+    $failure = $null
+    try { $null = @(Get-GuardRunningProcesses $inventory) } catch { $failure = $_.Exception.Message }
+    Assert-ShutdownCase ($failure -like '*could not verify the path of a running Claude process*') 'A Cowork PID still in Starting state never receives a trusted path.'
+    Assert-ShutdownCase ($state.Queries -gt 1) 'The startup read retries the unconfirmed service and then returns failure.'
+
+    $state.Queries = 0
+    $row.Name = 'claude.exe'
+    $row.SessionId = 1
+    $failure = $null
+    try { $null = @(Get-GuardRunningProcesses $inventory) } catch { $failure = $_.Exception.Message }
+    Assert-ShutdownCase ($failure -like '*could not verify the path of a running Claude process*') 'A pathless interactive Claude process still requires exact identity.'
+    Assert-ShutdownCase ($state.Queries -eq 0) 'The Cowork startup retry never applies to an interactive Claude process.'
+}
+
 function Test-ConcurrentExit($Control) {
     $info = [Diagnostics.ProcessStartInfo]::new($windowsPowerShell,
         '-NoProfile -NonInteractive -Command "[Console]::WriteLine(''ready''); [void][Console]::ReadLine(); [Threading.Thread]::Sleep(500)"')
@@ -204,6 +250,7 @@ try {
 
     Stop-GuardRunningProcesses $null $fixture $stale
     Assert-ShutdownCase (-not $fixture.HasExited -and $script:ProcessTableReads -eq 0) 'The stale identity cannot stop the live fixture or trigger process enumeration.'
+    Test-CoworkStartupCensus
     Test-ConcurrentExit $fixture
     Test-VerifiedRootExit $fixture $ownerSid
 

@@ -628,6 +628,19 @@ function Get-GuardProcessTable {
     Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,SessionId,CreationDate,ExecutablePath -ErrorAction Stop
 }
 
+function Find-GuardStartingCoworkService([int]$ProcessId) {
+    # App activation can expose the service process before SCM publishes its Running record.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $services = @(Get-GuardRegisteredCoworkServices | Where-Object Id -EQ $ProcessId)
+        if ($services.Count -gt 1) { return }
+        if ($services.Count -eq 1 -and $services[0].Running) { return $services[0] }
+        $remaining = 1500 - $clock.ElapsedMilliseconds
+        if ($remaining -le 0) { return }
+        Start-Sleep -Milliseconds ([Math]::Min(100, $remaining))
+    } while ($clock.ElapsedMilliseconds -lt 1500)
+}
+
 function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers) {
     Initialize-GuardApplicationInterop
     $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -651,6 +664,9 @@ function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers) {
         $knownService = $false
         if ($process.SessionId -eq 0 -and $process.Name -ieq 'cowork-svc.exe') {
             $registered = @($Inventory.Services | Where-Object { $_.Running -and $_.Id -eq $process.ProcessId })
+            if (!$path -and !$registered.Count -and $names.Contains($process.Name)) {
+                $registered = @(Find-GuardStartingCoworkService ([int]$process.ProcessId))
+            }
             if ($registered.Count -eq 1 -and (!$path -or $path -iin @($registered[0].Path,$registered[0].ResolvedPath))) {
                 $path = $registered[0].Path
                 $knownService = $true

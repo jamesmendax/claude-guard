@@ -803,7 +803,7 @@ namespace ClaudeGuardNative
         {
             bool proxyConflict = !String.IsNullOrEmpty(result.ProxyIssue) &&
                 !String.Equals(result.ProxyIssue, "None", StringComparison.OrdinalIgnoreCase);
-            if (proxyConflict || !String.Equals(result.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase) ||
+            if (result.ProcessIdentityFailure || proxyConflict || !String.Equals(result.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase) ||
                 String.Equals(result.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase) ||
                 String.Equals(result.ExitStatus, "Probe failed", StringComparison.OrdinalIgnoreCase) ||
                 !TimeZoneAllowsLaunch(result, requestedZone))
