@@ -4,6 +4,8 @@ When you launch Claude Desktop from the window or the tray, Guard shows its star
 
 When Windows is refreshing Guard's firewall rules, a Desktop launch waits for the refresh to release its lock and then runs its protection checks. If it cannot reserve a session, the Overview identifies the busy session and marks checks that have not run as unchecked.
 
+Opening Guard settings during a Desktop session started by the console checks which Guard owns the running processes. Once it verifies that ownership, the settings window checks the VPN, firewall and exit independently and displays the existing session. A failed check remains visible.
+
 If all secure connection attempts time out, Guard reports that the public exit could not be verified and shows whether Windows confirmed shutdown. Failed checks can record per-attempt stage timings without recording IP addresses. During shutdown, a complete set of process exit notifications from Guard's Windows job can confirm an exit even when an earlier arrival notification was missing.
 
 Version 2.0.15 retries another IPv4 address returned for the same website after a transient failure. Each attempt uses the verified VPN interface, authenticates the original hostname and checks the observed exit against the saved policy. A certificate rejection or a policy mismatch ends the check immediately.

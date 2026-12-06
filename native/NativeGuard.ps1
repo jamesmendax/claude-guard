@@ -60,6 +60,7 @@ function New-GuardResult([string]$Message = 'Checking local protection.') {
         DesktopAutoStart = $false
         RunningClaudeCount = 0
         VerifiedStudioOnly = $false
+        VerifiedDesktopSession = $false
         SessionMonitored = $false
         AdoptedSession = $false
     }
@@ -699,10 +700,10 @@ function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
         $inventory = Get-GuardInventory
         $runningClients = @(Get-GuardNativeClientProcesses $inventory)
         $answer.RunningClaudeCount = $runningClients.Count
-        if($Overview -and $runningClients.Count -and ('ClaudeGuardNative.ParallelRun' -as [type]) -and [ClaudeGuardNative.ParallelRun]::StudioPresentForUi()){
-            $allStudio=$true
-            foreach($candidate in $runningClients){if(-not [ClaudeGuardNative.ParallelRun]::ConfirmStudioMember($candidate.Id,$candidate.Created)){$allStudio=$false;break}}
-            $answer.VerifiedStudioOnly=$allStudio
+        if ($Overview -and $runningClients.Count -and ('ClaudeGuardNative.ParallelRun' -as [type])) {
+            $owner = [ClaudeGuardNative.ParallelRun]::ObserveSessionsForUi([int[]]$runningClients.Id, [long[]]$runningClients.Created)
+            $answer.VerifiedStudioOnly = $owner -ceq 'Studio'
+            $answer.VerifiedDesktopSession = $owner -ceq 'Desktop'
         }
         $context = Get-GuardNativeContext '' $answer -Cli:$Cli -Overview:$Overview -CachedInventory $inventory -CoverageOnly:($runningClients.Count -gt 0 -and -not $answer.VerifiedStudioOnly)
         if ($runningClients.Count) {
@@ -728,7 +729,7 @@ function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
         }
         $answer.FirewallReaderProcessId = $script:GuardFirewallReaderProcessId
         $answer.Firewall = 'Effective blocks verified'
-        if ($runningClients.Count -and -not $answer.VerifiedStudioOnly) {
+        if ($runningClients.Count -and -not $answer.VerifiedStudioOnly -and -not $answer.VerifiedDesktopSession) {
             $answer.Message = 'Claude is running. This status check does not establish active session monitoring.'
             return $answer
         }
@@ -769,8 +770,10 @@ function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
             return $answer
         }
 
-        $answer.Ready = $true
-        $answer.Message = if ($answer.ExitStatus -eq 'Verified') {
+        $answer.Ready = -not $answer.VerifiedDesktopSession
+        $answer.Message = if ($answer.VerifiedDesktopSession) {
+            'The running Claude processes belong to an existing guarded session. This window verified the current route and firewall.'
+        } elseif ($answer.ExitStatus -eq 'Verified') {
             'The verified local route, firewall rules, and public IPv4 exit are ready for a guarded launch.'
         } else {
             'The verified local route and rules are ready for a guarded launch.'

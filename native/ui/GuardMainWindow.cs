@@ -72,6 +72,7 @@ namespace ClaudeGuardNative
         private bool pendingAutoLaunch;
         private readonly DispatcherTimer sessionPoll = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         private string observedClients;
+        private bool peerHintPresent;
         private DateTime lastIdleCheckUtc;
         private string attemptedClients;
         private string attemptedPolicyFiles;
@@ -563,10 +564,15 @@ namespace ClaudeGuardNative
             string policies = ReadFileSignature(stateFile) + "|" + ReadFileSignature(ExitPolicyStore.DefaultPath);
             bool policyChanged = !String.Equals(policies, attemptedPolicyFiles, StringComparison.Ordinal);
             DateTime now = DateTime.UtcNow;
-            if (count == 0 || ParallelRun.StudioPresentForUi())
+            bool peerHint = count > 0 && (ParallelRun.DesktopPresentForUi() || ParallelRun.StudioPresentForUi());
+            bool peerChanged = peerHint != peerHintPresent;
+            peerHintPresent = peerHint;
+            bool checkDue = requested || changed || policyChanged || peerChanged || (now - lastIdleCheckUtc).TotalMinutes >= 5;
+            bool peerVerified = lastResult != null && (lastResult.VerifiedDesktopSession || lastResult.VerifiedStudioOnly);
+            if (count == 0 || (peerHint && (checkDue || peerVerified)))
             {
                 attemptedClients = null;
-                if (requested || changed || policyChanged || (now - lastIdleCheckUtc).TotalMinutes >= 5)
+                if (checkDue)
                 {
                     lastIdleCheckUtc = now;
                     attemptedPolicyFiles = policies;
@@ -873,7 +879,7 @@ namespace ClaudeGuardNative
                 return GuardIconState.Warning;
             if (r == null)
                 return GuardIconState.Warning;
-            if (r.Ready)
+            if (r.Ready || HasHealthyDesktopObserverResult(r))
                 return r.DesktopAutoStart ? GuardIconState.Warning : GuardIconState.Ready;
             bool proxyConflict = !String.IsNullOrWhiteSpace(r.ProxyIssue) &&
                 !String.Equals(r.ProxyIssue, "None", StringComparison.OrdinalIgnoreCase);
@@ -883,6 +889,15 @@ namespace ClaudeGuardNative
             if (proxyConflict || routeBad || exitBad || r.TimeZoneStatus == "Mismatch" || r.TimeZoneStatus == "Unknown")
                 return GuardIconState.Blocked;
             return GuardIconState.Warning;
+        }
+
+        internal static bool HasHealthyDesktopObserverResult(GuardResult result)
+        {
+            return result != null && result.VerifiedDesktopSession && result.Ok &&
+                result.Route == "VPN route verified" && result.Firewall == "Effective blocks verified" &&
+                (String.IsNullOrEmpty(result.ProxyIssue) || result.ProxyIssue == "None") &&
+                (result.ExitStatus == "Verified" || result.ExitStatus == "Disabled") &&
+                result.TimeZoneStatus != "Mismatch" && result.TimeZoneStatus != "Unknown";
         }
 
         private void StartGuardedDesktopLaunch()

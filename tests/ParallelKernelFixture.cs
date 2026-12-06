@@ -15,6 +15,10 @@ namespace ClaudeGuardNative {
         static long Born(Process p){return p.StartTime.ToUniversalTime().ToFileTimeUtc();}
         static string Quote(string s){return "\""+s+"\"";}
         static string ID(Process p){return p.Id+":"+Born(p);}
+        static string Observe(params Process[] processes){
+            return ParallelRun.ObserveSessionsForUi(Array.ConvertAll(processes,p=>p.Id),
+                Array.ConvertAll(processes,p=>Born(p)));
+        }
         static void Require(bool b,string msg){if(!b)throw new Exception(msg);}
         static Process Pin(string name){Wait(name);var f=File.ReadAllText(F(name)).Split(':');var p=Process.GetProcessById(int.Parse(f[0]));var h=p.Handle;
             Require(Born(p)==long.Parse(f[1]),"birth mismatch "+name);return p;}
@@ -46,11 +50,28 @@ namespace ClaudeGuardNative {
                 if(mode=="child"){using(var c=Process.GetCurrentProcess())Put(role+".child",ID(c));Thread.Sleep(50000);return 0;}
                 if(mode=="member"){using(var c=Start("child "+role+" "+Quote(D)))c.WaitForExit(49000);return 0;}
                 if(mode=="owner"){Owner(role);return 0;}
+                if(mode=="wrong-build"){
+                    using(var root=Pin("Desktop.root"))Require(Observe(root)=="Unknown","different build accepted");
+                    return 0;
+                }
                 if(mode!="drive")throw new ArgumentException("unknown fixture mode");
+                string marker=@"Local\GuardReviewLease_"+new Guid(Environment.GetEnvironmentVariable("GUARD_REVIEW_NAMESPACE")).ToString("N")+"Desktop";
+                using(var hint=new EventWaitHandle(true,EventResetMode.ManualReset,marker))
+                using(var me=Process.GetCurrentProcess())
+                    Require(ParallelRun.DesktopPresentForUi() && Observe(me)=="Unknown","marker without authenticated owner accepted");
                 using(var desktop=Start("owner Desktop "+Quote(D)))using(var studio=Start("owner Studio "+Quote(D)))
                 try{
                     using(var d=Pin("Desktop.root"))using(var dc=Pin("Desktop.child"))using(var s=Pin("Studio.root"))using(var sc=Pin("Studio.child")){
                         Mark("ask");Wait("Desktop.checked");Wait("Studio.checked");
+                        using(var me=Process.GetCurrentProcess()){
+                            Require(Observe(d,dc)=="Desktop" && Observe(s,sc)=="Studio","single-role observation");
+                            Require(Observe(d,s,dc,sc)=="Desktop","mixed guarded roles not recognized");
+                            Require(Observe(d,me)=="Unknown","unowned process accepted");
+                            Require(ParallelRun.ObserveSessionsForUi(new[]{d.Id},new[]{Born(d)-10000000L})=="Unknown","stale identity accepted");
+                        }
+                        var wrongInfo=new ProcessStartInfo(Path.Combine(Path.GetDirectoryName(Exe),"ClaudeGuardNative.exe"),
+                            "wrong-build Desktop "+Quote(D)){UseShellExecute=false,CreateNoWindow=true};
+                        using(var wrong=Process.Start(wrongInfo))Require(wrong.WaitForExit(8000)&&wrong.ExitCode==0,"wrong-build observer");
                         if(role=="crash"){studio.Kill();Require(studio.WaitForExit(5000),"owner did not exit");}
                         else{Mark("Studio.stop");Wait("Studio.confirmed");}
                         Require(s.WaitForExit(5000)&&sc.WaitForExit(5000),"Studio root or grandchild still alive");

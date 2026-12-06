@@ -35,6 +35,56 @@ namespace ClaudeGuardNative {
         public static bool ConfirmStudioMember(int id,long birth){
             using(var reader=new ParallelRun())return reader.PeerOwns(id,birth);
         }
+        public static bool DesktopPresentForUi(){try{return Active("Desktop");}catch(UnauthorizedAccessException){return true;}}
+
+        const int MaxObservedProcesses = 512;
+        const int BuildStampBytes = 32;
+        static byte[] ObserverBuildStamp() {
+            using (var stream = typeof(ParallelRun).Assembly.GetManifestResourceStream("GuardConsentBuild")) {
+                if (stream == null || stream.Length != BuildStampBytes) throw new IOException("Missing Guard build identity.");
+                using (var bytes = new BinaryReader(stream)) return bytes.ReadBytes(BuildStampBytes);
+            }
+        }
+
+        // A marker can trigger a check. Only the authenticated same-build owners can attest membership.
+        public static string ObserveSessionsForUi(int[] ids, long[] births) {
+            if (ids == null || births == null || ids.Length == 0 || ids.Length != births.Length ||
+                ids.Length > MaxObservedProcesses) return "Unknown";
+            byte[] rows = new byte[ids.Length * 12];
+            for (int i = 0; i < ids.Length; ++i) {
+                if (ids[i] <= 0 || births[i] <= 0) return "Unknown";
+                Buffer.BlockCopy(BitConverter.GetBytes(ids[i]), 0, rows, i * 12, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(births[i]), 0, rows, i * 12 + 4, 8);
+            }
+            try {
+                using (var reader = new ParallelRun()) {
+                    byte[] desktop = reader.ObserveRole("Desktop", rows);
+                    byte[] studio = reader.ObserveRole("Studio", rows);
+                    bool anyDesktop = false;
+                    for (int i = 0; i < ids.Length; ++i) {
+                        if (desktop[i] + studio[i] != 1) return "Unknown";
+                        anyDesktop |= desktop[i] == 1;
+                    }
+                    return anyDesktop ? "Desktop" : "Studio";
+                }
+            } catch (IOException) {} catch (UnauthorizedAccessException) {} catch (ArgumentException) {}
+              catch (InvalidOperationException) {} catch (System.ComponentModel.Win32Exception) {} catch (TimeoutException) {}
+            return "Unknown";
+        }
+
+        byte[] ObserveRole(string target, byte[] rows) {
+            int count = rows.Length / 12;
+            byte[] members = new byte[count];
+            if (!Active(target)) return members;
+            byte[] stamp = ObserverBuildStamp();
+            byte[] result = Query(target, -1, count, 1 + BuildStampBytes + count, rows);
+            if (result[0] != (target == "Desktop" ? 1 : 2)) throw new IOException("Guard owner role mismatch.");
+            for (int i = 0; i < stamp.Length; ++i)
+                if (result[i + 1] != stamp[i]) throw new IOException("Guard owner build mismatch.");
+            Buffer.BlockCopy(result, 1 + BuildStampBytes, members, 0, count);
+            for (int i = 0; i < count; ++i) if (members[i] > 1) throw new IOException("Invalid Guard membership.");
+            return members;
+        }
         public ParallelRun(string role) {
             if(role!="Desktop" && role!="Studio")throw new ArgumentException("Unknown Guard role.");
             this.role=role; other=role=="Desktop"?"Studio":"Desktop";
@@ -88,12 +138,17 @@ namespace ClaudeGuardNative {
             byte answer=Query(id,created,1)[0]; if(answer>1)throw new IOException("Invalid Guard peer membership response.");return answer==1;
         }
         byte[] Query(int id,long created,int length) {
-            using(var c=new NamedPipeClientStream(".",Broker+other,PipeDirection.InOut,PipeOptions.Asynchronous,TokenImpersonationLevel.Identification)) {
+            return Query(other, id, created, length, null);
+        }
+        byte[] Query(string target,int id,long created,int length,byte[] rows) {
+            using(var c=new NamedPipeClientStream(".",Broker+target,PipeDirection.InOut,PipeOptions.Asynchronous,TokenImpersonationLevel.Identification)) {
                 c.Connect(1200); uint pid;
                 if(!GetNamedPipeServerProcessId(c.SafePipeHandle,out pid))throw new IOException("Cannot verify Guard peer.");
                 using(var peer=VerifiedPeer(pid)){
                     byte[] req=new byte[12];Array.Copy(BitConverter.GetBytes(id),req,4);Array.Copy(BitConverter.GetBytes(created),0,req,4,8);
-                    Transfer(c,req,true);byte[] a=new byte[length];Transfer(c,a,false);
+                    Transfer(c,req,true);
+                    if(rows!=null)Transfer(c,rows,true);
+                    byte[] a=new byte[length];Transfer(c,a,false);
                     if(peer.HasExited)throw new IOException("Guard peer cannot verify ownership.");
                     return a;
                 }
@@ -139,6 +194,20 @@ namespace ClaudeGuardNative {
                                 int process=BitConverter.ToInt32(req,0);long created=BitConverter.ToInt64(req,4);
                                 if(process==0&&created==0){ string f;lock(gate){f=policy;} if(f==null)throw new IOException("Peer policy not ready.");
                                     Transfer(s,System.Text.Encoding.ASCII.GetBytes(f),true);
+                                }else if(process == -1 && created > 0 && created <= MaxObservedProcesses) {
+                                    int count = (int)created;
+                                    byte[] rows = new byte[count * 12];
+                                    Transfer(s, rows, false);
+                                    byte[] result = new byte[1 + BuildStampBytes + count];
+                                    result[0] = role == "Desktop" ? (byte)1 : (byte)2;
+                                    Buffer.BlockCopy(ObserverBuildStamp(), 0, result, 1, BuildStampBytes);
+                                    lock(gate) {
+                                        if(job == null || closed) throw new IOException("Guard owner is unavailable.");
+                                        for(int i = 0; i < count; ++i)
+                                            result[1 + BuildStampBytes + i] = job.ContainsObserved(BitConverter.ToInt32(rows,i*12),
+                                                BitConverter.ToInt64(rows,i*12+4)) ? (byte)1 : (byte)0;
+                                    }
+                                    Transfer(s, result, true);
                                 }else{
                                     bool owns=Mine(process,created);Transfer(s,new byte[]{owns?(byte)1:(byte)0},true);
                                 }

@@ -61,6 +61,7 @@ namespace ClaudeGuardNative
         public bool DesktopAutoStart;
         public int RunningClaudeCount;
         public bool VerifiedStudioOnly;
+        public bool VerifiedDesktopSession;
         public bool SessionMonitored;
         public bool AdoptedSession;
 
@@ -488,6 +489,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 RefreshTaskState = ReadOptionalProperty<string>(result, "RefreshTaskState", "Not checked"),
                 DesktopAutoStart = ReadOptionalProperty<bool>(result, "DesktopAutoStart", false),
                 VerifiedStudioOnly = ReadOptionalProperty<bool>(result,"VerifiedStudioOnly",false),
+                VerifiedDesktopSession = ReadOptionalProperty<bool>(result,"VerifiedDesktopSession",false),
                 RunningClaudeCount = ReadOptionalProperty<int>(result, "RunningClaudeCount", 0),
                 SessionMonitored = ReadOptionalProperty<bool>(result, "SessionMonitored", false),
                 AdoptedSession = ReadOptionalProperty<bool>(result, "AdoptedSession", false)

@@ -771,7 +771,31 @@ try {
     Assert-Case ($headline.Text -ceq 'Windows could not start the guarded application' -and $subtitle.Text -like '*Access is denied*' -and -not $desktopButton.IsEnabled) 'An OS launch rejection shows its real reason rather than claiming the VPN is down.'
     $launchFailure.GuardReason = 'capacity'
     $null = $update.Invoke($overview,[object[]]@($launchFailure,$null,$null,$true,$null,$null))
-    Assert-Case ($headline.Text -like '*Guard slot is occupied*') 'A capacity rejection is not mislabeled as a routing failure.'
+    $adapterStatus = $pageType.GetField('valAdapterMain', $instanceNonPublic).GetValue($overview)
+    Assert-Case ($headline.Text -ceq 'Guard could not start another session' -and $adapterStatus.Text -ceq 'Unchecked' -and
+        -not $desktopButton.IsEnabled) 'A capacity rejection keeps the untested VPN route unchecked and prevents Desktop launch.'
+
+    $observed = $makeResult.Invoke($null, [object[]]@('Desktop is owned by a verified Guard session.'))
+    $observed.Ok = $true
+    $observed.RunningClaudeCount = 13
+    $observed.DesktopReady = $true
+    $observed.VerifiedDesktopSession = $true
+    $observed.Route = 'VPN route verified'
+    $observed.Firewall = 'Effective blocks verified'
+    $observed.ExitStatus = 'Verified'
+    $observed.TimeZoneStatus = 'Matched'
+    $null = $update.Invoke($overview, [object[]]@($observed,$null,$null,$true,$null,$null))
+    $alertStrip = $pageType.GetField('alertStrip', $instanceNonPublic).GetValue($overview)
+    Assert-Case ($headline.Text -ceq 'Claude Desktop is guarded by another Guard instance' -and -not $desktopButton.IsEnabled -and
+        $alertStrip.Visibility.ToString() -ceq 'Collapsed') 'An authenticated existing Desktop is shown as guarded without a duplicate-launch or stop warning.'
+    $observed.VerifiedDesktopSession = $false
+    $null = $update.Invoke($overview, [object[]]@($observed,$null,$null,$true,$null,$null))
+    Assert-Case ($headline.Text -like '*monitoring unverified*') 'An unowned running process never receives the verified Desktop status.'
+    $observed.VerifiedDesktopSession = $true
+    $observed.Ok = $false
+    $observed.ExitStatus = 'Probe failed'
+    $null = $update.Invoke($overview, [object[]]@($observed,$null,$null,$true,$null,$null))
+    Assert-Case ($headline.Text -like '*public exit probe failed*') 'Verified ownership never hides an independent exit verification failure.'
 
     $identityFailure = $makeResult.Invoke($null, [object[]]@('Windows could not verify the path of a running Claude process.'))
     $identityFailure.ProcessIdentityFailure = $true

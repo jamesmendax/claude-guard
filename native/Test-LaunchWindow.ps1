@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 # Exercise the production transitions with a headless window and a worker that never launches a process.
 $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ui\GuardMainWindow.cs'))
-$methods = foreach ($name in 'StartGuardedDesktopLaunch','MonitoringUpdated','ActionCompleted','DescribeGuardFailure') {
+$methods = foreach ($name in 'StartGuardedDesktopLaunch','MonitoringUpdated','ActionCompleted','DescribeGuardFailure','CheckCurrentSession') {
     $match = [regex]::Match($source, "(?ms)^        (?:private void|internal static string) $name\([^\r\n]*\)\s*?^        \{.*?^        \}")
     if (-not $match.Success) { throw "Missing window method $name." }
     $match.Value
@@ -12,13 +12,19 @@ using System;
 using Forms = System.Windows.Forms;
 public class LaunchWindowFixture {
     internal class GuardResult {
-        public bool Ready, Ok, SessionMonitored, AdoptedSession, DesktopAutoStart, VerifiedStudioOnly;
+        public bool Ready, Ok, SessionMonitored, AdoptedSession, DesktopAutoStart, VerifiedStudioOnly, VerifiedDesktopSession;
         public int RunningClaudeCount, ExitProbeAttempts;
         public string ExitStatus, ExitAttemptHistory, ShutdownStatus, GuardReason;
         public string RefreshTaskState, VpnName, ExitMaskedIp, ExitCountry, Message, Claude;
     }
     class UiStrings { public static bool AutoMinimizeToTray; public static string T(string en, string zh) {return en;} }
     class GuardEngine { public const string VersionText = "fixture"; }
+    class ExitPolicyStore { public const string DefaultPath = "fixture-exit-policy"; }
+    class ParallelRun {
+        public static bool DesktopPresent, StudioPresent;
+        public static bool DesktopPresentForUi() { return DesktopPresent; }
+        public static bool StudioPresentForUi() { return StudioPresent; }
+    }
     class Tray {
         public int Warnings;
         public void ShowBalloonTip(int ms, string title, string body, Forms.ToolTipIcon icon) {
@@ -30,6 +36,10 @@ public class LaunchWindowFixture {
     string activeMode, sessionZone;
     GuardResult lastResult = new GuardResult {Ready = true};
     int starts;
+    int observedCount;
+    bool peerHintPresent;
+    string observedClients, attemptedClients, attemptedPolicyFiles;
+    DateTime lastIdleCheckUtc, lastAdoptionAttemptUtc;
     void StartAction(string mode) { starts++; activeMode = mode; }
     void Hide() { IsVisible = false; }
     void RestoreWindow() { IsVisible = true; }
@@ -37,10 +47,28 @@ public class LaunchWindowFixture {
     void SyncVisualState() {}
     void RecordCheckCompletion(string mode, GuardResult result, DateTime utc) {}
     void TriggerStatusCheck() {}
-    void ReadClientProcessSignature(out int count) { count = 0; }
+    string ReadClientProcessSignature(out int count) { count = observedCount; return count.ToString(); }
+    string ReadFileSignature(string path) { return "fixture"; }
     bool CanLaunchDesktop(GuardResult result, string zone) { return result != null && result.Ready; }
     /* PRODUCTION TRANSITIONS */
     static void Check(bool value, string reason) { if(!value) throw new Exception(reason); }
+    public static void CheckPeerRouting() {
+        var window = new LaunchWindowFixture {observedCount = 2};
+        ParallelRun.DesktopPresent = true;
+        window.CheckCurrentSession(false);
+        Check(window.activeMode == "Status", "A peer marker must trigger a read-only ownership check first.");
+        window.activeMode = null;
+        window.lastResult = new GuardResult {VerifiedDesktopSession = true};
+        window.CheckCurrentSession(false);
+        Check(window.activeMode == null, "A verified Desktop must not be adopted a second time.");
+        window.CheckCurrentSession(true);
+        Check(window.activeMode == "Status", "Re-check must observe the existing guard.");
+        window.activeMode = null;
+        window.lastResult = new GuardResult();
+        window.CheckCurrentSession(false);
+        Check(window.activeMode == "Adopt", "An unproven peer must not disable ordinary adoption.");
+        ParallelRun.DesktopPresent = false;
+    }
     public static void Run(bool minimize, bool initiallyVisible) {
         UiStrings.AutoMinimizeToTray = minimize;
         var window = new LaunchWindowFixture {IsVisible = initiallyVisible};
@@ -76,6 +104,8 @@ public class LaunchWindowFixture {
 '@
 $fixture = $fixture.Replace('/* PRODUCTION TRANSITIONS */', ($methods -join [Environment]::NewLine))
 Add-Type -TypeDefinition $fixture -ReferencedAssemblies System.Windows.Forms -IgnoreWarnings -WarningAction SilentlyContinue
+[LaunchWindowFixture]::CheckPeerRouting()
+'PASS existing Desktop ownership selects observation and preserves adoption for unverified clients'
 foreach ($minimize in $true,$false) {
     foreach ($initiallyVisible in $true,$false) {
         [LaunchWindowFixture]::Run($minimize,$initiallyVisible)

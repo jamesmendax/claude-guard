@@ -481,6 +481,7 @@ namespace ClaudeGuardNative
             bool idle = currentActiveMode == null;
             GuardResult r = currentResult;
             bool monitored = r != null && r.SessionMonitored;
+            bool verifiedObserver = GuardMainWindow.HasHealthyDesktopObserverResult(r);
             subtitle.TextWrapping = r != null && (r.TimeZoneStatus == "Mismatch" || r.ProcessIdentityFailure)
                 ? TextWrapping.Wrap : TextWrapping.NoWrap;
 
@@ -641,7 +642,15 @@ namespace ClaudeGuardNative
                         ? UiStrings.T("Closure unconfirmed", "关闭未确认")
                         : UiStrings.T("Not launched", "未启动"));
                 }
-                else if (claudeRunning)
+                else if (verifiedObserver)
+                {
+                    headline.Text = UiStrings.T("Claude Desktop is guarded by another Guard instance", "后台 Guard 正在守护 Claude Desktop");
+                    subtitle.Text = exitDisabled
+                        ? UiStrings.T("This window verified the running session, VPN route and firewall. Public exit verification is disabled.", "本窗口已核实会话归属、VPN 路由和防火墙。公网出口核验已关闭。")
+                        : UiStrings.T("This window verified the running session, VPN route, firewall and public exit.", "本窗口已核实会话归属、VPN 路由、防火墙和公网出口。");
+                    SetChip(NodeTone.Ok, UiStrings.T("Guarding", "守卫运行中"));
+                }
+                else if (claudeRunning && !r.VerifiedDesktopSession)
                 {
                     headline.Text = UiStrings.T("Claude is running with monitoring unverified", "Claude 正在运行，守卫监控尚未核验");
                     subtitle.Text = String.IsNullOrWhiteSpace(r.Message)
@@ -763,7 +772,7 @@ namespace ClaudeGuardNative
             }
 
             // --- 4-Node Connected-Rail Conduit Schematic ---
-            NodeTone n0Tone = clientFound ? (claudeRunning && !monitored ? NodeTone.Warn : NodeTone.Ok) : NodeTone.Idle;
+            NodeTone n0Tone = clientFound ? (claudeRunning && !monitored && !r.VerifiedDesktopSession ? NodeTone.Warn : NodeTone.Ok) : NodeTone.Idle;
             string n0Sub = claudeRunning
                 ? UiStrings.T("Running (" + (runningCount > 0 ? runningCount.ToString() : "1") + ")", "运行中 (" + (runningCount > 0 ? runningCount.ToString() : "1") + ")")
                 : (desktopFound
@@ -984,7 +993,7 @@ namespace ClaudeGuardNative
                     UiStrings.T("Open Desktop hygiene", "前往桌面卫生"),
                     delegate { if (NavigateToTabRequested != null) NavigateToTabRequested(2); });
             }
-            else if (!r.Ready && (clientFound || !routeOk) && !String.IsNullOrWhiteSpace(r.Message))
+            else if (!verifiedObserver && !r.Ready && (clientFound || !routeOk) && !String.IsNullOrWhiteSpace(r.Message))
             {
                 ShowAlert(
                     !routeOk,
