@@ -47,6 +47,7 @@ function Invoke-GuardExitCheck {
 }
 
 $answer = New-GuardResult 'Fixture monitor failure'
+$answer.Ok = $false
 try {
     $null = Confirm-GuardSessionExit @{ Enabled = $true } '192.0.2.10' 'fixture'
     throw 'Expected the fixture policy to reject the exit.'
