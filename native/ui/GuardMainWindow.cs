@@ -730,7 +730,7 @@ namespace ClaudeGuardNative
                         monitored
                             ? UiStrings.T("Claude Guard Protection Triggered", "Claude Guard 已触发熔断保护")
                             : UiStrings.T("Could not start guarded Claude", "未能启动受保护的 Claude"),
-                        result == null ? UiStrings.T("Guard session ended.", "守卫会话已中断。") : result.Message,
+                        DescribeGuardFailure(result),
                         Forms.ToolTipIcon.Warning);
                 }
                 else if (!IsVisible)
@@ -746,6 +746,26 @@ namespace ClaudeGuardNative
                     (result.RunningClaudeCount == 0 || result.VerifiedStudioOnly))
                     StartGuardedDesktopLaunch();
             }
+        }
+
+        internal static string DescribeGuardFailure(GuardResult result)
+        {
+            if (result == null)
+                return UiStrings.T("Guard session ended.", "守卫会话已中断。");
+            if (result.ExitStatus != "Probe failed" || result.ExitProbeAttempts < 1 || String.IsNullOrEmpty(result.ExitAttemptHistory))
+                return result.Message;
+            string[] attempts = result.ExitAttemptHistory.Split(',');
+            if (attempts.Length != result.ExitProbeAttempts || Array.Exists(attempts, attempt => attempt != "TLS.Timeout"))
+                return result.Message;
+
+            string reason = UiStrings.T(
+                "The secure connection to the exit-check site timed out. Guard could not verify the exit IP after " + attempts.Length + (attempts.Length == 1 ? " attempt." : " attempts."),
+                "与出口检查网站建立安全连接超时，共尝试 " + attempts.Length + " 次。Guard 未能核实出口 IP。");
+            if (result.ShutdownStatus == "Confirmed")
+                return reason + UiStrings.T(" Windows confirmed that the guarded processes exited.", "Windows 已确认受守护的进程全部退出。");
+            if (result.ShutdownStatus == "Unconfirmed")
+                return reason + UiStrings.T(" Guard requested shutdown. Windows has not confirmed that every process exited.", "Guard 已请求关闭 Claude，Windows 尚未确认所有进程都已退出。");
+            return reason;
         }
 
         private void SyncVisualState()

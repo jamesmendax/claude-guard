@@ -2,8 +2,8 @@
 $ErrorActionPreference = 'Stop'
 # Exercise the production transitions with a headless window and a worker that never launches a process.
 $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ui\GuardMainWindow.cs'))
-$methods = foreach ($name in 'StartGuardedDesktopLaunch','MonitoringUpdated','ActionCompleted') {
-    $match = [regex]::Match($source, "(?ms)^        private void $name\([^\r\n]*\)\s*?^        \{.*?^        \}")
+$methods = foreach ($name in 'StartGuardedDesktopLaunch','MonitoringUpdated','ActionCompleted','DescribeGuardFailure') {
+    $match = [regex]::Match($source, "(?ms)^        (?:private void|internal static string) $name\([^\r\n]*\)\s*?^        \{.*?^        \}")
     if (-not $match.Success) { throw "Missing window method $name." }
     $match.Value
 }
@@ -11,9 +11,10 @@ $fixture = @'
 using System;
 using Forms = System.Windows.Forms;
 public class LaunchWindowFixture {
-    class GuardResult {
+    internal class GuardResult {
         public bool Ready, Ok, SessionMonitored, AdoptedSession, DesktopAutoStart, VerifiedStudioOnly;
-        public int RunningClaudeCount;
+        public int RunningClaudeCount, ExitProbeAttempts;
+        public string ExitStatus, ExitAttemptHistory, ShutdownStatus;
         public string RefreshTaskState, VpnName, ExitMaskedIp, ExitCountry, Message, Claude;
     }
     class UiStrings { public static bool AutoMinimizeToTray; public static string T(string en, string zh) {return en;} }
@@ -59,6 +60,12 @@ public class LaunchWindowFixture {
         window.Hide();
         window.ActionCompleted("Launch", new GuardResult {Ok = false, Message = "fixture"}, DateTime.UtcNow);
         Check(window.IsVisible && window.tray.Warnings == 1, "A failed launch must restore the window and warn.");
+        var failure = new GuardResult {ExitStatus="Probe failed", ExitProbeAttempts=3, ExitAttemptHistory="TLS.Timeout,TLS.Timeout,TLS.Timeout", ShutdownStatus="Unconfirmed", Message="original failure"};
+        Check(DescribeGuardFailure(failure).Contains("has not confirmed"), "The warning must preserve unconfirmed closure.");
+        failure.ShutdownStatus = "Confirmed";
+        Check(DescribeGuardFailure(failure).Contains("Windows confirmed"), "The warning must distinguish confirmed closure.");
+        failure.ExitAttemptHistory = "TLS.Timeout,TLS.Timeout,Policy.Mismatch";
+        Check(DescribeGuardFailure(failure) == failure.Message, "A mixed history must keep the original failure.");
         window.lastResult = new GuardResult {Ready = false};
         window.StartGuardedDesktopLaunch();
         Check(window.starts == 1, "A blocked launch started.");

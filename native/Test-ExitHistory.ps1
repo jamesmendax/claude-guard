@@ -32,6 +32,7 @@ $functions = $ast.FindAll({
 . ([scriptblock]::Create(($functions.Extent.Text -join [Environment]::NewLine)))
 
 $history = 'DNS.Timeout,TCP.Reset,TLS.Transport,TLS.Authentication,Policy.Rejected'
+$timing = '0/0:6000/-1/-1/-1/-1/6000,1/2:4/5/-1/-1/-1/9,2/2:5/15/5980/-1/5980/6000,1/2:5/8/20/-1/5987/33,2/2:5/8/20/10/5987/43'
 function Invoke-GuardExitCheck {
     [pscustomobject]@{
         PolicyAllowed = $false
@@ -40,11 +41,12 @@ function Invoke-GuardExitCheck {
         FailureStage = 'Policy'
         Attempts = 5
         AttemptHistory = $history
+        AttemptTiming = $timing
         CheckedUtc = '2026-12-06T14:14:02.0000000Z'
     }
 }
 
-$answer = New-GuardResult
+$answer = New-GuardResult 'Fixture monitor failure'
 try {
     $null = Confirm-GuardSessionExit @{ Enabled = $true } '192.0.2.10' 'fixture'
     throw 'Expected the fixture policy to reject the exit.'
@@ -59,7 +61,7 @@ function Format-FixtureEvent($Answer) {
 }
 
 $eventLine = Format-FixtureEvent $answer
-if (-not $eventLine.Contains("exitStage=Policy exitAttempts=5 exitHistory=$history") -or
+if (-not $eventLine.Contains("exitStage=Policy exitAttempts=5 exitHistory=$history exitTiming=$timing") -or
     $eventLine.Contains('192.0.2.42')) {
     throw 'The diagnostic event did not preserve the complete allowlisted history from the wrapped probe failure.'
 }
@@ -78,9 +80,28 @@ foreach ($invalid in @(
     }
 }
 
+$answer.ExitAttemptHistory = $history
+foreach ($invalid in @(
+    "$timing,0/0:6000/-1/-1/-1/-1/6000"
+    '1/1:1/2/3/4/6000/1000000'
+    '1/1:1/2/3/4/6000/192.0.2.42'
+    "1/1:1/2/3/4/6000/6007$([Environment]::NewLine)"
+)) {
+    $answer.ExitAttemptTiming = $invalid
+    $eventLine = Format-FixtureEvent $answer
+    if ($eventLine.Contains('exitTiming=') -or -not $eventLine.Contains("exitHistory=$history")) {
+        throw 'An invalid timing was logged or removed the existing attempt history.'
+    }
+}
+
+$answer.ExitAttemptTiming = $timing
+$answer.Ok = $true
+if ((Format-FixtureEvent $answer).Contains('exitTiming=')) { throw 'A successful check logged detailed attempt timings.' }
+$answer.Ok = $false
 $answer.PSObject.Properties.Remove('ExitAttemptHistory')
+$answer.PSObject.Properties.Remove('ExitAttemptTiming')
 $eventLine = Format-FixtureEvent $answer
-if ($eventLine.Contains('exitHistory=') -or -not $eventLine.Contains('exitAttempts=5')) {
+if ($eventLine.Contains('exitHistory=') -or $eventLine.Contains('exitTiming=') -or -not $eventLine.Contains('exitAttempts=5')) {
     throw 'The formatter changed existing diagnostic fields when history was absent.'
 }
 

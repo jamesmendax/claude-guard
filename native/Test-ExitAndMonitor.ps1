@@ -157,6 +157,7 @@ $retryPolicy.AllowedCountries = @('US')
 $retryPolicy.TransientFailureTolerance = 3
 
 $attemptList = [Collections.Generic.List[int]]::new()
+$timings = @('1/2:5/6000/-1/-1/-1/6005', '2/2:5/15/5980/-1/5980/6000', '1/2:4/8/20/30/5988/62')
 $jitterProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
     param([int]$attempt)
     $attemptList.Add($attempt)
@@ -165,14 +166,17 @@ $jitterProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
         $r.Ok = $false; $r.TransientFailure = $true; $r.Message = 'Simulated HY2 packet drop'
         $r.FailureStage = @('TCP', 'TLS')[$attempt - 1]
         $r.FailureReason = @('Timeout', 'Reset')[$attempt - 1]
-        return $r
+    } else {
+        $r = [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', "ip=203.0.113.10`nloc=US`ncolo=SJC`n", 60)
     }
-    return [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', "ip=203.0.113.10`nloc=US`ncolo=SJC`n", 60)
+    $r.AttemptTiming = $timings[$attempt - 1]
+    return $r
 }
 $jitterOk = [ClaudeGuardNative.ExitProbe]::CheckWithProbe($retryPolicy, $true, 0, $jitterProbe)
 Assert-Case ($jitterOk.Ok -and $jitterOk.PolicyAllowed -and $attemptList.Count -eq 3 -and
     $jitterOk.Attempts -eq 3 -and $jitterOk.FailureStage -ceq '') 'Recovered packet loss records three attempts and no final failure stage.'
 Assert-Case ($jitterOk.AttemptHistory -ceq 'TCP.Timeout,TLS.Reset,Policy.Verified') 'A recovered probe retains each transport failure in order.'
+Assert-Case ($jitterOk.AttemptTiming -ceq ($timings -join ',')) 'The result retains each attempt timing in retry order.'
 
 $allFailCount = 0
 $allFailProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
@@ -234,13 +238,29 @@ $second = [Net.IPAddress]::Parse('192.0.2.12')
 $third = [Net.IPAddress]::Parse('192.0.2.13')
 $v6 = [Net.IPAddress]::Parse('2001:db8::1')
 $answers = [Net.IPAddress[]]@($v6, $first, $first, $second)
-Assert-Case ($choose.Invoke($null, [object[]]@($answers, $tried)).Equals($first)) 'A fresh probe uses the first IPv4 address in the current answer.'
-Assert-Case ($choose.Invoke($null, [object[]]@($answers, $tried)).Equals($second)) 'A retry selects an untried IPv4 address when DNS repeats the same answer.'
+$chooseArgs = [object[]]@($answers, $tried, 0, 0)
+Assert-Case ($choose.Invoke($null, $chooseArgs).Equals($first) -and $chooseArgs[2] -eq 1 -and $chooseArgs[3] -eq 2) 'A fresh probe selects the first distinct IPv4 destination and records its ordinal and count.'
+Assert-Case ($choose.Invoke($null, $chooseArgs).Equals($second) -and $chooseArgs[2] -eq 2 -and $chooseArgs[3] -eq 2) 'A retry selects an untried IPv4 address when DNS repeats the same answer.'
 $reordered = [Net.IPAddress[]]@($second, $third, $first)
-Assert-Case ($choose.Invoke($null, [object[]]@($reordered, $tried)).Equals($third)) 'A changed DNS answer contributes a new address without repeating an earlier attempt.'
+$chooseArgs = [object[]]@($reordered, $tried, 0, 0)
+Assert-Case ($choose.Invoke($null, $chooseArgs).Equals($third) -and $chooseArgs[2] -eq 2 -and $chooseArgs[3] -eq 3) 'A changed DNS answer contributes a new address without repeating an earlier attempt.'
 $single = [Net.IPAddress[]]@($second)
-Assert-Case ($choose.Invoke($null, [object[]]@($single, $tried)).Equals($second)) 'After exhaustion a retry can use the only address in the current answer.'
-Assert-Throws { $choose.Invoke($null, [object[]]@([Net.IPAddress[]]@($v6), $tried)) } 'No IPv4 address'
+$chooseArgs = [object[]]@($single, $tried, 0, 0)
+Assert-Case ($choose.Invoke($null, $chooseArgs).Equals($second) -and $chooseArgs[2] -eq 1 -and $chooseArgs[3] -eq 1) 'After exhaustion a retry can use the only address in the current answer.'
+Assert-Throws { $choose.Invoke($null, [object[]]@([Net.IPAddress[]]@($v6), $tried, 0, 0)) } 'No IPv4 address'
+
+$timingType = [ClaudeGuardNative.ExitProbe].GetNestedType('ProbeTiming', [Reflection.BindingFlags]::NonPublic)
+$timing = [Activator]::CreateInstance($timingType, $true)
+$timingMethods = [Reflection.BindingFlags]'Instance,NonPublic'
+$enter = $timingType.GetMethod('Enter', $timingMethods)
+$finish = $timingType.GetMethod('Finish', $timingMethods)
+$timingType.GetField('Ordinal', $timingMethods).SetValue($timing, 2)
+$timingType.GetField('Count', $timingMethods).SetValue($timing, 3)
+$timingType.GetField('TlsTimeout', $timingMethods).SetValue($timing, 5947)
+$null = $enter.Invoke($timing, [object[]]@('DNS', 7L))
+$null = $enter.Invoke($timing, [object[]]@('TCP', 13L))
+$null = $enter.Invoke($timing, [object[]]@('TLS', 53L))
+Assert-Case ($finish.Invoke($timing, [object[]]@(6007L)) -ceq '2/3:6/40/5954/-1/5947/6007') 'TLS elapsed time, configured socket timeout, and whole-attempt time are distinct.'
 
 $reset = [Net.Sockets.SocketException]::new([int][Net.Sockets.SocketError]::ConnectionReset)
 $timedOut = [Net.Sockets.SocketException]::new([int][Net.Sockets.SocketError]::TimedOut)

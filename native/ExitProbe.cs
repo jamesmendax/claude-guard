@@ -49,6 +49,7 @@ namespace ClaudeGuardNative
         public string FailureStage;
         public string FailureReason = "";
         public string AttemptHistory = "";
+        public string AttemptTiming = "";
         public int Attempts;
         public string Host;
         public string Ip;
@@ -546,16 +547,20 @@ namespace ClaudeGuardNative
 
             var triedAddresses = new HashSet<IPAddress>();
             var history = new List<string>(maxAttempts);
+            var timings = new List<string>(maxAttempts);
             ExitProbeResult last = null;
             for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
                 ExitProbeResult sample = customProbe != null
                     ? customProbe(attempt)
                     : ProbeOnInterface(clean.TargetHost, timeoutMs, bindIp, interfaceIndex, interfaceId, triedAddresses);
+                if (sample != null && !String.IsNullOrEmpty(sample.AttemptTiming))
+                    timings.Add(sample.AttemptTiming);
                 last = Evaluate(sample, clean);
                 last.Attempts = attempt;
                 history.Add(DescribeAttempt(last, clean.Enabled));
                 last.AttemptHistory = String.Join(",", history.ToArray());
+                last.AttemptTiming = String.Join(",", timings.ToArray());
 
                 // Explicit policy verdict (allowed or disallowed) and non-transient failures (e.g., TLS errors)
                 // never retry: only transient network timeouts/packet loss consume jitter tolerance.
@@ -594,6 +599,42 @@ namespace ClaudeGuardNative
             return ProbeOnInterface(host, timeoutMs, localBindIpv4, 0, null, new HashSet<IPAddress>());
         }
 
+        private sealed class ProbeTiming
+        {
+            internal string Stage = "";
+            internal int Ordinal;
+            internal int Count;
+            internal int TlsTimeout = -1;
+            private long started;
+            private int dns = -1;
+            private int tcp = -1;
+            private int tls = -1;
+            private int http = -1;
+
+            internal void Enter(string stage, long elapsed)
+            {
+                int duration = Bound(elapsed - started);
+                switch (Stage)
+                {
+                    case "DNS": dns = duration; break;
+                    case "TCP": tcp = duration; break;
+                    case "TLS": tls = duration; break;
+                    case "HTTP": http = duration; break;
+                }
+                Stage = stage;
+                started = elapsed;
+            }
+
+            internal string Finish(long elapsed)
+            {
+                Enter("", elapsed);
+                return String.Format(CultureInfo.InvariantCulture, "{0}/{1}:{2}/{3}/{4}/{5}/{6}/{7}",
+                    Bound(Ordinal), Bound(Count), dns, tcp, tls, http, TlsTimeout, Bound(elapsed));
+            }
+
+            private static int Bound(long value) { return (int)Math.Min(value, 999999); }
+        }
+
         private static ExitProbeResult ProbeOnInterface(string host, int timeoutMs, IPAddress localBindIpv4,
             int interfaceIndex, string interfaceId, HashSet<IPAddress> triedAddresses)
         {
@@ -619,33 +660,33 @@ namespace ClaudeGuardNative
                 timeoutMs = 15000;
 
             var sw = Stopwatch.StartNew();
-            string failureStage = "DNS";
+            var timing = new ProbeTiming();
             bool certificateRejected = false;
             try
             {
                 if (localBindIpv4 != null)
                 {
-                    failureStage = "Bind";
+                    timing.Enter("Bind", sw.ElapsedMilliseconds);
                     FindSourceInterface(localBindIpv4, interfaceIndex, interfaceId);
                 }
-                failureStage = "DNS";
-                IPAddress remoteIp = ResolveIpv4(targetHost, timeoutMs, triedAddresses);
+                timing.Enter("DNS", sw.ElapsedMilliseconds);
+                IPAddress remoteIp = ResolveIpv4(targetHost, timeoutMs, triedAddresses, out timing.Ordinal, out timing.Count);
                 int remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
                 if (remaining < 500)
                     throw new TimeoutException("Exit probe timed out during IPv4 name resolution.");
 
-                failureStage = "TCP";
+                timing.Enter("TCP", sw.ElapsedMilliseconds);
                 using (var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
                 {
                     socket.ReceiveTimeout = remaining;
                     socket.SendTimeout = remaining;
                     if (localBindIpv4 != null && localBindIpv4.AddressFamily == AddressFamily.InterNetwork)
                     {
-                        failureStage = "Bind";
+                        timing.Enter("Bind", sw.ElapsedMilliseconds);
                         BindToInterface(socket, localBindIpv4, interfaceIndex, interfaceId);
+                        timing.Enter("TCP", sw.ElapsedMilliseconds);
                     }
 
-                    failureStage = "TCP";
                     IAsyncResult connect = socket.BeginConnect(remoteIp, 443, null, null);
                     if (!connect.AsyncWaitHandle.WaitOne(remaining, false))
                     {
@@ -654,7 +695,7 @@ namespace ClaudeGuardNative
                     }
                     socket.EndConnect(connect);
 
-                    failureStage = "TLS";
+                    timing.Enter("TLS", sw.ElapsedMilliseconds);
                     using (var network = new NetworkStream(socket, false))
                     using (var tls = new SslStream(network, false, delegate(object sender, X509Certificate certificate,
                         X509Chain chain, SslPolicyErrors errors) {
@@ -663,10 +704,11 @@ namespace ClaudeGuardNative
                         }))
                     {
                         tls.ReadTimeout = Math.Max(500, timeoutMs - (int)sw.ElapsedMilliseconds);
-                        tls.WriteTimeout = tls.ReadTimeout;
+                        timing.TlsTimeout = tls.ReadTimeout;
+                        tls.WriteTimeout = timing.TlsTimeout;
                         tls.AuthenticateAsClient(targetHost, null, SslProtocols.Tls12, true);
 
-                        failureStage = "HTTP";
+                        timing.Enter("HTTP", sw.ElapsedMilliseconds);
                         string request = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                             "Host: " + targetHost + "\r\n" +
                             "User-Agent: ClaudeGuardNative/2.0.15\r\n" +
@@ -678,10 +720,11 @@ namespace ClaudeGuardNative
 
                         string rawHttp = ReadBoundedAscii(tls, MaxResponseBytes);
                         string body = ExtractHttp200Body(rawHttp);
-                        failureStage = "Trace";
-                        sw.Stop();
+                        timing.Enter("Trace", sw.ElapsedMilliseconds);
                         ExitProbeResult result = ParseTrace(targetHost, body, (int)sw.ElapsedMilliseconds);
+                        sw.Stop();
                         result.Attempts = 1;
+                        result.AttemptTiming = timing.Finish(sw.ElapsedMilliseconds);
                         return result;
                     }
                 }
@@ -696,8 +739,9 @@ namespace ClaudeGuardNative
                     Ok = false,
                     PolicyAllowed = false,
                     TransientFailure = !authenticationFailed,
-                    FailureStage = failureStage,
+                    FailureStage = timing.Stage,
                     FailureReason = reason,
+                    AttemptTiming = timing.Finish(sw.ElapsedMilliseconds),
                     Attempts = 1,
                     Host = targetHost,
                     LatencyMs = (int)sw.ElapsedMilliseconds,
@@ -718,38 +762,51 @@ namespace ClaudeGuardNative
             throw new InvalidOperationException("Invalid IPv4 source binding; an unbound fallback is not allowed.");
         }
 
-        private static IPAddress ResolveIpv4(string host, int timeoutMs, HashSet<IPAddress> triedAddresses)
+        private static IPAddress ResolveIpv4(string host, int timeoutMs, HashSet<IPAddress> triedAddresses,
+            out int ordinal, out int count)
         {
             IPAddress literal;
             if (IPAddress.TryParse(host, out literal))
             {
                 if (literal.AddressFamily != AddressFamily.InterNetwork)
                     throw new InvalidOperationException("Only IPv4 hosts are supported for exit probing.");
+                ordinal = count = 1;
                 return literal;
             }
 
             IAsyncResult lookup = Dns.BeginGetHostAddresses(host, null, null);
             if (!lookup.AsyncWaitHandle.WaitOne(timeoutMs, false))
                 throw new TimeoutException("DNS lookup timed out for " + host + ".");
-            return SelectProbeAddress(Dns.EndGetHostAddresses(lookup), triedAddresses);
+            return SelectProbeAddress(Dns.EndGetHostAddresses(lookup), triedAddresses, out ordinal, out count);
         }
 
-        private static IPAddress SelectProbeAddress(IPAddress[] addresses, HashSet<IPAddress> triedAddresses)
+        private static IPAddress SelectProbeAddress(IPAddress[] addresses, HashSet<IPAddress> triedAddresses,
+            out int ordinal, out int count)
         {
             IPAddress first = null;
+            IPAddress selected = null;
+            var distinct = new HashSet<IPAddress>();
+            ordinal = count = 0;
             foreach (IPAddress address in addresses)
             {
-                if (address.AddressFamily != AddressFamily.InterNetwork)
+                if (address.AddressFamily != AddressFamily.InterNetwork || !distinct.Add(address))
                     continue;
+                count++;
                 if (first == null)
                     first = address;
-                if (triedAddresses.Add(address))
-                    return address;
+                if (selected == null && triedAddresses.Add(address))
+                {
+                    selected = address;
+                    ordinal = count;
+                }
             }
+            if (selected != null)
+                return selected;
             if (first == null)
                 throw new InvalidOperationException("No IPv4 address resolved for the exit probe.");
             triedAddresses.Clear();
             triedAddresses.Add(first);
+            ordinal = 1;
             return first;
         }
 

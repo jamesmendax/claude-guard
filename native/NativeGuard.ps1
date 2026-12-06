@@ -40,6 +40,7 @@ function New-GuardResult([string]$Message = 'Checking local protection.') {
         ExitFailureStage = ''
         ExitProbeAttempts = 0
         ExitAttemptHistory = ''
+        ExitAttemptTiming = ''
         ProcessIdentityFailure = $false
         GuardReason = ''
         FirewallProof = ''
@@ -130,12 +131,14 @@ function Invoke-GuardExitCheck($Policy, [bool]$AllowRetry, [string]$LocalIpv4, [
     [ClaudeGuardNative.ExitProbe]::CheckOnInterface($Policy, 6000, $AllowRetry, $LocalIpv4, [int]$vpn.ifIndex, [string]$vpn.InterfaceGuid)
 }
 
-function New-GuardExitFailure([string]$Message, [string]$Stage, [int]$Attempts = 0, [switch]$Mismatch, [string]$AttemptHistory = '') {
+function New-GuardExitFailure([string]$Message, [string]$Stage, [int]$Attempts = 0, [switch]$Mismatch,
+    [string]$AttemptHistory = '', [string]$AttemptTiming = '') {
     $failure = [InvalidOperationException]::new($Message)
     $failure.Data['ExitStatus'] = if ($Mismatch) { 'Policy mismatch' } else { 'Probe failed' }
     $failure.Data['ExitFailureStage'] = $Stage
     $failure.Data['ExitProbeAttempts'] = $Attempts
     $failure.Data['ExitAttemptHistory'] = $AttemptHistory
+    $failure.Data['ExitAttemptTiming'] = $AttemptTiming
     $failure
 }
 
@@ -146,7 +149,7 @@ function Add-GuardFailureContext([string]$Message, [Exception]$Cause) {
 }
 
 function Set-GuardFailureDetails($Answer, [Exception]$Failure) {
-    foreach ($field in @('ProxyIssue', 'ExitStatus', 'ExitFailureStage', 'ExitProbeAttempts', 'ExitAttemptHistory', 'ProcessIdentityFailure', 'ShutdownStatus',
+    foreach ($field in @('ProxyIssue', 'ExitStatus', 'ExitFailureStage', 'ExitProbeAttempts', 'ExitAttemptHistory', 'ExitAttemptTiming', 'ProcessIdentityFailure', 'ShutdownStatus',
             'TimeZoneStatus', 'WindowsTimeZone', 'ExitTimeZone', 'ExitCheckedUtc', 'GuardReason')) {
         if ($Failure.Data.Contains($field)) { $Answer.$field = $Failure.Data[$field] }
     }
@@ -740,6 +743,7 @@ function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
             $answer.ExitFailureStage = [string]$exitResult.FailureStage
             $answer.ExitProbeAttempts = [int]$exitResult.Attempts
             $answer.ExitAttemptHistory = [string]$exitResult.AttemptHistory
+            $answer.ExitAttemptTiming = [string]$exitResult.AttemptTiming
             $answer.ExitIp = [string]$exitResult.Ip
             $answer.ExitMaskedIp = [string]$exitResult.MaskedIp
             $answer.ExitCountry = [string]$exitResult.Country
@@ -1049,7 +1053,7 @@ function Confirm-GuardSessionExit($Policy, [string]$LocalIpv4, [string]$Expected
     if (-not $probe) { throw (New-GuardExitFailure 'The configured exit policy could not be verified.' 'Configuration') }
     if (-not $probe.PolicyAllowed) {
         $failure = New-GuardExitFailure ([string]$probe.Message) ([string]$probe.FailureStage) ([int]$probe.Attempts) `
-            -Mismatch:([bool]$probe.Ok) -AttemptHistory ([string]$probe.AttemptHistory)
+            -Mismatch:([bool]$probe.Ok) -AttemptHistory ([string]$probe.AttemptHistory) -AttemptTiming ([string]$probe.AttemptTiming)
         $failure.Data['ExitCheckedUtc'] = [string]$probe.CheckedUtc
         throw $failure
     }
@@ -1193,6 +1197,7 @@ function Publish-GuardMonitoring($Context, $Running, $Probe, [bool]$Adopted) {
     if ($Probe) {
         $answer.ExitProbeAttempts = [int]$Probe.Attempts
         $answer.ExitAttemptHistory = [string]$Probe.AttemptHistory
+        $answer.ExitAttemptTiming = [string]$Probe.AttemptTiming
         $answer.ExitIp = [string]$Probe.Ip
         $answer.ExitMaskedIp = [string]$Probe.MaskedIp
         $answer.ExitCountry = [string]$Probe.Country

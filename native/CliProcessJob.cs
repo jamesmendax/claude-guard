@@ -18,6 +18,8 @@ namespace ClaudeGuardNative
         private const int JobObjectExtendedLimitInformation = 9;
         private const int JobObjectAssociateCompletionPortInformation = 7;
         private const uint JobObjectMsgNewProcess = 6;
+        private const uint JobObjectMsgExitProcess = 7;
+        private const uint JobObjectMsgAbnormalExitProcess = 8;
         private const uint WaitTimeout = 258;
         private const uint KillOnJobClose = 0x2000;
         private const int JobListAttribute = 0x2000D;
@@ -28,6 +30,7 @@ namespace ClaudeGuardNative
         private readonly SafeFileHandle job;
         private readonly SafeFileHandle port;
         private readonly Dictionary<int, SafeWaitHandle> members = new Dictionary<int, SafeWaitHandle>();
+        private readonly HashSet<int> exitedProcessIds = new HashSet<int>();
         private uint admissions;
         private SafeWaitHandle primaryThread;
         private bool membershipVerified;
@@ -172,18 +175,39 @@ namespace ClaudeGuardNative
         public void StopAndConfirm(int milliseconds)
         {
             Stopwatch clock = Stopwatch.StartNew();
+            Accounting counts;
             do
             {
                 if (!TerminateJobObject(job, 1)) throw LastError("terminate the guarded CLI job");
                 if (!membershipVerified) throw new InvalidOperationException("Windows did not verify CLI job membership.");
                 ObserveMembers();
-                Accounting counts = ReadAccounting();
+                counts = ReadAccounting();
                 // Windows can decrement ActiveProcesses before a process handle signals. Delivery
                 // of NEW_PROCESS is also best effort. Require both independent forms of evidence.
                 if (counts.ActiveProcesses == 0 && counts.TotalProcesses == admissions && members.Count == 0) return;
+                if (HasCompleteExitReceipts(counts)) return;
                 Thread.Sleep(20);
             } while (clock.ElapsedMilliseconds < milliseconds);
-            throw new TimeoutException("Windows did not confirm membership and exit of every guarded CLI process.");
+            throw new TimeoutException(String.Format(
+                "Windows did not confirm exit of every guarded process (active={0}, total={1}, arrival notices={2}, distinct exit notices={3}, pending identities={4}).",
+                counts.ActiveProcesses, counts.TotalProcesses, admissions, exitedProcessIds.Count, members.Count));
+        }
+
+        private bool HasCompleteExitReceipts(Accounting counts)
+        {
+            // New-process notifications can be lost, and opening an observed process may be denied.
+            // Distinct exits on this private job's port must account for every charged process.
+            // PID reuse and duplicate packets can only reduce the number of distinct IDs.
+            if (counts.ActiveProcesses != 0 || counts.TotalProcesses == 0 || admissions > counts.TotalProcesses ||
+                exitedProcessIds.Count != counts.TotalProcesses || Root == null ||
+                !exitedProcessIds.Contains(Root.Id) || !Root.WaitForExit(0)) return false;
+            foreach (KeyValuePair<int, SafeWaitHandle> member in members)
+            {
+                // ObserveMembers has removed every signaled handle. A null entry means we could
+                // not open the process, so its own authenticated exit notification is required.
+                if (member.Value != null || !exitedProcessIds.Contains(member.Key)) return false;
+            }
+            return true;
         }
 
         private void ObserveMembers()
@@ -199,6 +223,11 @@ namespace ClaudeGuardNative
                     throw LastError("read guarded CLI process notifications");
                 }
                 if (key != new IntPtr(1)) throw new InvalidOperationException("Unexpected CLI job notification source.");
+                if (message == JobObjectMsgExitProcess || message == JobObjectMsgAbnormalExitProcess)
+                {
+                    if (data != IntPtr.Zero) exitedProcessIds.Add(data.ToInt32());
+                    continue;
+                }
                 if (message != JobObjectMsgNewProcess) continue;
                 int id = data.ToInt32();
                 checked { admissions++; }

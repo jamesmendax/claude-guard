@@ -42,6 +42,7 @@ namespace ClaudeGuardNative
         public string ExitFailureStage;
         public int ExitProbeAttempts;
         public string ExitAttemptHistory;
+        public string ExitAttemptTiming;
         public bool ProcessIdentityFailure;
         public string ShutdownStatus;
         public string GuardReason;
@@ -77,6 +78,7 @@ namespace ClaudeGuardNative
                 ExitStatus = "Not checked",
                 ExitFailureStage = "",
                 ExitAttemptHistory = "",
+                ExitAttemptTiming = "",
                 ShutdownStatus = "",
                 TimeZoneStatus = "",
                 WindowsTimeZone = "",
@@ -466,6 +468,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 ExitFailureStage = ReadOptionalProperty<string>(result, "ExitFailureStage", ""),
                 ExitProbeAttempts = ReadOptionalProperty<int>(result, "ExitProbeAttempts", 0),
                 ExitAttemptHistory = ReadOptionalProperty<string>(result, "ExitAttemptHistory", ""),
+                ExitAttemptTiming = ReadOptionalProperty<string>(result, "ExitAttemptTiming", ""),
                 ProcessIdentityFailure = ReadOptionalProperty<bool>(result, "ProcessIdentityFailure", false),
                 ShutdownStatus = ReadOptionalProperty<string>(result, "ShutdownStatus", ""),
                 TimeZoneStatus = ReadOptionalProperty<string>(result, "TimeZoneStatus", ""),

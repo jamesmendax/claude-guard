@@ -604,6 +604,7 @@ namespace ClaudeGuardNative
             bool exitDisabled = String.Equals(r.ExitStatus, "Disabled", StringComparison.OrdinalIgnoreCase);
             bool exitProbeFailed = String.Equals(r.ExitStatus, "Probe failed", StringComparison.OrdinalIgnoreCase);
             bool exitFailed = exitProbeFailed || String.Equals(r.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase);
+            string exitFailureMessage = exitFailed ? GuardMainWindow.DescribeGuardFailure(r) : null;
             bool zoneMismatch = r.TimeZoneStatus == "Mismatch";
             bool zoneUnknown = r.TimeZoneStatus == "Unknown";
             bool exitZoneKnown = !String.IsNullOrEmpty(r.ExitTimeZone);
@@ -736,8 +737,8 @@ namespace ClaudeGuardNative
                     headline.Text = exitProbeFailed
                         ? UiStrings.T("Launch blocked — public exit probe failed", "已拦截启动 — 公网出口探测失败")
                         : UiStrings.T("Launch blocked — public exit policy mismatch", "已拦截启动 — 公网出口未命中白名单");
-                    subtitle.Text = !String.IsNullOrWhiteSpace(r.Message)
-                        ? r.Message
+                    subtitle.Text = !String.IsNullOrWhiteSpace(exitFailureMessage)
+                        ? exitFailureMessage
                         : (exitProbeFailed
                             ? UiStrings.T("Guard could not verify the public IPv4 exit. Re-check once the connection recovers.", "Guard 暂时无法核验公网 IPv4 出口。连接恢复后请重新检查。")
                             : UiStrings.T("Public IPv4 exit did not match your configured allowlist.", "当前公网出口未命中你设定的独享 IPv4 或国家白名单"));
@@ -956,7 +957,7 @@ namespace ClaudeGuardNative
             {
                 ShowAlert(
                     true,
-                    UiStrings.T("Exit check failed: ", "出口核验拦截：") + r.Message,
+                    exitFailureMessage,
                     exitProbeFailed ? UiStrings.T("Re-check", "重新检查") : UiStrings.T("Open exit policy", "查看出口策略"),
                     delegate
                     {

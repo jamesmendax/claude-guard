@@ -2,6 +2,8 @@
 
 When you launch Claude Desktop from the window or the tray, Guard shows its startup status until it confirms monitoring. The automatic tray setting takes effect after that confirmation.
 
+If all secure connection attempts time out, Guard reports that the public exit could not be verified and shows whether Windows confirmed shutdown. Failed checks can record per-attempt stage timings without recording IP addresses. During shutdown, a complete set of process exit notifications from Guard's Windows job can confirm an exit even when an earlier arrival notification was missing.
+
 Version 2.0.15 retries another IPv4 address returned for the same website after a transient failure. Each attempt uses the verified VPN interface, authenticates the original hostname and checks the observed exit against the saved policy. A certificate rejection or a policy mismatch ends the check immediately.
 
 Guard can supervise a Desktop session alongside a separately managed Studio CLI session. Each session owns its Windows process group. If Windows requires administrator approval to read effective firewall rules, a short-lived reader verifies the requested application and interface coverage. Claude and the session monitor continue with ordinary user permissions.

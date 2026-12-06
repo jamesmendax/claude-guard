@@ -12,6 +12,12 @@ namespace ClaudeGuardNative
         private const string ExitAttemptPattern = "(?:Configuration|Route|Bind|DNS|TCP|TLS|HTTP|Trace|Policy)\\.(?:Timeout|Reset|Transport|Authentication|Certificate|Rejected|Invalid|Other|Verified)";
         private static readonly Regex ExitHistoryPattern = new Regex(
             "\\A" + ExitAttemptPattern + "(?:," + ExitAttemptPattern + "){0,4}\\z", RegexOptions.CultureInvariant);
+        // Each attempt is ordinal/count:DNS/TCP/TLS/HTTP/TLS socket timeout/total. All times are in ms, capped at 999999.
+        // Zero destinations means resolution did not complete; -1 means a stage or timeout was not reached.
+        // The socket timeout is per operation. It is not a deadline for the whole TLS handshake.
+        private const string ExitTimingPattern = "[0-9]{1,6}/[0-9]{1,6}:(?:-1|[0-9]{1,6})(?:/(?:-1|[0-9]{1,6})){4}/[0-9]{1,6}";
+        private static readonly Regex ExitAttemptTimingPattern = new Regex(
+            "\\A" + ExitTimingPattern + "(?:," + ExitTimingPattern + "){0,4}\\z", RegexOptions.CultureInvariant);
         private static readonly Encoding Utf8 = new UTF8Encoding(false);
         internal static readonly string LogFolder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClaudeGuardNative");
@@ -78,6 +84,9 @@ namespace ClaudeGuardNative
                 fields.Append(" exitAttempts=").Append(result.ExitProbeAttempts.ToString(CultureInfo.InvariantCulture));
             if (!String.IsNullOrEmpty(result.ExitAttemptHistory) && ExitHistoryPattern.IsMatch(result.ExitAttemptHistory))
                 fields.Append(" exitHistory=").Append(result.ExitAttemptHistory);
+            if (!result.Ok && result.ExitProbeAttempts > 0 && !String.IsNullOrEmpty(result.ExitAttemptTiming) &&
+                ExitAttemptTimingPattern.IsMatch(result.ExitAttemptTiming))
+                fields.Append(" exitTiming=").Append(result.ExitAttemptTiming);
             if (result.ProcessIdentityFailure)
                 fields.Append(" failureStage=ProcessIdentity");
             switch (result.ShutdownStatus)
