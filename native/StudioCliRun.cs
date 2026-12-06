@@ -67,11 +67,17 @@ namespace ClaudeGuardNative
             return true;
         }
 
-        internal bool TryPublish(bool ok, string shutdown, int exitCode)
+        internal bool TryPublish(bool ok, string shutdown, int exitCode){return TryPublishReason(ok,shutdown,exitCode,null);}
+        internal bool TryPublishReason(bool ok, string shutdown, int exitCode, string reason)
         {
             if (shutdown != "Confirmed" && shutdown != "NotAttempted") shutdown = "Unconfirmed";
             string json = String.Format(CultureInfo.InvariantCulture,
                 "{{\"schema\":1,\"ok\":{0},\"shutdown\":\"{1}\",\"exitCode\":{2}}}", ok ? "true" : "false", shutdown, exitCode);
+            if(!ok && shutdown=="NotAttempted"){
+                if(reason!="capacity" && reason!="policy" && reason!="ownership")reason="unavailable";
+                json=String.Format(CultureInfo.InvariantCulture,
+                    "{{\"schema\":2,\"ok\":false,\"shutdown\":\"{0}\",\"exitCode\":{1},\"reason\":\"{2}\"}}",shutdown,exitCode,reason);
+            }
             string stage = Path.Combine(directory.FullName, "outcome-" + Guid.NewGuid().ToString("N") + ".tmp");
             bool staged = false;
             try

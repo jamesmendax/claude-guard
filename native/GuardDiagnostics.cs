@@ -2,12 +2,16 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace ClaudeGuardNative
 {
     internal static class GuardDiagnostics
     {
         private const int MaxBytes = 65536;
+        private const string ExitAttemptPattern = "(?:Configuration|Route|Bind|DNS|TCP|TLS|HTTP|Trace|Policy)\\.(?:Timeout|Reset|Transport|Authentication|Certificate|Rejected|Invalid|Other|Verified)";
+        private static readonly Regex ExitHistoryPattern = new Regex(
+            "\\A" + ExitAttemptPattern + "(?:," + ExitAttemptPattern + "){0,4}\\z", RegexOptions.CultureInvariant);
         private static readonly Encoding Utf8 = new UTF8Encoding(false);
         internal static readonly string LogFolder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClaudeGuardNative");
@@ -59,6 +63,7 @@ namespace ClaudeGuardNative
             switch (result.ExitFailureStage)
             {
                 case "Configuration":
+                case "Route":
                 case "DNS":
                 case "Bind":
                 case "TCP":
@@ -71,6 +76,8 @@ namespace ClaudeGuardNative
             }
             if (result.ExitProbeAttempts > 0 || (result.ExitProbeAttempts == 0 && fields.Length > 0))
                 fields.Append(" exitAttempts=").Append(result.ExitProbeAttempts.ToString(CultureInfo.InvariantCulture));
+            if (!String.IsNullOrEmpty(result.ExitAttemptHistory) && ExitHistoryPattern.IsMatch(result.ExitAttemptHistory))
+                fields.Append(" exitHistory=").Append(result.ExitAttemptHistory);
             if (result.ProcessIdentityFailure)
                 fields.Append(" failureStage=ProcessIdentity");
             switch (result.ShutdownStatus)

@@ -34,7 +34,7 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
 }
 
 $buildDir = Join-Path $PSScriptRoot '.build'
-$consoleExe = Join-Path $buildDir 'ClaudeGuardNativeConsole-2.0.14-x64.exe'
+$consoleExe = Join-Path $buildDir 'ClaudeGuardNativeConsole-2.0.15-x64.exe'
 if (-not (Test-Path -LiteralPath $consoleExe -PathType Leaf)) {
     throw "Build Native Guard first with ./native/Build-NativeGuard.ps1 (missing $consoleExe)."
 }
@@ -163,6 +163,8 @@ $jitterProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
     if ($attempt -lt 3) {
         $r = [ClaudeGuardNative.ExitProbeResult]::new()
         $r.Ok = $false; $r.TransientFailure = $true; $r.Message = 'Simulated HY2 packet drop'
+        $r.FailureStage = @('TCP', 'TLS')[$attempt - 1]
+        $r.FailureReason = @('Timeout', 'Reset')[$attempt - 1]
         return $r
     }
     return [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', "ip=203.0.113.10`nloc=US`ncolo=SJC`n", 60)
@@ -170,6 +172,7 @@ $jitterProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
 $jitterOk = [ClaudeGuardNative.ExitProbe]::CheckWithProbe($retryPolicy, $true, 0, $jitterProbe)
 Assert-Case ($jitterOk.Ok -and $jitterOk.PolicyAllowed -and $attemptList.Count -eq 3 -and
     $jitterOk.Attempts -eq 3 -and $jitterOk.FailureStage -ceq '') 'Recovered packet loss records three attempts and no final failure stage.'
+Assert-Case ($jitterOk.AttemptHistory -ceq 'TCP.Timeout,TLS.Reset,Policy.Verified') 'A recovered probe retains each transport failure in order.'
 
 $allFailCount = 0
 $allFailProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
@@ -220,6 +223,36 @@ $tlsProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
 $tlsRes = [ClaudeGuardNative.ExitProbe]::CheckWithProbe($retryPolicy, $true, 0, $tlsProbe)
 Assert-Case (-not $tlsRes.PolicyAllowed -and $script:tlsCalls -eq 1 -and
     $tlsRes.Attempts -eq 1 -and $tlsRes.FailureStage -ceq 'TLS') 'A synthetic TLS verification error records one attempt without retrying.'
+
+# Exercise the address selection used by the network probe with local DNS fixtures.
+$probeMethods = [Reflection.BindingFlags]'Static,NonPublic'
+$choose = [ClaudeGuardNative.ExitProbe].GetMethod('SelectProbeAddress', $probeMethods)
+$classify = [ClaudeGuardNative.ExitProbe].GetMethod('ClassifyProbeError', $probeMethods)
+$tried = [Collections.Generic.HashSet[Net.IPAddress]]::new()
+$first = [Net.IPAddress]::Parse('192.0.2.11')
+$second = [Net.IPAddress]::Parse('192.0.2.12')
+$third = [Net.IPAddress]::Parse('192.0.2.13')
+$v6 = [Net.IPAddress]::Parse('2001:db8::1')
+$answers = [Net.IPAddress[]]@($v6, $first, $first, $second)
+Assert-Case ($choose.Invoke($null, [object[]]@($answers, $tried)).Equals($first)) 'A fresh probe uses the first IPv4 address in the current answer.'
+Assert-Case ($choose.Invoke($null, [object[]]@($answers, $tried)).Equals($second)) 'A retry selects an untried IPv4 address when DNS repeats the same answer.'
+$reordered = [Net.IPAddress[]]@($second, $third, $first)
+Assert-Case ($choose.Invoke($null, [object[]]@($reordered, $tried)).Equals($third)) 'A changed DNS answer contributes a new address without repeating an earlier attempt.'
+$single = [Net.IPAddress[]]@($second)
+Assert-Case ($choose.Invoke($null, [object[]]@($single, $tried)).Equals($second)) 'After exhaustion a retry can use the only address in the current answer.'
+Assert-Throws { $choose.Invoke($null, [object[]]@([Net.IPAddress[]]@($v6), $tried)) } 'No IPv4 address'
+
+$reset = [Net.Sockets.SocketException]::new([int][Net.Sockets.SocketError]::ConnectionReset)
+$timedOut = [Net.Sockets.SocketException]::new([int][Net.Sockets.SocketError]::TimedOut)
+$authError = [Security.Authentication.AuthenticationException]::new('fixture')
+foreach ($case in @(
+    @{ Error = [IO.IOException]::new('fixture', $reset); Rejected = $false; Code = 'Reset' }
+    @{ Error = [IO.IOException]::new('fixture', $timedOut); Rejected = $false; Code = 'Timeout' }
+    @{ Error = [IO.IOException]::new('fixture', $authError); Rejected = $false; Code = 'Authentication' }
+    @{ Error = [IO.IOException]::new('fixture', $reset); Rejected = $true; Code = 'Certificate' }
+)) {
+    Assert-Case ($classify.Invoke($null, [object[]]@($case.Error, $case.Rejected)) -ceq $case.Code) "The TLS exception chain preserves the $($case.Code) cause."
+}
 
 # Exercise the PowerShell result adapter and actual event formatter without writing the active log.
 $staticNonPublic = [Reflection.BindingFlags]::Static -bor [Reflection.BindingFlags]::NonPublic
@@ -711,6 +744,14 @@ try {
     $ready.ExitStatus = 'Probe failed'
     $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
     Assert-Case ($headline.Text -like '*public exit probe failed*' -and $alertButton.Content -ceq 'Re-check') 'A probe failure offers a retry in the same Overview.'
+
+    $launchFailure = $makeResult.Invoke($null, [object[]]@('Windows could not create process in job: Access is denied.'))
+    $launchFailure.GuardReason = 'unavailable'
+    $null = $update.Invoke($overview,[object[]]@($launchFailure,$null,$null,$true,$null,$null))
+    Assert-Case ($headline.Text -ceq 'Windows could not start the guarded application' -and $subtitle.Text -like '*Access is denied*' -and -not $desktopButton.IsEnabled) 'An OS launch rejection shows its real reason rather than claiming the VPN is down.'
+    $launchFailure.GuardReason = 'capacity'
+    $null = $update.Invoke($overview,[object[]]@($launchFailure,$null,$null,$true,$null,$null))
+    Assert-Case ($headline.Text -like '*Guard slot is occupied*') 'A capacity rejection is not mislabeled as a routing failure.'
 
     $identityFailure = $makeResult.Invoke($null, [object[]]@('Windows could not verify the path of a running Claude process.'))
     $identityFailure.ProcessIdentityFailure = $true

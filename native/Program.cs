@@ -5,6 +5,7 @@ using System.IO;
 using System.Management.Automation;
 using System.Management.Automation.Runspaces;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -14,8 +15,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.0.14.0")]
-[assembly: AssemblyFileVersion("2.0.14.0")]
+[assembly: AssemblyVersion("2.0.15.0")]
+[assembly: AssemblyFileVersion("2.0.15.0")]
 
 namespace ClaudeGuardNative
 {
@@ -40,8 +41,12 @@ namespace ClaudeGuardNative
         public string ExitStatus;
         public string ExitFailureStage;
         public int ExitProbeAttempts;
+        public string ExitAttemptHistory;
         public bool ProcessIdentityFailure;
         public string ShutdownStatus;
+        public string GuardReason;
+        internal string FirewallProof;
+        public int FirewallReaderProcessId;
         public string TimeZoneStatus;
         public string WindowsTimeZone;
         public string ExitTimeZone;
@@ -54,6 +59,7 @@ namespace ClaudeGuardNative
         public string RefreshTaskState;
         public bool DesktopAutoStart;
         public int RunningClaudeCount;
+        public bool VerifiedStudioOnly;
         public bool SessionMonitored;
         public bool AdoptedSession;
 
@@ -70,6 +76,7 @@ namespace ClaudeGuardNative
                 ProxyIssue = "None",
                 ExitStatus = "Not checked",
                 ExitFailureStage = "",
+                ExitAttemptHistory = "",
                 ShutdownStatus = "",
                 TimeZoneStatus = "",
                 WindowsTimeZone = "",
@@ -85,7 +92,7 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.0.14";
+        internal const string VersionText = "2.0.15";
 
         internal static ExitProbeResult CheckExit(ExitPolicy policy)
         {
@@ -189,7 +196,25 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             Action<GuardResult> onMonitoringUpdate = null, Func<bool> studioStopRequested = null)
         {
             GuardResult result = RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate, studioStopRequested);
-            if (result.CanRepair && (mode == "Launch" || mode == "LaunchCli"))
+            bool launching = mode == "Launch" || mode == "LaunchCli";
+            if (launching && NeedsFirewallApproval(result))
+            {
+                if (studioStopRequested != null && studioStopRequested())
+                {
+                    result = new GuardResult { Ok = true, ExitCode = 130, ShutdownStatus = "NotAttempted",
+                        Message = "The managed Claude Code request was cancelled before launch." };
+                }
+                else
+                {
+                    GuardResult approval = RequestFirewallVerification();
+                    result = approval.Ok
+                        ? RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate, studioStopRequested)
+                        : approval;
+                    if (!approval.Ok && studioStopRequested != null)
+                        result.ShutdownStatus = "NotAttempted";
+                }
+            }
+            else if (result.CanRepair && studioStopRequested == null && launching)
             {
                 GuardResult repair = RequestConfiguration(repair: true);
                 result = repair.Ok ? RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate, studioStopRequested) : repair;
@@ -199,11 +224,144 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             return result;
         }
 
+        internal static bool NeedsFirewallApproval(GuardResult result)
+        {
+            return result != null && result.GuardReason == "firewall-read-denied" &&
+                !result.SessionMonitored && !result.AdoptedSession &&
+                (String.IsNullOrEmpty(result.ShutdownStatus) || result.ShutdownStatus == "NotAttempted");
+        }
+
+        internal static GuardResult RequestFirewallVerification()
+        {
+            try
+            {
+                FirewallVerification.EnsureApprovedReader();
+                return new GuardResult { Ok = true };
+            }
+            catch (System.ComponentModel.Win32Exception error)
+            {
+                return GuardResult.Failure(error.NativeErrorCode == 1223
+                    ? "Windows approval for firewall verification was cancelled."
+                    : error.Message + " (Windows error " + error.NativeErrorCode + ").");
+            }
+            catch (Exception error)
+            {
+                Exception cause = error.GetBaseException();
+                if (cause == error)
+                    return GuardResult.Failure(error.Message);
+                var native = cause as System.ComponentModel.Win32Exception;
+                string detail = native == null ? cause.Message :
+                    cause.Message + " (Windows error " + native.NativeErrorCode + ").";
+                return GuardResult.Failure(error.Message + " " + detail);
+            }
+        }
+
+        internal static string ReadEffectiveFirewallProof()
+        {
+            using (var reader = new ApprovedFirewallChecks())
+            using (var hash = SHA256.Create())
+            {
+                // The diagnostic receipt exposes a fixed fingerprint of this live check.
+                // The consent reader returns the complete verified scopes to the client.
+                byte[] digest = hash.ComputeHash(Encoding.UTF8.GetBytes(reader.Read()));
+                return BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
+        internal sealed class ApprovedFirewallChecks : IDisposable
+        {
+            private readonly object gate = new object();
+            private Runspace session;
+            private volatile bool closing;
+
+            internal string Read()
+            {
+                lock (gate)
+                {
+                    if (closing) throw new ObjectDisposedException("ApprovedFirewallChecks");
+                    try
+                    {
+                        if (session == null)
+                            session = OpenWindowsChecksRunspace(WindowsModuleRoot());
+                        using (PowerShell shell = PowerShell.Create())
+                        {
+                            shell.Runspace = session;
+                            // Reuse only the Windows modules. The script rebuilds the inventory
+                            // and reads all effective rules and filters on every request.
+                            shell.AddScript(ReadResource("NativeGuard.ps1"), false).AddParameter("Mode", "VerifyFirewall");
+                            Collection<PSObject> values = Invoke(shell);
+                            if (values.Count != 1)
+                                throw new InvalidOperationException("Windows did not return one firewall verification result.");
+                            GuardResult check = ReadResult(values[0]);
+                            if (!check.Ok || String.IsNullOrEmpty(check.FirewallProof))
+                                throw new InvalidOperationException(check.Message);
+                            return check.FirewallProof;
+                        }
+                    }
+                    finally
+                    {
+                        if (closing) CloseSession();
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                closing = true;
+                // A timed-out provider call must not keep the consent helper waiting to exit.
+                if (!Monitor.TryEnter(gate)) return;
+                try { CloseSession(); }
+                finally { Monitor.Exit(gate); }
+            }
+
+            private void CloseSession()
+            {
+                if (session == null) return;
+                session.Dispose();
+                session = null;
+            }
+        }
+
+        private static string WindowsModuleRoot()
+        {
+            return Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "Modules");
+        }
+
+        private static Runspace OpenWindowsChecksRunspace(string moduleRoot)
+        {
+            string schedPath = Path.Combine(moduleRoot, "ScheduledTasks", "ScheduledTasks.psd1");
+            string[] modules = File.Exists(schedPath)
+                ? new[] { "CimCmdlets", "NetAdapter", "NetTCPIP", "NetSecurity", "Appx", "ScheduledTasks" }
+                : new[] { "CimCmdlets", "NetAdapter", "NetTCPIP", "NetSecurity", "Appx" };
+            Runspace session = RunspaceFactory.CreateRunspace(CreateSessionState(modules));
+            try
+            {
+                session.Open();
+                using (PowerShell shell = PowerShell.Create())
+                {
+                    shell.Runspace = session;
+                    shell.AddScript(ReadResource("NetworkCore.ps1"), false);
+                    Invoke(shell);
+                    shell.Commands.Clear();
+                    shell.AddScript(ReadResource("NativeSession.ps1"), false);
+                    Invoke(shell);
+                }
+                return session;
+            }
+            catch
+            {
+                session.Dispose();
+                throw;
+            }
+        }
+
         private static GuardResult RunWindowsChecks(string mode, string timeZone, string[] cliArguments,
             Action<GuardResult> onMonitoringUpdate, Func<bool> studioStopRequested)
         {
             Mutex launchLock = null;
-            bool lockAcquired = false;
+            bool lockAcquired = false, secondAcquired = false;
+            Mutex secondLock = null;
+            ParallelRun owner = null;
             try
             {
                 bool launching = mode == "Launch" || mode == "LaunchCli";
@@ -217,35 +375,32 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                     return GuardResult.Failure("Run background refresh through the installed Native Guard " + VersionText + " console.");
                 if (sessionMode || mode == "RemoveRules")
                 {
-                    launchLock = new Mutex(false, sessionMode
+                    bool studio = mode == "LaunchCli" && studioStopRequested != null;
+                    launchLock = new Mutex(false, studio ? @"Global\ClaudeGuardNativeSession-Studio" : sessionMode
                         ? @"Global\ClaudeGuardNativeSession" : @"Global\ClaudeGuardNativeFirewallSetup");
                     try { lockAcquired = launchLock.WaitOne(0); }
                     catch (AbandonedMutexException) { lockAcquired = true; }
                     if (!lockAcquired)
-                        return RejectBeforeLaunch("A guarded session or firewall setup is already running.", studioStopRequested);
+                        return RejectBeforeLaunch("The requested Guard slot or firewall writer is occupied.", studioStopRequested, "capacity");
+                    if (mode=="Launch" || studio) {
+                        owner=new ParallelRun(studio?"Studio":"Desktop");
+                    } else if(sessionMode) { // Legacy manual CLI and adoption stay exclusive.
+                        secondLock=new Mutex(false,@"Global\ClaudeGuardNativeSession-Studio");
+                        try{secondAcquired=secondLock.WaitOne(0);}catch(AbandonedMutexException){secondAcquired=true;}
+                        if(!secondAcquired)return RejectBeforeLaunch("The Studio Guard slot is occupied.",studioStopRequested,"capacity");
+                    }
                 }
 
-                string moduleRoot = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "Modules");
-                string schedPath = Path.Combine(moduleRoot, "ScheduledTasks", "ScheduledTasks.psd1");
-                string[] modules = File.Exists(schedPath)
-                    ? new[] { "CimCmdlets", "NetAdapter", "NetTCPIP", "NetSecurity", "Appx", "ScheduledTasks" }
-                    : new[] { "CimCmdlets", "NetAdapter", "NetTCPIP", "NetSecurity", "Appx" };
-
-                using (Runspace session = RunspaceFactory.CreateRunspace(CreateSessionState(modules)))
+                string moduleRoot = WindowsModuleRoot();
+                using (Runspace session = OpenWindowsChecksRunspace(moduleRoot))
                 {
-                    session.Open();
                     using (PowerShell shell = PowerShell.Create())
                     {
                         shell.Runspace = session;
-                        shell.AddScript(ReadResource("NetworkCore.ps1"), false);
-                        Invoke(shell);
-                        shell.Commands.Clear();
-                        shell.AddScript(ReadResource("NativeSession.ps1"), false);
-                        Invoke(shell);
-                        shell.Commands.Clear();
                         shell.AddScript(ReadResource("NativeGuard.ps1"), false).AddParameter("Mode", mode);
                         if (!String.IsNullOrEmpty(timeZone))
                             shell.AddParameter("TimeZoneId", timeZone);
+                        if (owner != null) shell.AddParameter("ParallelOwner", owner);
                         if (cliArguments != null)
                             shell.AddParameter("CliArguments", cliArguments);
                         if (onMonitoringUpdate != null)
@@ -266,6 +421,9 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             }
             finally
             {
+                if(owner!=null)owner.Dispose();
+                if(secondAcquired)secondLock.ReleaseMutex();
+                if(secondLock!=null)secondLock.Dispose();
                 if (lockAcquired)
                     launchLock.ReleaseMutex();
                 if (launchLock != null)
@@ -273,9 +431,10 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             }
         }
 
-        private static GuardResult RejectBeforeLaunch(string message, Func<bool> studioStopRequested)
+        private static GuardResult RejectBeforeLaunch(string message, Func<bool> studioStopRequested, string reason="policy")
         {
             GuardResult result = GuardResult.Failure(message);
+            result.GuardReason=reason;
             if (studioStopRequested != null) result.ShutdownStatus = "NotAttempted";
             return result;
         }
@@ -285,6 +444,9 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             return new GuardResult
             {
                 Ok = ReadProperty<bool>(result, "Ok"),
+                GuardReason=ReadOptionalProperty<string>(result,"GuardReason",""),
+                FirewallProof = ReadOptionalProperty<string>(result, "FirewallProof", ""),
+                FirewallReaderProcessId = ReadOptionalProperty<int>(result, "FirewallReaderProcessId", 0),
                 Ready = ReadProperty<bool>(result, "Ready"),
                 CanConfigure = ReadProperty<bool>(result, "CanConfigure"),
                 CanRepair = ReadProperty<bool>(result, "CanRepair"),
@@ -303,6 +465,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 ExitStatus = ReadOptionalProperty<string>(result, "ExitStatus", "Not checked"),
                 ExitFailureStage = ReadOptionalProperty<string>(result, "ExitFailureStage", ""),
                 ExitProbeAttempts = ReadOptionalProperty<int>(result, "ExitProbeAttempts", 0),
+                ExitAttemptHistory = ReadOptionalProperty<string>(result, "ExitAttemptHistory", ""),
                 ProcessIdentityFailure = ReadOptionalProperty<bool>(result, "ProcessIdentityFailure", false),
                 ShutdownStatus = ReadOptionalProperty<string>(result, "ShutdownStatus", ""),
                 TimeZoneStatus = ReadOptionalProperty<string>(result, "TimeZoneStatus", ""),
@@ -316,6 +479,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 ExitCheckedUtc = ReadOptionalProperty<string>(result, "ExitCheckedUtc", ""),
                 RefreshTaskState = ReadOptionalProperty<string>(result, "RefreshTaskState", "Not checked"),
                 DesktopAutoStart = ReadOptionalProperty<bool>(result, "DesktopAutoStart", false),
+                VerifiedStudioOnly = ReadOptionalProperty<bool>(result,"VerifiedStudioOnly",false),
                 RunningClaudeCount = ReadOptionalProperty<int>(result, "RunningClaudeCount", 0),
                 SessionMonitored = ReadOptionalProperty<bool>(result, "SessionMonitored", false),
                 AdoptedSession = ReadOptionalProperty<bool>(result, "AdoptedSession", false)
@@ -455,6 +619,11 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
         [STAThread]
         private static int Main(string[] args)
         {
+            if (args.Length == 2 && args[0] == "--verify-firewall-admin")
+            {
+                using (var reader = new GuardEngine.ApprovedFirewallChecks())
+                    return FirewallVerification.RunApprovedReader(args[1], reader.Read);
+            }
             if (args.Length == 2 && args[0] == "--status-json")
             {
                 GuardResult result = GuardEngine.Run("Status");
@@ -595,7 +764,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                     GuardResult result = GuardEngine.Run(cli ? "LaunchCli" : "Launch", zone, childArguments,
                         studioStopRequested: stopRequested);
                     int exitCode = Report(result);
-                    if (studioRun != null && !studioRun.TryPublish(result.Ok, result.ShutdownStatus, exitCode))
+                    if (studioRun != null && !studioRun.TryPublishReason(result.Ok, result.ShutdownStatus, exitCode, result.GuardReason))
                         Console.Error.WriteLine("Guard could not publish the Studio run outcome.");
                     return exitCode;
                 }

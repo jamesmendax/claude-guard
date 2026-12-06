@@ -246,15 +246,27 @@ function Initialize-GuardApplicationInterop {
                 return handle != null && IsProcessRunning(handle, 0);
         }
 
-        public static bool TryReadMatchingProcessPath(int id, long creation, out string path)
+        // A process can tear down its image namespace before its wait handle signals.
+        // Never turn a missing path into an admission. Give only this pinned identity
+        // a bounded opportunity to complete; otherwise the caller still fails closed.
+        private static bool ReadPathWithExitEvidence(Microsoft.Win32.SafeHandles.SafeWaitHandle handle,
+            System.Func<System.IntPtr, string> readPath, out string path)
         {
             path = null;
-            using (var handle = OpenMatchingProcess(id, creation, QueryProcess | Synchronize))
+            if (handle == null || !IsProcessRunning(handle, 0)) return false;
+            path = readPath(handle.DangerousGetHandle());
+            if (System.String.IsNullOrEmpty(path))
             {
-                if (handle == null || !IsProcessRunning(handle, 0)) return false;
-                path = ProcessPath(handle.DangerousGetHandle());
-                return IsProcessRunning(handle, 0);
+                if (!IsProcessRunning(handle, 100)) return false;
+                path = readPath(handle.DangerousGetHandle());
             }
+            return IsProcessRunning(handle, 0);
+        }
+
+        public static bool TryReadMatchingProcessPath(int id, long creation, out string path)
+        {
+            using (var handle = OpenMatchingProcess(id, creation, QueryProcess | Synchronize))
+                return ReadPathWithExitEvidence(handle, ProcessPath, out path);
         }
 
         public static Microsoft.Win32.SafeHandles.SafeWaitHandle OpenVerifiedSessionProcess(int id, long creation, int expectedSession,
@@ -264,11 +276,10 @@ function Initialize-GuardApplicationInterop {
             // or a signaled handle cannot establish a new member of the session.
             using (var handle = OpenMatchingProcess(id, creation, QueryProcess | Synchronize))
             {
-                if (handle == null || !IsProcessRunning(handle, 0)) return null;
                 try
                 {
-                    var process = handle.DangerousGetHandle();
-                    string path = ProcessPath(process);
+                    string path;
+                    if (!ReadPathWithExitEvidence(handle, ProcessPath, out path)) return null;
                     if (System.String.IsNullOrEmpty(path) || System.String.IsNullOrEmpty(expectedPath) ||
                         !System.String.Equals(FinalPath(path), FinalPath(expectedPath), System.StringComparison.OrdinalIgnoreCase))
                         throw new System.InvalidOperationException("Windows could not verify the image of the running Claude process.");
@@ -277,7 +288,7 @@ function Initialize-GuardApplicationInterop {
                         throw new System.ComponentModel.Win32Exception();
                     if (session == 0 || session != expectedSession || session != callerSession)
                         throw new System.InvalidOperationException("Windows did not verify Claude in the current interactive session.");
-                    if (ProcessOwner(process) != expectedOwner)
+                    if (ProcessOwner(handle.DangerousGetHandle()) != expectedOwner)
                         throw new System.InvalidOperationException("The running Claude process belongs to another Windows user.");
                     var stop = OpenMatchingProcess(id, creation);
                     try

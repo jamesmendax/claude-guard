@@ -110,7 +110,7 @@ function Get-GuardFirewallRequirements($Specifications) {
     $required
 }
 
-function Get-GuardEffectiveRuleKey($Rule, $Filters, $Required) {
+function Get-GuardEffectiveRuleKey($Rule, $Filters, $Required, [ref]$Enforced) {
     $name = [string]$Rule.Name
     if ([string]$Rule.Enabled -ne 'True' -or [string]$Rule.Action -ne 'Block' -or
         [string]$Rule.Direction -ne 'Outbound' -or [string]$Rule.Profile -ne 'Any' -or
@@ -175,6 +175,7 @@ function Get-GuardEffectiveRuleKey($Rule, $Filters, $Required) {
         (!$isEnforced -and (!$isDisconnected -or $Required[$key] -ne $false))) {
         throw "Windows is not enforcing a recorded firewall rule: $name"
     }
+    if ($null -ne $Enforced) { $Enforced.Value = [bool]$isEnforced }
     $key
 }
 
@@ -210,7 +211,7 @@ function Get-GuardReusableRules($Specifications, [string[]]$CandidateNames) {
     }
 }
 
-function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$DuringRefresh) {
+function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$DuringRefresh, [switch]$IncludeEvidence) {
     $names = @($RuleNames | Sort-Object -Unique)
     if (!$names.Count -or $names.Count -ne $RuleNames.Count -or
         @($names | Where-Object { $_ -cnotmatch '^[A-Za-z0-9-]{1,128}$' }).Count) {
@@ -230,15 +231,34 @@ function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$Du
     $filters = Get-GuardFirewallFilters $rules
     $recorded = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($name in $names) { $null = $recorded.Add($name) }
+    if ($IncludeEvidence) {
+        $validatedRules = [Collections.Generic.List[object]]::new()
+        $validationRequirements = $required.Clone()
+    }
     foreach ($rule in $rules) {
         if (!$recorded.Remove([string]$rule.Name)) {
             throw 'Windows returned an unexpected or ambiguous effective firewall rule.'
         }
-        $key = Get-GuardEffectiveRuleKey $rule $filters $required
+        if ($IncludeEvidence) {
+            # Validate duplicate scopes independently before combining their evidence.
+            $enforced = $false
+            $key = Get-GuardEffectiveRuleKey $rule $filters $validationRequirements ([ref]$enforced)
+            $validatedRules.Add(@($key, $enforced))
+        } else {
+            $key = Get-GuardEffectiveRuleKey $rule $filters $required
+        }
         if ($required.ContainsKey($key)) { $required.Remove($key) }
     }
     if ($required.Count -or $recorded.Count) {
         throw 'The recorded Windows Firewall rules no longer cover every required application and interface.'
+    }
+    if ($IncludeEvidence) {
+        $evidence = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
+        foreach ($row in $validatedRules) {
+            $canonicalKey = ([string]$row[0]).ToUpperInvariant()
+            if (!$evidence.ContainsKey($canonicalKey) -or $row[1]) { $evidence[$canonicalKey] = $row[1] }
+        }
+        return $evidence
     }
 }
 

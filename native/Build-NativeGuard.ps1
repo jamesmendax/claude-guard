@@ -3,7 +3,7 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-$version = '2.0.14'
+$version = '2.0.15'
 $buildFolder = Join-Path $PSScriptRoot '.build'
 $corePath = Join-Path $buildFolder 'NetworkCore.ps1'
 $coreFiles = @(
@@ -18,6 +18,14 @@ $core = foreach ($file in $coreFiles) {
 $null = [IO.Directory]::CreateDirectory($buildFolder)
 $separator = [Environment]::NewLine + [Environment]::NewLine
 [IO.File]::WriteAllText($corePath, ($core -join $separator), [Text.UTF8Encoding]::new($false))
+
+# A GUI and console built together can share a consent session. A different
+# build must establish its own reader and verify its own policy implementation.
+$consentBuildPath = Join-Path $buildFolder 'GuardConsentBuild.bin'
+$consentBuild = [byte[]]::new(32)
+$random = [Security.Cryptography.RandomNumberGenerator]::Create()
+try { $random.GetBytes($consentBuild) } finally { $random.Dispose() }
+[IO.File]::WriteAllBytes($consentBuildPath, $consentBuild)
 
 $framework = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
 $wpf = Join-Path $framework 'WPF'
@@ -35,12 +43,17 @@ $compilerArguments = @(
     "/win32manifest:$(Join-Path $PSScriptRoot 'GuardNative.manifest')",
     "/win32icon:$(Join-Path $PSScriptRoot 'assets\ClaudeGuard.ico')",
     "/resource:$($corePath),NetworkCore.ps1",
+    "/resource:$consentBuildPath,GuardConsentBuild",
     "/resource:$(Join-Path $PSScriptRoot 'NativeGuard.ps1'),NativeGuard.ps1",
     "/resource:$(Join-Path $PSScriptRoot 'NativeSession.ps1'),NativeSession.ps1",
     "/resource:$(Join-Path $PSScriptRoot 'NativeDns.ps1'),NativeDns.ps1",
     "/resource:$(Join-Path $PSScriptRoot 'ui\Theme.xaml'),Theme.xaml",
     (Join-Path $PSScriptRoot 'Program.cs'),
+    (Join-Path $PSScriptRoot 'FirewallVerification.cs'),
+    (Join-Path $PSScriptRoot 'GuardStateFile.cs'),
+    (Join-Path $PSScriptRoot 'ConsentProofFiles.cs'),
     (Join-Path $PSScriptRoot 'CliProcessJob.cs'),
+    (Join-Path $PSScriptRoot 'ParallelRun.cs'),
     (Join-Path $PSScriptRoot 'StudioCliRun.cs'),
     (Join-Path $PSScriptRoot 'UiStrings.cs'),
     (Join-Path $PSScriptRoot 'ExitProbe.cs'),

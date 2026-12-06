@@ -513,10 +513,14 @@ namespace ClaudeGuardNative
             // Buttons enabled state
             checkBtn.IsEnabled = idle;
             stopClaudeBtn.IsEnabled = idle && claudeRunning;
-            configureBtn.IsEnabled = idle && r != null && r.CanConfigure;
+            bool needsApproval = GuardEngine.NeedsFirewallApproval(r);
+            configureBtn.IsEnabled = idle && r != null && (r.CanConfigure || needsApproval);
+            configureBtn.Content = needsApproval
+                ? UiStrings.T("Approve firewall check", "授权核验防火墙")
+                : UiStrings.T("Configure firewall", "配置防火墙");
             configureBtn.SetResourceReference(StyleProperty,
                 (r != null && r.CanConfigure && !r.Ready) ? "SecondaryButtonStyle" : "GhostButtonStyle");
-            openDesktopBtn.IsEnabled = idle && !claudeRunning && GuardMainWindow.CanLaunchDesktop(r, currentSessionZone);
+            openDesktopBtn.IsEnabled = idle && (!claudeRunning || (r!=null && r.VerifiedStudioOnly)) && GuardMainWindow.CanLaunchDesktop(r, currentSessionZone);
             openCliBtn.IsEnabled = idle && !claudeRunning && hasSiblingConsole && GuardMainWindow.CanLaunchCli(r, currentSessionZone);
             string cliHelp = "";
             if (idle && !claudeRunning && r != null)
@@ -551,9 +555,12 @@ namespace ClaudeGuardNative
                 }
                 else
                 {
-                    headline.Text = currentActiveMode == "Adopt"
-                        ? UiStrings.T("Checking the running Claude session", "正在核验已运行的 Claude 会话")
-                        : UiStrings.T("Verifying local tunnel, firewall, and exit...", "正在核验本地隧道、防火墙与公网出口...");
+                    if (currentActiveMode == "Launch")
+                        headline.Text = UiStrings.T("Starting guarded Claude Desktop", "正在启动受保护的 Claude Desktop");
+                    else if (currentActiveMode == "Adopt")
+                        headline.Text = UiStrings.T("Checking the running Claude session", "正在核验已运行的 Claude 会话");
+                    else
+                        headline.Text = UiStrings.T("Verifying local tunnel, firewall, and exit...", "正在核验本地隧道、防火墙与公网出口...");
                     subtitle.Text = UiStrings.T("Checking the VPN route, firewall rules, and Claude process identities.",
                         "正在检查 VPN 路由、防火墙规则和 Claude 进程身份。");
                     SetChip(NodeTone.Idle, UiStrings.T("Checking...", "检查中..."));
@@ -619,6 +626,17 @@ namespace ClaudeGuardNative
                     SetChip(NodeTone.Danger, shutdownUnconfirmed
                         ? UiStrings.T("Closure unconfirmed", "关闭未确认")
                         : UiStrings.T("Identity unverified", "身份未核实"));
+                }
+                else if (!r.Ok && (r.GuardReason == "unavailable" || r.GuardReason == "capacity"))
+                {
+                    headline.Text = r.GuardReason == "capacity"
+                        ? UiStrings.T("Launch blocked: Guard slot is occupied", "启动未执行：守护槽位已占用")
+                        : UiStrings.T("Windows could not start the guarded application", "Windows 未能启动受守护的应用");
+                    subtitle.Text = String.IsNullOrWhiteSpace(r.Message)
+                        ? UiStrings.T("See the Guard launch details below.", "请查看下方启动详情。") : r.Message;
+                    SetChip(NodeTone.Danger, shutdownUnconfirmed
+                        ? UiStrings.T("Closure unconfirmed", "关闭未确认")
+                        : UiStrings.T("Not launched", "未启动"));
                 }
                 else if (claudeRunning)
                 {
@@ -689,6 +707,13 @@ namespace ClaudeGuardNative
                         "Start your TUN adapter (e.g., Bettbox TUN) before launching Claude.",
                         "请先开启 Bettbox 等全隧道 TUN 虚拟网卡，再点击「重新检查」");
                     SetChip(NodeTone.Danger, UiStrings.T("Blocked", "已阻止放行"));
+                }
+                else if (needsApproval && !exitFailed)
+                {
+                    headline.Text = UiStrings.T("Windows approval needed to verify firewall rules", "核验防火墙规则需要 Windows 授权");
+                    subtitle.Text = UiStrings.T("Start Guard or approve the check. Claude will run with your normal permissions.",
+                        "启动守护或点击「授权核验防火墙」。Claude 将以普通权限运行。");
+                    SetChip(NodeTone.Warn, UiStrings.T("Approval needed", "等待授权"));
                 }
                 else if (fwRepairable && !exitFailed)
                 {
@@ -764,6 +789,13 @@ namespace ClaudeGuardNative
                 n1Title = UiStrings.T("Firewall lock", "防火墙锁");
                 n1Sub = UiStrings.T(r.BlockedAdapterCount + " NICs + IPv6 blocked", "已封锁 " + r.BlockedAdapterCount + " 网卡 + IPv6");
                 r01 = clientFound ? RailKind.Ok : RailKind.Muted;
+            }
+            else if (needsApproval)
+            {
+                n1Tone = NodeTone.Warn;
+                n1Title = UiStrings.T("Firewall lock", "防火墙锁");
+                n1Sub = UiStrings.T("Approval needed", "需要授权核验");
+                r01 = RailKind.Warn;
             }
             else if (fwNeedsConfiguration || fwRepairable)
             {

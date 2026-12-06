@@ -47,6 +47,8 @@ namespace ClaudeGuardNative
         public bool PolicyAllowed;
         public bool TransientFailure;
         public string FailureStage;
+        public string FailureReason = "";
+        public string AttemptHistory = "";
         public int Attempts;
         public string Host;
         public string Ip;
@@ -542,14 +544,18 @@ namespace ClaudeGuardNative
             if (retryDelayMs < 0)
                 retryDelayMs = 0;
 
+            var triedAddresses = new HashSet<IPAddress>();
+            var history = new List<string>(maxAttempts);
             ExitProbeResult last = null;
             for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
                 ExitProbeResult sample = customProbe != null
                     ? customProbe(attempt)
-                    : ProbeOnInterface(clean.TargetHost, timeoutMs, bindIp, interfaceIndex, interfaceId);
+                    : ProbeOnInterface(clean.TargetHost, timeoutMs, bindIp, interfaceIndex, interfaceId, triedAddresses);
                 last = Evaluate(sample, clean);
                 last.Attempts = attempt;
+                history.Add(DescribeAttempt(last, clean.Enabled));
+                last.AttemptHistory = String.Join(",", history.ToArray());
 
                 // Explicit policy verdict (allowed or disallowed) and non-transient failures (e.g., TLS errors)
                 // never retry: only transient network timeouts/packet loss consume jitter tolerance.
@@ -565,6 +571,19 @@ namespace ClaudeGuardNative
             return last;
         }
 
+        private static string DescribeAttempt(ExitProbeResult sample, bool policyEnabled)
+        {
+            if (sample.Ok && sample.PolicyAllowed)
+                return policyEnabled ? "Policy.Verified" : "Trace.Verified";
+            if (sample.FailureStage == "Policy")
+                return "Policy.Rejected";
+            string stage = String.IsNullOrEmpty(sample.FailureStage) ? "Trace" : sample.FailureStage;
+            string reason = sample.FailureReason;
+            if (String.IsNullOrEmpty(reason))
+                reason = sample.FailureStage == "Trace" ? "Invalid" : "Other";
+            return stage + "." + reason;
+        }
+
         public static ExitProbeResult Probe(string host, int timeoutMs)
         {
             return Probe(host, timeoutMs, null);
@@ -572,10 +591,11 @@ namespace ClaudeGuardNative
 
         public static ExitProbeResult Probe(string host, int timeoutMs, IPAddress localBindIpv4)
         {
-            return ProbeOnInterface(host, timeoutMs, localBindIpv4, 0, null);
+            return ProbeOnInterface(host, timeoutMs, localBindIpv4, 0, null, new HashSet<IPAddress>());
         }
 
-        private static ExitProbeResult ProbeOnInterface(string host, int timeoutMs, IPAddress localBindIpv4, int interfaceIndex, string interfaceId)
+        private static ExitProbeResult ProbeOnInterface(string host, int timeoutMs, IPAddress localBindIpv4,
+            int interfaceIndex, string interfaceId, HashSet<IPAddress> triedAddresses)
         {
             string targetHost;
             try { targetHost = ExitPolicyStore.NormalizeHost(host); }
@@ -600,6 +620,7 @@ namespace ClaudeGuardNative
 
             var sw = Stopwatch.StartNew();
             string failureStage = "DNS";
+            bool certificateRejected = false;
             try
             {
                 if (localBindIpv4 != null)
@@ -608,7 +629,7 @@ namespace ClaudeGuardNative
                     FindSourceInterface(localBindIpv4, interfaceIndex, interfaceId);
                 }
                 failureStage = "DNS";
-                IPAddress remoteIp = ResolveIpv4(targetHost, timeoutMs);
+                IPAddress remoteIp = ResolveIpv4(targetHost, timeoutMs, triedAddresses);
                 int remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
                 if (remaining < 500)
                     throw new TimeoutException("Exit probe timed out during IPv4 name resolution.");
@@ -635,7 +656,11 @@ namespace ClaudeGuardNative
 
                     failureStage = "TLS";
                     using (var network = new NetworkStream(socket, false))
-                    using (var tls = new SslStream(network, false, ValidateCertificate))
+                    using (var tls = new SslStream(network, false, delegate(object sender, X509Certificate certificate,
+                        X509Chain chain, SslPolicyErrors errors) {
+                            certificateRejected = errors != SslPolicyErrors.None;
+                            return !certificateRejected;
+                        }))
                     {
                         tls.ReadTimeout = Math.Max(500, timeoutMs - (int)sw.ElapsedMilliseconds);
                         tls.WriteTimeout = tls.ReadTimeout;
@@ -644,7 +669,7 @@ namespace ClaudeGuardNative
                         failureStage = "HTTP";
                         string request = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                             "Host: " + targetHost + "\r\n" +
-                            "User-Agent: ClaudeGuardNative/2.0.14\r\n" +
+                            "User-Agent: ClaudeGuardNative/2.0.15\r\n" +
                             "Accept: text/plain\r\n" +
                             "Connection: close\r\n\r\n";
                         byte[] payload = Encoding.ASCII.GetBytes(request);
@@ -661,36 +686,24 @@ namespace ClaudeGuardNative
                     }
                 }
             }
-            catch (AuthenticationException error)
-            {
-                sw.Stop();
-                return new ExitProbeResult
-                {
-                    Ok = false,
-                    PolicyAllowed = false,
-                    TransientFailure = false,
-                    FailureStage = failureStage,
-                    Attempts = 1,
-                    Host = targetHost,
-                    LatencyMs = (int)sw.ElapsedMilliseconds,
-                    CheckedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
-                    Message = "Exit probe TLS verification failed (possible certificate mismatch or proxy interception): " + error.Message
-                };
-            }
             catch (Exception error)
             {
                 sw.Stop();
+                string reason = ClassifyProbeError(error, certificateRejected);
+                bool authenticationFailed = reason == "Authentication" || reason == "Certificate";
                 return new ExitProbeResult
                 {
                     Ok = false,
                     PolicyAllowed = false,
-                    TransientFailure = true,
+                    TransientFailure = !authenticationFailed,
                     FailureStage = failureStage,
+                    FailureReason = reason,
                     Attempts = 1,
                     Host = targetHost,
                     LatencyMs = (int)sw.ElapsedMilliseconds,
                     CheckedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
-                    Message = "Exit probe failed for " + targetHost + ": " + error.Message
+                    Message = (authenticationFailed ? "Exit probe TLS verification failed: " :
+                        "Exit probe failed for " + targetHost + ": ") + error.Message
                 };
             }
         }
@@ -705,7 +718,7 @@ namespace ClaudeGuardNative
             throw new InvalidOperationException("Invalid IPv4 source binding; an unbound fallback is not allowed.");
         }
 
-        private static IPAddress ResolveIpv4(string host, int timeoutMs)
+        private static IPAddress ResolveIpv4(string host, int timeoutMs, HashSet<IPAddress> triedAddresses)
         {
             IPAddress literal;
             if (IPAddress.TryParse(host, out literal))
@@ -718,19 +731,47 @@ namespace ClaudeGuardNative
             IAsyncResult lookup = Dns.BeginGetHostAddresses(host, null, null);
             if (!lookup.AsyncWaitHandle.WaitOne(timeoutMs, false))
                 throw new TimeoutException("DNS lookup timed out for " + host + ".");
-            IPAddress[] addresses = Dns.EndGetHostAddresses(lookup);
-            foreach (IPAddress address in addresses)
-            {
-                if (address.AddressFamily == AddressFamily.InterNetwork)
-                    return address;
-            }
-            throw new InvalidOperationException("No IPv4 address resolved for " + host + ".");
+            return SelectProbeAddress(Dns.EndGetHostAddresses(lookup), triedAddresses);
         }
 
-        private static bool ValidateCertificate(
-            object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors sslPolicyErrors)
+        private static IPAddress SelectProbeAddress(IPAddress[] addresses, HashSet<IPAddress> triedAddresses)
         {
-            return sslPolicyErrors == SslPolicyErrors.None;
+            IPAddress first = null;
+            foreach (IPAddress address in addresses)
+            {
+                if (address.AddressFamily != AddressFamily.InterNetwork)
+                    continue;
+                if (first == null)
+                    first = address;
+                if (triedAddresses.Add(address))
+                    return address;
+            }
+            if (first == null)
+                throw new InvalidOperationException("No IPv4 address resolved for the exit probe.");
+            triedAddresses.Clear();
+            triedAddresses.Add(first);
+            return first;
+        }
+
+        private static string ClassifyProbeError(Exception error, bool certificateRejected)
+        {
+            if (certificateRejected)
+                return "Certificate";
+            for (Exception cause = error; cause != null; cause = cause.InnerException)
+            {
+                if (cause is AuthenticationException)
+                    return "Authentication";
+                if (cause is TimeoutException)
+                    return "Timeout";
+                var socket = cause as SocketException;
+                if (socket == null)
+                    continue;
+                if (socket.SocketErrorCode == SocketError.TimedOut)
+                    return "Timeout";
+                if (socket.SocketErrorCode == SocketError.ConnectionReset)
+                    return "Reset";
+            }
+            return error is IOException || error is SocketException ? "Transport" : "Other";
         }
 
         private static string ReadBoundedAscii(Stream stream, int maxBytes)

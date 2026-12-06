@@ -60,6 +60,21 @@ jobs:
         shell: pwsh
         run: .\native\Test-DesktopCodeInventory.ps1
 
+      - name: Check exit history, firewall verification and session ownership
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\native\Test-ExitHistory.ps1
+          .\native\Test-ConsentCoverage.ps1
+          .\native\Test-ConsentRunspace.ps1
+          .\native\Test-CaptureImageWindow.ps1
+          .\native\Test-ParallelAlias.ps1
+          .\native\Test-ParallelGuard.ps1
+          .\native\Test-ParallelOutcome.ps1
+          .\native\Test-ParallelRouting.ps1
+          .\native\Test-ParallelTimeZone.ps1
+          .\native\Test-LaunchWindow.ps1
+
       - name: Upload Native Guard build artifacts
         uses: actions/upload-artifact@v4
         with:

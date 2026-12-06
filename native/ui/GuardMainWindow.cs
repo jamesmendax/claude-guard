@@ -563,7 +563,7 @@ namespace ClaudeGuardNative
             string policies = ReadFileSignature(stateFile) + "|" + ReadFileSignature(ExitPolicyStore.DefaultPath);
             bool policyChanged = !String.Equals(policies, attemptedPolicyFiles, StringComparison.Ordinal);
             DateTime now = DateTime.UtcNow;
-            if (count == 0)
+            if (count == 0 || ParallelRun.StudioPresentForUi())
             {
                 attemptedClients = null;
                 if (requested || changed || policyChanged || (now - lastIdleCheckUtc).TotalMinutes >= 5)
@@ -640,9 +640,12 @@ namespace ClaudeGuardNative
                 GuardResult result;
                 try
                 {
-                    result = mode == "Configure" || mode == "Repair"
-                        ? GuardEngine.RequestConfiguration("StatusOverview", repair: mode == "Repair")
-                        : GuardEngine.Run(mode == "Status" ? "StatusOverview" : mode, requestedZone, null, onMonitoringUpdate);
+                    if (mode == "ApproveFirewallCheck")
+                        result = GuardEngine.RequestFirewallVerification();
+                    else if (mode == "Configure" || mode == "Repair")
+                        result = GuardEngine.RequestConfiguration("StatusOverview", repair: mode == "Repair");
+                    else
+                        result = GuardEngine.Run(mode == "Status" ? "StatusOverview" : mode, requestedZone, null, onMonitoringUpdate);
                 }
                 catch (Exception ex)
                 {
@@ -671,11 +674,16 @@ namespace ClaudeGuardNative
             string vpn = String.IsNullOrWhiteSpace(result.VpnName) ? "VPN" : result.VpnName;
             string exit = String.IsNullOrWhiteSpace(result.ExitMaskedIp) ? "" : " " + result.ExitMaskedIp + " " + result.ExitCountry;
             SetTrayText("Guarding Claude via " + vpn + exit);
-            if (first && mode == "Launch" && !IsVisible)
-                tray.ShowBalloonTip(3000,
-                    UiStrings.T("Guarding Claude Desktop", "正在守卫 Claude Desktop"),
-                    UiStrings.T("Double-click the tray icon to restore.", "双击托盘图标可恢复主窗口。"),
-                    Forms.ToolTipIcon.Info);
+            if (first && mode == "Launch" && result.SessionMonitored)
+            {
+                if (UiStrings.AutoMinimizeToTray && IsVisible)
+                    Hide();
+                if (!IsVisible)
+                    tray.ShowBalloonTip(3000,
+                        UiStrings.T("Guarding Claude Desktop", "正在守卫 Claude Desktop"),
+                        UiStrings.T("Double-click the tray icon to restore.", "双击托盘图标可恢复主窗口。"),
+                        Forms.ToolTipIcon.Info);
+            }
         }
 
         private void RecordCheckCompletion(string finishedMode, GuardResult result, DateTime completedUtc)
@@ -707,7 +715,7 @@ namespace ClaudeGuardNative
             }
             lastResult = result;
             SyncVisualState();
-            if (finishedMode == "Repair" && result != null && result.Ok)
+            if ((finishedMode == "Repair" || finishedMode == "ApproveFirewallCheck") && result != null && result.Ok)
             {
                 TriggerStatusCheck();
                 return;
@@ -735,7 +743,7 @@ namespace ClaudeGuardNative
             {
                 pendingAutoLaunch = false;
                 if (finishedMode == "Status" && CanLaunchDesktop(result, sessionZone) &&
-                    result.RunningClaudeCount == 0)
+                    (result.RunningClaudeCount == 0 || result.VerifiedStudioOnly))
                     StartGuardedDesktopLaunch();
             }
         }
@@ -784,7 +792,7 @@ namespace ClaudeGuardNative
             bool idle = activeMode == null;
             bool noClients = lastResult != null && lastResult.RunningClaudeCount == 0;
             trayCheckItem.Enabled = idle;
-            trayOpenDesktopItem.Enabled = idle && noClients && CanLaunchDesktop(lastResult, sessionZone);
+            trayOpenDesktopItem.Enabled = idle && (noClients || (lastResult!=null && lastResult.VerifiedStudioOnly)) && CanLaunchDesktop(lastResult, sessionZone);
             trayOpenCliItem.Enabled = idle && noClients && hasConsole && CanLaunchCli(lastResult, sessionZone);
             trayStopClaudeItem.Enabled = idle;
         }
@@ -809,7 +817,8 @@ namespace ClaudeGuardNative
                 !TimeZoneAllowsLaunch(result, requestedZone))
                 return false;
 
-            if (result.CanRepair && String.Equals(result.Firewall, "Repair required", StringComparison.OrdinalIgnoreCase))
+            if (GuardEngine.NeedsFirewallApproval(result) ||
+                (result.CanRepair && String.Equals(result.Firewall, "Repair required", StringComparison.OrdinalIgnoreCase)))
                 return true;
             return String.Equals(result.Firewall, "Effective blocks verified", StringComparison.OrdinalIgnoreCase) &&
                 (result.Ready || result.TimeZoneStatus == "Mismatch");
@@ -855,17 +864,22 @@ namespace ClaudeGuardNative
 
         private void StartGuardedDesktopLaunch()
         {
-            if (activeMode != null || !CanLaunchDesktop(lastResult, sessionZone) || lastResult.RunningClaudeCount > 0)
+            if (activeMode != null || !CanLaunchDesktop(lastResult, sessionZone) || (lastResult.RunningClaudeCount > 0 && !lastResult.VerifiedStudioOnly))
                 return;
             StartAction("Launch");
-            if (UiStrings.AutoMinimizeToTray)
-                Hide();
+            if (!IsVisible)
+                RestoreWindow();
         }
 
         private void ConfirmConfiguration()
         {
             if (activeMode != null)
                 return;
+            if (GuardEngine.NeedsFirewallApproval(lastResult))
+            {
+                StartAction("ApproveFirewallCheck");
+                return;
+            }
             bool repair = lastResult != null && lastResult.CanRepair && lastResult.RunningClaudeCount > 0;
             string description = repair
                 ? UiStrings.T("Add missing Windows Firewall rules for the saved VPN? Windows will ask for administrator permission.",

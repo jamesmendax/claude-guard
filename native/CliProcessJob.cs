@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -56,7 +57,8 @@ namespace ClaudeGuardNative
             catch { Dispose(); throw; }
         }
 
-        public void StartSuspended(string path, string arguments, string directory)
+        public void StartSuspended(string path, string arguments, string directory){StartSuspended(path,arguments,directory,true);}
+        public void StartSuspended(string path, string arguments, string directory,bool stdio)
         {
             if (CreatedRoot) throw new InvalidOperationException("The CLI job already has a root.");
             StartupInfoEx startup = new StartupInfoEx();
@@ -68,9 +70,9 @@ namespace ClaudeGuardNative
             {
                 // Restrict inheritance to copies of stdin/stdout/stderr, including redirected MCP
                 // pipes. No console-creation flags: an interactive child shares the caller's console.
-                startup.Info.StdInput = CopyStandardHandle(-10, streams);
-                startup.Info.StdOutput = CopyStandardHandle(-11, streams);
-                startup.Info.StdError = CopyStandardHandle(-12, streams);
+                if(stdio)startup.Info.StdInput = CopyStandardHandle(-10, streams);
+                if(stdio)startup.Info.StdOutput = CopyStandardHandle(-11, streams);
+                if(stdio)startup.Info.StdError = CopyStandardHandle(-12, streams);
                 bool inheritStreams = streams.Count != 0;
                 int count = inheritStreams ? 2 : 1;
                 IntPtr size = IntPtr.Zero;
@@ -131,6 +133,18 @@ namespace ClaudeGuardNative
             }
         }
 
+        // Never use a PID alone. WMI times are truncated to microseconds.
+        public bool ContainsObserved(int id, long observedCreation) {
+            if(id<=0 || observedCreation<=0)throw new ArgumentException("Missing process identity.");
+            using(var h=OpenProcess(0x101000,false,id)){
+                if(h.IsInvalid){if(Marshal.GetLastWin32Error()==87)return false;throw LastError("verify job process identity");}
+                long c,e,k,u;if(!GetProcessTimes(h,out c,out e,out k,out u))throw LastError("read job process creation");
+                if(c/10!=observedCreation/10)return false;
+                bool member;if(!IsProcessInJob(h,job,out member))throw LastError("check ownership of process");return member;
+            }
+        }
+        [DllImport("kernel32.dll",SetLastError=true)]static extern bool GetProcessTimes(SafeHandle p,out long c,out long e,out long k,out long u);
+        [DllImport("kernel32.dll",SetLastError=true)]static extern bool IsProcessInJob(SafeProcessHandle p,SafeFileHandle j,out bool inside);
         public void Resume()
         {
             uint previous = ResumeThread(primaryThread);

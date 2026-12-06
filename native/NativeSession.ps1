@@ -46,9 +46,48 @@ function Get-GuardSessionZoneJournal {
     Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ClaudeGuardNative\session-zone.json'
 }
 
+# Only created when the first owner actually borrowed a machine time zone. A crash or
+# inconclusive shutdown retains this fence until a different Windows boot proves no old job survived.
+function Get-GuardZoneBootId {
+    $os=Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -ErrorAction Stop
+    $n=([datetime]$os.LastBootUpTime).ToUniversalTime().Ticks
+    if($n -le 0){throw 'Windows boot could not be identified for time-zone recovery.'}
+    return $n
+}
+function Get-GuardZoneHoldName([bool]$IsStudio) {
+    $role=if($IsStudio){'studio'}else{'desktop'}
+    return "$(Get-GuardSessionZoneJournal).$role.lifetime"
+}
+function New-GuardZoneHold([bool]$IsStudio){
+    $journal=Get-GuardSessionZoneJournal
+    if(-not [IO.File]::Exists($journal)){return $null}
+    $parent=Get-Item -LiteralPath ([IO.Path]::GetDirectoryName($journal)) -Force -ErrorAction Stop
+    if($parent.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unsafe time-zone journal directory.'}
+    $name=Get-GuardZoneHoldName $IsStudio
+    $boot=Get-GuardZoneBootId
+    $bytes=[Text.Encoding]::ASCII.GetBytes([string]$boot)
+    $stream=[IO.File]::Open($name,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try{$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+    return $name
+}
+function Assert-GuardZoneRecoverable {
+    foreach($studio in $false,$true){
+        $name=Get-GuardZoneHoldName $studio
+        if(-not [IO.File]::Exists($name)){continue}
+        $f=Get-Item -LiteralPath $name -Force -ErrorAction Stop
+        if($f.Length -gt 40 -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Unsafe time-zone recovery fence.'}
+        $raw=[IO.File]::ReadAllText($name)
+        [long]$old=0
+        if(-not [long]::TryParse($raw,[ref]$old) -or $old -le 0 -or (Get-GuardZoneBootId) -le $old){
+            throw 'A prior job closure is unconfirmed. Time-zone recovery is deferred until a fresh Windows boot.'
+        }
+        [IO.File]::Delete($name)
+    }
+}
 function Restore-GuardSessionZone {
     $path = Get-GuardSessionZoneJournal
     if (-not [IO.File]::Exists($path)) { return }
+    Assert-GuardZoneRecoverable
     $file = Get-Item -LiteralPath $path -Force
     if ($file.Length -gt 4096 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'The pending time-zone recovery file could not be read safely.'

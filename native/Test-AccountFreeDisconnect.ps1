@@ -155,10 +155,10 @@ function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
     } catch { $job.Dispose(); throw }
 }
 
-function Start-GuardWindowsApplication([string]$AppId, [string]$Arguments) {
-    Assert-Case ($AppId -ceq 'Fixture.Desktop') 'Guard selected unexpected desktop activation.'
-    $process = New-TestTarget $script:TestContext.Desktop.Path
-    try { $process.Id } finally { $process.Dispose() }
+# This original synthetic launch harness supplies its own fixture image, not a Store package.
+function Start-Process([string]$FilePath,[switch]$PassThru,[string]$ErrorAction){
+    Assert-Case ($PassThru -and $FilePath -ceq $script:TestContext.Desktop.Path) 'Unexpected fixture launch.'
+    return (New-TestTarget $FilePath)
 }
 
 function Get-GuardNativeClientProcesses {
@@ -189,7 +189,7 @@ function Wait-GuardMonitorTick {
 function Invoke-AccountFreeCase([string]$Name, [string]$Path, [bool]$Cli, [bool]$PrelaunchFailure) {
     $script:TestState = [pscustomobject]@{ OwnerSid = Get-GuardNativeOwner; VpnGuid = [guid]::NewGuid(); Rules = @() }
     $script:TestContext = [pscustomobject]@{
-        Desktop = [pscustomobject]@{ Path = $Path; AppId = $(if (-not $Cli) { 'Fixture.Desktop' }) }
+        Desktop = [pscustomobject]@{ Path = $Path; AppId = $null }
         Vpn = [pscustomobject]@{ InterfaceGuid = $script:TestState.VpnGuid; Name = 'Fixture adapter' }
         Inventory = [pscustomobject]@{ Programs = @($Path); Packages = @() }
         Adapters = @()
