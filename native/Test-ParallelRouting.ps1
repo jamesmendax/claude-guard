@@ -1,7 +1,11 @@
 #Requires -Version 5.1
 $ErrorActionPreference='Stop'
+if (-not ('ClaudeGuardNative.GuardMutex' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'GuardMutex.cs') }
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'NativeGuard.ps1'),[ref]$null,[ref]$null)
-foreach($f in $ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$false)){. ([scriptblock]::Create($f.Extent.Text))}
+foreach($f in $ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$false)){
+    $body = $f.Extent.Text.Replace('[ClaudeGuardNative.CliProcessJob]::new()', '[GuardRoutingFixture.CliProcessJob]::new()')
+    . ([scriptblock]::Create($body))
+}
 $script:GuardFirewallMutexName='Local\ReviewGate-'+[guid]::NewGuid();$script:GuardShutdownConfirmSeconds=1
 $Coverage=[pscustomobject]@{Vpn=[pscustomobject]@{Name='lab'};Desktop=[pscustomobject]@{Path='fixture.exe'};Inventory=[pscustomobject]@{Programs=@('fixture.exe');Packages=@()};Adapters=@()}
 $State=[pscustomobject]@{OwnerSid='lab';VpnGuid=[guid]::NewGuid();Rules=@('mock')}
@@ -68,7 +72,7 @@ foreach($gone in $true,$false){
 # Drive the Desktop monitor with a simulated Windows job. No application is started.
 & {
     Add-Type -TypeDefinition @'
-namespace ClaudeGuardNative {
+namespace GuardRoutingFixture {
     public sealed class CliProcessJob : System.IDisposable {
         public static int Stops;
         public CliProcessJob Root { get { return this; } }
@@ -105,7 +109,7 @@ namespace ClaudeGuardNative {
     $failure = $null
     try {$null = Invoke-GuardNativeDesktop} catch {$failure = $_.Exception}
     if (-not $failure -or $failure.Message -notlike '*Fixture monitor trip.*' -or
-        $failure.Data['ShutdownStatus'] -cne 'Confirmed' -or [ClaudeGuardNative.CliProcessJob]::Stops -ne 1) {
+        $failure.Data['ShutdownStatus'] -cne 'Confirmed' -or [GuardRoutingFixture.CliProcessJob]::Stops -ne 1) {
         throw "Owned CLI child changed the Desktop job shutdown result: $failure"
     }
     'PASS confirmed Desktop job shutdown includes its CLI child'

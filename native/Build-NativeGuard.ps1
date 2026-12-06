@@ -49,6 +49,7 @@ $compilerArguments = @(
     "/resource:$(Join-Path $PSScriptRoot 'NativeDns.ps1'),NativeDns.ps1",
     "/resource:$(Join-Path $PSScriptRoot 'ui\Theme.xaml'),Theme.xaml",
     (Join-Path $PSScriptRoot 'Program.cs'),
+    (Join-Path $PSScriptRoot 'GuardMutex.cs'),
     (Join-Path $PSScriptRoot 'FirewallVerification.cs'),
     (Join-Path $PSScriptRoot 'GuardStateFile.cs'),
     (Join-Path $PSScriptRoot 'ConsentProofFiles.cs'),

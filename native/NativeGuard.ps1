@@ -4,7 +4,8 @@ param(
     [string[]]$CliArguments,
     [Action[System.Management.Automation.PSObject]]$OnMonitoringStarted,
     [Func[bool]]$StudioStopRequested,
-    $ParallelOwner
+    $ParallelOwner,
+    [Diagnostics.Stopwatch]$AdmissionClock
 )
 
 $ErrorActionPreference = 'Stop'
@@ -815,13 +816,10 @@ function Remove-GuardNativeRules([string[]]$Names) {
 }
 
 function Enter-GuardNativeMutex([string]$Name, [int]$WaitMilliseconds=0) {
-    $mutex = [Threading.Mutex]::new($false, $Name)
-    $owned = $false
-    try {
-        try { $owned = $mutex.WaitOne($WaitMilliseconds) } catch [Threading.AbandonedMutexException] { $owned = $true }
-        if ($owned) { return $mutex }
-    } finally {
-        if (-not $owned) { $mutex.Dispose() }
+    try { [ClaudeGuardNative.GuardMutex]::TryEnter($Name, $WaitMilliseconds) }
+    catch {
+        $_.Exception.Data['GuardReason']='capacity'
+        throw
     }
 }
 
@@ -1228,7 +1226,9 @@ function Assert-GuardSuspendedDesktopRegistration($DesktopJob, $Target, $Identit
 }
 
 function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Arguments, [switch]$Adopt, [Func[bool]]$StudioStopRequested) {
-    $wait = if($ParallelOwner){30000}else{0}
+    $wait = if ($AdmissionClock) {
+        [int][Math]::Max(0L, [ClaudeGuardNative.GuardMutex]::ForegroundWaitMs - $AdmissionClock.ElapsedMilliseconds)
+    } elseif ($ParallelOwner) { 30000 } else { 0 }
     $startupLock = Enter-GuardNativeMutex $script:GuardFirewallMutexName $wait
     if (-not $startupLock) {
         $busy = [InvalidOperationException]::new('A guarded session or firewall setup is already running.')

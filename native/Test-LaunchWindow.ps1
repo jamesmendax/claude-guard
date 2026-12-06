@@ -14,7 +14,7 @@ public class LaunchWindowFixture {
     internal class GuardResult {
         public bool Ready, Ok, SessionMonitored, AdoptedSession, DesktopAutoStart, VerifiedStudioOnly;
         public int RunningClaudeCount, ExitProbeAttempts;
-        public string ExitStatus, ExitAttemptHistory, ShutdownStatus;
+        public string ExitStatus, ExitAttemptHistory, ShutdownStatus, GuardReason;
         public string RefreshTaskState, VpnName, ExitMaskedIp, ExitCountry, Message, Claude;
     }
     class UiStrings { public static bool AutoMinimizeToTray; public static string T(string en, string zh) {return en;} }
@@ -66,6 +66,8 @@ public class LaunchWindowFixture {
         Check(DescribeGuardFailure(failure).Contains("Windows confirmed"), "The warning must distinguish confirmed closure.");
         failure.ExitAttemptHistory = "TLS.Timeout,TLS.Timeout,Policy.Mismatch";
         Check(DescribeGuardFailure(failure) == failure.Message, "A mixed history must keep the original failure.");
+        var occupied = new GuardResult {GuardReason="capacity", Message="Access denied"};
+        Check(DescribeGuardFailure(occupied).Contains("reserve a session"), "Lock contention must identify the session and never diagnose a VPN outage.");
         window.lastResult = new GuardResult {Ready = false};
         window.StartGuardedDesktopLaunch();
         Check(window.starts == 1, "A blocked launch started.");

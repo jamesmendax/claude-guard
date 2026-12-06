@@ -75,6 +75,7 @@ jobs:
           .\native\Test-ParallelTimeZone.ps1
           .\native\Test-LaunchWindow.ps1
           .\native\Test-JobShutdown.ps1
+          .\native\Test-AdmissionMutex.ps1
 
       - name: Upload Native Guard build artifacts
         uses: actions/upload-artifact@v4

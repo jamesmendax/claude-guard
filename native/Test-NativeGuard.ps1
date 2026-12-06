@@ -3,6 +3,7 @@
 param()
 
 $ErrorActionPreference = 'Stop'
+if (-not ('ClaudeGuardNative.GuardMutex' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'GuardMutex.cs') }
 $tokens = $null
 $parseErrors = $null
 $source = Join-Path $PSScriptRoot 'NativeGuard.ps1'

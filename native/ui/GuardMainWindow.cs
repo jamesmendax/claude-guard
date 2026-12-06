@@ -752,6 +752,9 @@ namespace ClaudeGuardNative
         {
             if (result == null)
                 return UiStrings.T("Guard session ended.", "守卫会话已中断。");
+            if (result.GuardReason == "capacity")
+                return UiStrings.T("Guard could not reserve a session. Check again when the current session or firewall refresh finishes.",
+                    "Guard 没能取得启动所需的会话锁。请在当前守护会话或后台刷新结束后重试。");
             if (result.ExitStatus != "Probe failed" || result.ExitProbeAttempts < 1 || String.IsNullOrEmpty(result.ExitAttemptHistory))
                 return result.Message;
             string[] attempts = result.ExitAttemptHistory.Split(',');

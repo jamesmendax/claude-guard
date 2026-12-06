@@ -561,8 +561,9 @@ namespace ClaudeGuardNative
                         headline.Text = UiStrings.T("Checking the running Claude session", "正在核验已运行的 Claude 会话");
                     else
                         headline.Text = UiStrings.T("Verifying local tunnel, firewall, and exit...", "正在核验本地隧道、防火墙与公网出口...");
-                    subtitle.Text = UiStrings.T("Checking the VPN route, firewall rules, and Claude process identities.",
-                        "正在检查 VPN 路由、防火墙规则和 Claude 进程身份。");
+                    subtitle.Text = currentActiveMode == "Launch"
+                        ? UiStrings.T("Guard waits for any firewall refresh to finish, then checks protection and opens Claude.", "如遇防火墙后台刷新，Guard 会自动等待，随后核验保护并打开 Claude。")
+                        : UiStrings.T("Checking the VPN route, firewall rules, and Claude process identities.", "正在检查 VPN 路由、防火墙规则和 Claude 进程身份。");
                     SetChip(NodeTone.Idle, UiStrings.T("Checking...", "检查中..."));
                 }
                 if (!monitored)
@@ -595,7 +596,8 @@ namespace ClaudeGuardNative
             bool routeOk = String.Equals(r.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase);
             bool processIdentityFailed = r.ProcessIdentityFailure;
             bool shutdownUnconfirmed = String.Equals(r.ShutdownStatus, "Unconfirmed", StringComparison.OrdinalIgnoreCase);
-            bool routeUnchecked = processIdentityFailed && !routeOk && !proxyConflict;
+            bool sessionBusy = !r.Ok && r.GuardReason == "capacity";
+            bool routeUnchecked = (processIdentityFailed || sessionBusy) && !routeOk && !proxyConflict;
             bool fwOk = String.Equals(r.Firewall, "Effective blocks verified", StringComparison.OrdinalIgnoreCase);
             bool fwNeedSetup = String.Equals(r.Firewall, "Setup required", StringComparison.OrdinalIgnoreCase);
             bool fwRepairable = r.CanRepair && String.Equals(r.Firewall, "Repair required", StringComparison.OrdinalIgnoreCase);
@@ -630,11 +632,11 @@ namespace ClaudeGuardNative
                 }
                 else if (!r.Ok && (r.GuardReason == "unavailable" || r.GuardReason == "capacity"))
                 {
-                    headline.Text = r.GuardReason == "capacity"
-                        ? UiStrings.T("Launch blocked: Guard slot is occupied", "启动未执行：守护槽位已占用")
+                    headline.Text = sessionBusy
+                        ? UiStrings.T("Guard could not start another session", "Guard 暂时无法启动新会话")
                         : UiStrings.T("Windows could not start the guarded application", "Windows 未能启动受守护的应用");
-                    subtitle.Text = String.IsNullOrWhiteSpace(r.Message)
-                        ? UiStrings.T("See the Guard launch details below.", "请查看下方启动详情。") : r.Message;
+                    subtitle.Text = sessionBusy ? GuardMainWindow.DescribeGuardFailure(r) : (String.IsNullOrWhiteSpace(r.Message)
+                        ? UiStrings.T("See the Guard launch details below.", "请查看下方启动详情。") : r.Message);
                     SetChip(NodeTone.Danger, shutdownUnconfirmed
                         ? UiStrings.T("Closure unconfirmed", "关闭未确认")
                         : UiStrings.T("Not launched", "未启动"));
@@ -772,6 +774,8 @@ namespace ClaudeGuardNative
                 n0Tone = NodeTone.Danger;
                 n0Sub = UiStrings.T("Process identity unverified", "进程身份未核实");
             }
+            else if (sessionBusy && !clientFound)
+                n0Sub = UiStrings.T("Unchecked", "未检查");
 
             NodeTone n1Tone;
             string n1Title;
@@ -805,7 +809,7 @@ namespace ClaudeGuardNative
                 n1Sub = fwRepairable ? UiStrings.T("Repair required", "需修复出站规则") : UiStrings.T("Setup required", "需应用出站规则");
                 r01 = RailKind.Warn;
             }
-            else if (processIdentityFailed)
+            else if (processIdentityFailed || sessionBusy)
             {
                 n1Tone = NodeTone.Idle;
                 n1Title = UiStrings.T("Firewall lock", "防火墙锁");
@@ -885,7 +889,12 @@ namespace ClaudeGuardNative
             SetNode(3, n3Tone, UiStrings.T("Public exit", "独享 VPS 出口"), n3Sub, RailKind.Muted, exitFailed);
 
             // --- Inline Contextual Recovery Alert Strip ---
-            if (processIdentityFailed)
+            if (sessionBusy)
+            {
+                ShowAlert(false, GuardMainWindow.DescribeGuardFailure(r), UiStrings.T("Re-check", "重新检查"),
+                    delegate { if (CheckRequested != null) CheckRequested(); });
+            }
+            else if (processIdentityFailed)
             {
                 ShowAlert(true, String.IsNullOrWhiteSpace(r.Message) ? subtitle.Text : r.Message,
                     claudeRunning ? UiStrings.T("Stop Claude", "停止 Claude") : UiStrings.T("Re-check", "重新检查"),
@@ -1007,8 +1016,8 @@ namespace ClaudeGuardNative
             }
             else
             {
-                valAdapterMain.Text = UiStrings.TranslateStatus(r.Route);
-                valAdapterMain.Foreground = BrushFrom("#B91C1C");
+                valAdapterMain.Text = routeUnchecked ? UiStrings.T("Unchecked", "未检查") : UiStrings.TranslateStatus(r.Route);
+                valAdapterMain.Foreground = BrushFrom(routeUnchecked ? "#667085" : "#B91C1C");
                 valAdapterSub.Text = "";
             }
 

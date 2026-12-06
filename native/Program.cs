@@ -360,9 +360,11 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
         private static GuardResult RunWindowsChecks(string mode, string timeZone, string[] cliArguments,
             Action<GuardResult> onMonitoringUpdate, Func<bool> studioStopRequested)
         {
-            Mutex launchLock = null;
-            bool lockAcquired = false, secondAcquired = false;
-            Mutex secondLock = null;
+            const string writerName = @"Global\ClaudeGuardNativeFirewallSetup";
+            const string desktopSlot = @"Global\ClaudeGuardNativeSession";
+            const string studioSlot = @"Global\ClaudeGuardNativeSession-Studio";
+            Mutex[] admission = null;
+            Stopwatch admissionClock = Stopwatch.StartNew();
             ParallelRun owner = null;
             try
             {
@@ -378,19 +380,26 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 if (sessionMode || mode == "RemoveRules")
                 {
                     bool studio = mode == "LaunchCli" && studioStopRequested != null;
-                    launchLock = new Mutex(false, studio ? @"Global\ClaudeGuardNativeSession-Studio" : sessionMode
-                        ? @"Global\ClaudeGuardNativeSession" : @"Global\ClaudeGuardNativeFirewallSetup");
-                    try { lockAcquired = launchLock.WaitOne(0); }
-                    catch (AbandonedMutexException) { lockAcquired = true; }
-                    if (!lockAcquired)
-                        return RejectBeforeLaunch("The requested Guard slot or firewall writer is occupied.", studioStopRequested, "capacity");
-                    if (mode=="Launch" || studio) {
-                        owner=new ParallelRun(studio?"Studio":"Desktop");
-                    } else if(sessionMode) { // Legacy manual CLI and adoption stay exclusive.
-                        secondLock=new Mutex(false,@"Global\ClaudeGuardNativeSession-Studio");
-                        try{secondAcquired=secondLock.WaitOne(0);}catch(AbandonedMutexException){secondAcquired=true;}
-                        if(!secondAcquired)return RejectBeforeLaunch("The Studio Guard slot is occupied.",studioStopRequested,"capacity");
+                    if (sessionMode)
+                    {
+                        string[] slots = mode == "Launch" ? new[] { desktopSlot } :
+                            studio ? new[] { studioSlot } : new[] { desktopSlot, studioSlot };
+                        admission = GuardMutex.EnterSession(writerName, slots,
+                            launching ? GuardMutex.ForegroundWaitMs : 0, studioStopRequested);
                     }
+                    else
+                    {
+                        Mutex writer = GuardMutex.TryEnter(writerName, 0);
+                        if (writer != null) admission = new[] { writer };
+                    }
+                    if (admission == null)
+                    {
+                        if (studioStopRequested != null && studioStopRequested())
+                            return new GuardResult { Ok = true, ExitCode = 130, ShutdownStatus = "NotAttempted",
+                                Message = "The managed Claude Code request was cancelled before launch." };
+                        return RejectBeforeLaunch("The requested Guard slot or firewall writer is occupied.", studioStopRequested, "capacity");
+                    }
+                    if (mode == "Launch" || studio) owner = new ParallelRun(studio ? "Studio" : "Desktop");
                 }
 
                 string moduleRoot = WindowsModuleRoot();
@@ -400,6 +409,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                     {
                         shell.Runspace = session;
                         shell.AddScript(ReadResource("NativeGuard.ps1"), false).AddParameter("Mode", mode);
+                        if (launching) shell.AddParameter("AdmissionClock", admissionClock);
                         if (!String.IsNullOrEmpty(timeZone))
                             shell.AddParameter("TimeZoneId", timeZone);
                         if (owner != null) shell.AddParameter("ParallelOwner", owner);
@@ -423,13 +433,8 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             }
             finally
             {
-                if(owner!=null)owner.Dispose();
-                if(secondAcquired)secondLock.ReleaseMutex();
-                if(secondLock!=null)secondLock.Dispose();
-                if (lockAcquired)
-                    launchLock.ReleaseMutex();
-                if (launchLock != null)
-                    launchLock.Dispose();
+                try { if (owner != null) owner.Dispose(); }
+                finally { GuardMutex.Release(admission); }
             }
         }
 
