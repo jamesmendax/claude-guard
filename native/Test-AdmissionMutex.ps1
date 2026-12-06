@@ -5,8 +5,24 @@ $source = $source.Replace('namespace ClaudeGuardNative', 'namespace GuardAdmissi
 $fixture = @'
 namespace GuardAdmissionTests
 {
+    using System.Security.AccessControl;
+
     public static class AdmissionMutexFixture
     {
+        [DllImport("ntdll.dll", ExactSpelling = true)]
+        static extern int NtQueryObject(SafeWaitHandle handle, int infoClass, [Out] byte[] info, int length, out int returned);
+
+        static void CheckHandleRights(Mutex mutex)
+        {
+            byte[] info = new byte[56]; // PUBLIC_OBJECT_BASIC_INFORMATION
+            int returned;
+            int status = NtQueryObject(mutex.SafeWaitHandle, 0, info, info.Length, out returned);
+            Require(status == 0 && returned >= 8,
+                "ObjectBasicInformation failed with status " + status.ToString("X8") + " and length " + returned);
+            Require(BitConverter.ToUInt32(info, 4) == (uint)(MutexRights.Synchronize | MutexRights.Modify),
+                "The granted kernel handle access must be exactly Synchronize and Modify.");
+        }
+
         static void Require(bool condition, string message)
         {
             if (!condition) throw new InvalidOperationException(message);
@@ -16,6 +32,13 @@ namespace GuardAdmissionTests
         {
             string prefix = @"Local\GuardAdmissionFixture-" + Guid.NewGuid().ToString("N");
             string writer = prefix + "-writer", desktop = prefix + "-desktop", studio = prefix + "-studio";
+            if (caseName == "wrong object type")
+            {
+                using (var other = new EventWaitHandle(false, EventResetMode.ManualReset, studio))
+                    Require(GuardMutex.EnterSession(writer, new[] { desktop, studio }, 0, null) == null,
+                        "A different named kernel object was admitted as a mutex.");
+                return;
+            }
             string blocked = caseName.StartsWith("writer") ? writer : studio;
             bool deny = caseName.Contains("denied");
             bool persistent = caseName.Contains("persistent");
@@ -61,7 +84,7 @@ namespace GuardAdmissionTests
                     if (deny)
                     {
                         bool inaccessible = false;
-                        try { using (Mutex.OpenExisting(blocked, MutexRights.Synchronize | MutexRights.Modify)) {} }
+                        try { using (Mutex.OpenExisting(blocked)) {} }
                         catch (UnauthorizedAccessException) { inaccessible = true; }
                         Require(inaccessible, "The fixture kernel ACL did not deny the requested rights.");
                     }
@@ -75,6 +98,7 @@ namespace GuardAdmissionTests
                     }
                     else slots = GuardMutex.EnterSession(writer, new[] { desktop, studio }, budget, stop);
                     Require((slots == null) == (persistent || occupied || cancelled), "Unexpected admission: " + caseName);
+                    if (slots != null) foreach (Mutex slot in slots) CheckHandleRights(slot);
                     if (persistent) Require(clock.ElapsedMilliseconds >= 300 && clock.ElapsedMilliseconds < 3000, "Denial exceeded its budget.");
                     if (occupied || cancelled) Require(clock.ElapsedMilliseconds < 2500, "Occupied session or cancellation waited for the foreground deadline.");
                     if (slots != null && !limited) Require(clock.ElapsedMilliseconds >= 200, "Entered before maintenance released its lock.");
@@ -101,9 +125,13 @@ namespace GuardAdmissionTests
     }
 }
 '@
-Add-Type -TypeDefinition ($source + [Environment]::NewLine + $fixture)
+$compilerOptions = @{}
+if ($PSVersionTable.PSEdition -eq 'Core') {
+    $compilerOptions.ReferencedAssemblies = (Get-ChildItem -LiteralPath (Join-Path $PSHOME 'ref') -Filter '*.dll').FullName
+}
+Add-Type -TypeDefinition ($source + [Environment]::NewLine + $fixture) @compilerOptions
 foreach ($case in 'writer busy','writer denied','studio denied','writer denied single',
-        'studio denied persistent','limited unlocked','occupied session','writer cancelled') {
+        'studio denied persistent','limited unlocked','occupied session','writer cancelled','wrong object type') {
     [GuardAdmissionTests.AdmissionMutexFixture]::Run($case)
     "PASS admission mutex: $case"
 }

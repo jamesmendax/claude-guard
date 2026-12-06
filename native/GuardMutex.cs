@@ -1,7 +1,8 @@
 using System;
 using System.Diagnostics;
-using System.Security.AccessControl;
+using System.Runtime.InteropServices;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace ClaudeGuardNative
 {
@@ -9,15 +10,33 @@ namespace ClaudeGuardNative
     {
         public const int ForegroundWaitMs = 180000;
         private const int RetryMs = 200;
+        private const uint Synchronize = 0x00100000, MutexModifyState = 0x00000001;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafeWaitHandle CreateMutexExW(IntPtr attributes, string name, uint flags, uint desiredAccess);
 
         private static Mutex Open(string name)
         {
-            Mutex mutex;
-            if (Mutex.TryOpenExisting(name, MutexRights.Synchronize | MutexRights.Modify, out mutex))
+            if (String.IsNullOrEmpty(name) || name.IndexOf('\0') >= 0) throw new ArgumentException("Expected a mutex name.", "name");
+            // Atomically open or create with the current token's default DACL and only the two rights we use.
+            Mutex mutex = new Mutex(false);
+            try
+            {
+                using (SafeWaitHandle original = mutex.SafeWaitHandle)
+                {
+                    SafeWaitHandle named = CreateMutexExW(IntPtr.Zero, name, 0, Synchronize | MutexModifyState);
+                    int error = Marshal.GetLastWin32Error();
+                    if (named.IsInvalid)
+                    {
+                        named.Dispose();
+                        if (error == 6) throw new WaitHandleCannotBeOpenedException(); // ERROR_INVALID_HANDLE: wrong object type.
+                        throw Marshal.GetExceptionForHR(unchecked((int)0x80070000) | error, new IntPtr(-1));
+                    }
+                    mutex.SafeWaitHandle = named;
+                }
                 return mutex;
-            // Creation uses the current token's default security descriptor. An existing
-            // object created in this race is still subject to Windows access checks.
-            return new Mutex(false, name);
+            }
+            catch { mutex.Dispose(); throw; }
         }
 
         private static int Remaining(Stopwatch clock, int budget)

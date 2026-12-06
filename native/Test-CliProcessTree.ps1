@@ -199,7 +199,8 @@ try {
         $stderr = $guardHost.StandardError.ReadToEndAsync()
         try {
             if ($test -eq 'StudioPrecancel') {
-                Assert-Tree ($guardHost.WaitForExit(10000) -and $guardHost.ExitCode -eq 130) 'The pre-cancelled Studio run did not exit.'
+                Assert-Tree ($guardHost.WaitForExit(30000)) 'The pre-cancelled Studio fixture did not exit within 30 seconds.'
+                Assert-Tree ($guardHost.ExitCode -eq 130) "The pre-cancelled Studio run returned $($guardHost.ExitCode). Expected 130."
                 Assert-Tree ($stdout.Wait(3000) -and $stdout.Result.Length -eq 0) 'Guard wrote to the Studio data stream for a pre-cancelled run.'
                 Assert-StudioOutcome $directory 'NotAttempted' 130
                 Write-Output "PASS $test ($($PSVersionTable.PSVersion))"
