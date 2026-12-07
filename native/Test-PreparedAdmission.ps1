@@ -30,8 +30,9 @@ $script:coverage = 0
 $script:deny = $false
 function Get-NetFirewallRule { throw 'Unexpected query in test' }
 function Assert-GuardProfiles { $script:profiles++ }
-function Assert-GuardCoverage($specs,$names,[switch]$IncludeEvidence) {
+function Assert-GuardCoverage($specs,$names,[switch]$IncludeEvidence,[Func[bool]]$MonitorStopRequested) {
     $script:coverage++
+    if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
     if ($script:deny) { throw 'Missing effective rule' }
     if ($IncludeEvidence) { return 'fresh evidence' }
 }
@@ -64,4 +65,11 @@ foreach ($workerReply in $false,$true) {
     catch { if (-not $_.Exception.Data['StudioStopRequested']) { throw } }
 }
 if ($script:coverage -ne 3) { throw 'A confirmed Studio stop retried the local firewall check instead of closing the job' }
+[ClaudeGuardNative.PreparedFirewallReader]::Ready = $false
+$script:stopPolls = 0
+try {
+    Assert-GuardNativeCoverage $state $context -MonitorStopRequested { $script:stopPolls++; $script:stopPolls -ge 2 }
+    throw 'The local check did not receive the monitor stop callback'
+} catch { if (-not $_.Exception.Data['StudioStopRequested']) { throw } }
+if ($script:coverage -ne 4 -or $script:stopPolls -ne 2) { throw 'The stop did not occur during local fallback verification' }
 'PASS: Prepared admission enforces adapter identity, transports every scope, and falls back to fresh local checks.'

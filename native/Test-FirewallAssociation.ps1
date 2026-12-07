@@ -35,3 +35,40 @@ $queries.Clear()
 $null = @(Get-GuardRecordedActiveRules @('Earlier-Rule-Identity'))
 if ($queries.Count -ne 1 -or $queries[0] -cne 'Earlier-Rule-Identity') { throw 'Earlier rule names lost their exact query path.' }
 'PASS recorded ActiveStore rule lookup: exact saved membership, unexpected extra rule, duplicate and fallback.'
+
+# Load the real cancellation exception used by the owning Studio job, without starting Guard.
+$native = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'NativeGuard.ps1'), [ref]$null, [ref]$null)
+$active = $native.Find({ param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-GuardStudioRunActive'
+}, $false)
+. ([scriptblock]::Create($active.Extent.Text))
+
+function Read-FixtureFilter {
+    param([Parameter(ValueFromPipeline)]$Rule)
+    begin { $script:filterReads++ }
+    process { [pscustomobject]@{ InstanceID = $Rule.Name } }
+}
+foreach ($type in 'Application','Address','Interface','InterfaceType','Port','Security','Service') {
+    Set-Alias -Name "Get-NetFirewall${type}Filter" -Value Read-FixtureFilter -Scope Script
+}
+$scope = @{ Alias='Fixture'; Program='fixture.exe'; RequireEnforced=$true }
+foreach ($stopAfter in 0, 3, 7) {
+    $queries.Clear()
+    $script:filterReads = 0
+    # Incomplete wildcard results would normally trigger an exact-name fallback.
+    $ruleMode = if ($stopAfter -eq 0) { 'missing' } else { 'valid' }
+    $stop = [Func[bool]]{ $queries.Count -gt 0 -and $script:filterReads -ge $stopAfter }
+    $partial = [Collections.Generic.List[object]]::new()
+    $cancelled = $false
+    try {
+        Assert-GuardCoverage @($scope) $names -IncludeEvidence -MonitorStopRequested $stop |
+            ForEach-Object { $partial.Add($_) }
+    } catch [OperationCanceledException] {
+        $cancelled = $_.Exception.Data['StudioStopRequested'] -eq $true
+    }
+    if (!$cancelled -or $partial.Count -or $queries.Count -ne 1 -or $script:filterReads -ne $stopAfter) {
+        throw "The Studio monitor failed to stop after $stopAfter filter reads without releasing partial evidence."
+    }
+}
+'PASS authenticated Studio monitor stop before rule retry, between filter families, and after the final filter.'

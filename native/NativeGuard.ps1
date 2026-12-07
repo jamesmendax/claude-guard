@@ -632,7 +632,7 @@ function Assert-GuardNativeCoverage($State, $Context, [switch]$Direct, [switch]$
         Assert-GuardProfiles
         $checkingProfiles = $false
         if ($IncludeEvidence) { return (Assert-GuardCoverage $Context.Rules @($State.Rules) -IncludeEvidence) }
-        Assert-GuardCoverage $Context.Rules @($State.Rules)
+        Assert-GuardCoverage $Context.Rules @($State.Rules) -MonitorStopRequested $MonitorStopRequested
     } catch {
         $readDenied = Test-GuardFirewallReadDenied $_
         if ($checkingProfiles) { $_.Exception.Data['FirewallRepairUnavailable'] = $true }

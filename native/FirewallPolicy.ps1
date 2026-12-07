@@ -62,7 +62,7 @@ function Assert-GuardProfiles {
     }
 }
 
-function Get-GuardFirewallFilters($Rules) {
+function Get-GuardFirewallFilters($Rules, [Func[bool]]$MonitorStopRequested) {
     $commands = @{
         Application = 'Get-NetFirewallApplicationFilter'
         Address = 'Get-NetFirewallAddressFilter'
@@ -74,6 +74,7 @@ function Get-GuardFirewallFilters($Rules) {
     }
     $filters = @{}
     foreach ($type in $commands.Keys) {
+        if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
         $command = $commands[$type]
         $index = @{}
         foreach ($filter in @($Rules | & $command -ErrorAction Stop)) {
@@ -84,10 +85,12 @@ function Get-GuardFirewallFilters($Rules) {
         }
         $filters[$type] = $index
     }
+    if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
     $filters
 }
 
-function Get-GuardRecordedActiveRules([string[]]$Names) {
+function Get-GuardRecordedActiveRules([string[]]$Names, [Func[bool]]$MonitorStopRequested) {
+    if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
     $wanted = [Collections.Generic.HashSet[string]]::new($Names, [StringComparer]::OrdinalIgnoreCase)
     $generations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($name in $Names) {
@@ -101,6 +104,7 @@ function Get-GuardRecordedActiveRules([string[]]$Names) {
             $selected = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name ([string[]]$generations) -ErrorAction Stop |
                 Where-Object { $wanted.Contains([string]$_.Name) })
         } catch { $selected = @() }
+        if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
         $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($rule in $selected) {
             if (!$seen.Add([string]$rule.Name)) { throw 'Windows returned an ambiguous effective firewall rule.' }
@@ -234,7 +238,8 @@ function Get-GuardReusableRules($Specifications, [string[]]$CandidateNames) {
     }
 }
 
-function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$DuringRefresh, [switch]$IncludeEvidence) {
+function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$DuringRefresh, [switch]$IncludeEvidence,
+        [Func[bool]]$MonitorStopRequested) {
     $names = @($RuleNames | Sort-Object -Unique)
     if (!$names.Count -or $names.Count -ne $RuleNames.Count -or
         @($names | Where-Object { $_ -cnotmatch '^[A-Za-z0-9-]{1,128}$' }).Count) {
@@ -247,11 +252,12 @@ function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$Du
 
     # Associated effective-store queries also work for standard users, unlike
     # querying every filter in that store.
-    $rules = @(Get-GuardRecordedActiveRules $names)
+    $rules = @(Get-GuardRecordedActiveRules $names -MonitorStopRequested $MonitorStopRequested)
+    if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
     if ($rules.Count -ne $names.Count) {
         throw 'Windows is missing a recorded firewall rule.'
     }
-    $filters = Get-GuardFirewallFilters $rules
+    $filters = Get-GuardFirewallFilters $rules -MonitorStopRequested $MonitorStopRequested
     $recorded = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($name in $names) { $null = $recorded.Add($name) }
     if ($IncludeEvidence) {
