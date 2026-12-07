@@ -217,7 +217,13 @@ namespace ClaudeGuardNative
         public static bool TryCoverage(string[] names, string[] aliases, string[] programs, string[] packages,
             string[] remotes, bool[] enforced)
         {
-            try { return Request(Coverage, Pack(names, aliases, programs, packages, remotes, enforced)); }
+            return TryCoverage(names, aliases, programs, packages, remotes, enforced, null);
+        }
+
+        public static bool TryCoverage(string[] names, string[] aliases, string[] programs, string[] packages,
+            string[] remotes, bool[] enforced, Func<bool> monitorStopRequested)
+        {
+            try { return Request(Coverage, Pack(names, aliases, programs, packages, remotes, enforced), monitorStopRequested); }
             catch (Exception) { return false; }
         }
 
@@ -290,7 +296,7 @@ namespace ClaudeGuardNative
             }
         }
 
-        private static bool Request(byte op, byte[] payload)
+        private static bool Request(byte op, byte[] payload, Func<bool> monitorStopRequested = null)
         {
             try
             {
@@ -314,7 +320,7 @@ namespace ClaudeGuardNative
                         Transfer(pipe, header, true, clock, budget);
                         if (payload != null) Transfer(pipe, payload, true, clock, budget);
                         byte[] reply = new byte[49];
-                        Transfer(pipe, reply, false, clock, budget);
+                        Transfer(pipe, reply, false, clock, budget, monitorStopRequested);
                         bool verified = reply[0] == 1 && Matches(reply, 1, Stamp.Value) && Matches(reply, 33, nonce);
                         Transfer(pipe, new byte[] { 1 }, true, clock, budget);
                         if (op == Shutdown) return verified && WaitForSingleObject(process, 2500) == 0;
@@ -331,7 +337,8 @@ namespace ClaudeGuardNative
             return true;
         }
 
-        private static void Transfer(PipeStream pipe, byte[] data, bool write, Stopwatch clock, int budget)
+        private static void Transfer(PipeStream pipe, byte[] data, bool write, Stopwatch clock, int budget,
+            Func<bool> monitorStopRequested = null)
         {
             int offset = 0;
             while (offset < data.Length)
@@ -342,7 +349,27 @@ namespace ClaudeGuardNative
                     pipe.BeginRead(data, offset, data.Length - offset, null, null);
                 using (WaitHandle done = operation.AsyncWaitHandle)
                 {
-                    if (!done.WaitOne(remaining)) throw new TimeoutException();
+                    try
+                    {
+                        while (!done.WaitOne(monitorStopRequested == null ? remaining : Math.Min(200, remaining)))
+                        {
+                            remaining = budget - (int)clock.ElapsedMilliseconds;
+                            if (remaining <= 0) throw new TimeoutException();
+                            if (monitorStopRequested != null && monitorStopRequested()) throw new OperationCanceledException();
+                        }
+                    }
+                    catch
+                    {
+                        // The pipe has one pending transfer. Join its completion before releasing the
+                        // event that the Framework I/O completion callback still needs to signal.
+                        if (!CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero) && Marshal.GetLastWin32Error() != 1168)
+                            pipe.Dispose();
+                        done.WaitOne();
+                        try { if (write) pipe.EndWrite(operation); else pipe.EndRead(operation); }
+                        catch (IOException) { }
+                        catch (ObjectDisposedException) { }
+                        throw;
+                    }
                     if (write) { pipe.EndWrite(operation); return; }
                     int read = pipe.EndRead(operation);
                     if (read <= 0) throw new EndOfStreamException();
@@ -520,6 +547,7 @@ namespace ClaudeGuardNative
             ref StartupInfo startup, out ProcessInfo child);
         [DllImport("kernel32.dll")] private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
         [DllImport("kernel32.dll")] private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CancelIoEx(SafePipeHandle pipe, IntPtr overlapped);
         [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
         private static extern SafeWaitHandle OpenMutexW(uint access, bool inherit, string name);

@@ -711,7 +711,7 @@ namespace ClaudeGuardNative
                         timing.Enter("HTTP", sw.ElapsedMilliseconds);
                         string request = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                             "Host: " + targetHost + "\r\n" +
-                            "User-Agent: ClaudeGuardNative/2.0.16\r\n" +
+                            "User-Agent: ClaudeGuardNative/2.0.17\r\n" +
                             "Accept: text/plain\r\n" +
                             "Connection: close\r\n\r\n";
                         byte[] payload = Encoding.ASCII.GetBytes(request);

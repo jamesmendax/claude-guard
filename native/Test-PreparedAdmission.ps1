@@ -4,14 +4,16 @@ $tokens = $null
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'NativeGuard.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
-$definition = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-GuardNativeCoverage' }, $true)
-. ([scriptblock]::Create($definition.Extent.Text))
+foreach ($name in 'Assert-GuardNativeCoverage','Assert-GuardStudioRunActive') {
+    $definition = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
 Add-Type -TypeDefinition @'
 namespace ClaudeGuardNative {
     public static class PreparedFirewallReader {
         public static int Calls;
         public static bool Ready;
-        public static bool TryCoverage(string[] names, string[] aliases, string[] programs, string[] packages, string[] remotes, bool[] enforced) {
+        public static bool TryCoverage(string[] names, string[] aliases, string[] programs, string[] packages, string[] remotes, bool[] enforced, System.Func<bool> monitorStop) {
             Calls++;
             if (names.Length != 2 || aliases.Length != 2 || programs.Length != 2 || packages.Length != 2 || remotes.Length != 2 || enforced.Length != 2 ||
                 programs[0] != "first.exe" || !string.IsNullOrEmpty(programs[1]) || !string.IsNullOrEmpty(packages[0]) || packages[1] != "second" ||
@@ -56,4 +58,10 @@ $script:deny = $true
 try { Assert-GuardNativeCoverage $state $context; throw 'Accepted missing rule after helper loss' }
 catch { if ($_.Exception.Message -ne 'Missing effective rule') { throw } }
 if ($script:profiles -ne 3 -or $script:coverage -ne 3) { throw 'Local fallback did not perform both live checks' }
+foreach ($workerReply in $false,$true) {
+    [ClaudeGuardNative.PreparedFirewallReader]::Ready = $workerReply
+    try { Assert-GuardNativeCoverage $state $context -MonitorStopRequested { $true }; throw 'A Studio stop was missed' }
+    catch { if (-not $_.Exception.Data['StudioStopRequested']) { throw } }
+}
+if ($script:coverage -ne 3) { throw 'A confirmed Studio stop retried the local firewall check instead of closing the job' }
 'PASS: Prepared admission enforces adapter identity, transports every scope, and falls back to fresh local checks.'

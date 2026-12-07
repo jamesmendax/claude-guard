@@ -601,7 +601,7 @@ function Get-GuardFirewallProof($State, $Context, $Membership) {
     '{0}.{1}' -f (Get-GuardFirewallTopologyDigest $State $Context), [Convert]::ToBase64String($encoded)
 }
 
-function Assert-GuardNativeCoverage($State, $Context, [switch]$Direct, [switch]$IncludeEvidence) {
+function Assert-GuardNativeCoverage($State, $Context, [switch]$Direct, [switch]$IncludeEvidence, [Func[bool]]$MonitorStopRequested) {
     $script:GuardFirewallReaderProcessId = 0
     foreach ($adapter in $Context.Adapters) {
         if ($adapter.Ipv4Present -eq $false) { continue }
@@ -618,7 +618,10 @@ function Assert-GuardNativeCoverage($State, $Context, [switch]$Direct, [switch]$
                 # covers only this call. Any failure repeats the original checks locally.
                 $accepted = [ClaudeGuardNative.PreparedFirewallReader]::TryCoverage([string[]]$State.Rules,
                     [string[]]$specs.Alias, [string[]]$specs.Program, [string[]]$specs.Package,
-                    [string[]]$specs.RemoteAddress, [bool[]]$specs.RequireEnforced)
+                    [string[]]$specs.RemoteAddress, [bool[]]$specs.RequireEnforced, $MonitorStopRequested)
+                # A Studio stop during the read goes through the owning job's confirmed shutdown.
+                # A lost or incomplete reply still requires the full local check.
+                if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
                 if ($accepted) { return }
             }
             if (-not (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue)) {
@@ -1428,6 +1431,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         $seen = $false
         $wokeByEvent = $false
         do {
+            if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
             if ($Cli) {
                 if ($cliJob.GetActiveProcessCount() -eq 0) {
                     $cliJob.StopAndConfirm(1000 * $script:GuardShutdownConfirmSeconds)
@@ -1463,7 +1467,8 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 @($running | Where-Object { $_.Path -and $context.Inventory.Programs -inotcontains $_.Path }).Count
             $cached = if (-not $needFullInventory) { $context.Inventory }
             $current = Get-GuardNativeContext ([string]$state.VpnGuid) -CachedInventory $cached -CoverageOnly
-            Assert-GuardNativeCoverage $currentState $current
+            if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
+            Assert-GuardNativeCoverage $currentState $current -MonitorStopRequested $StudioStopRequested
             $rules = $currentRules
             if ($needFullInventory) {
                 $inventoryClock.Restart()

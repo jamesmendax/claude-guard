@@ -333,6 +333,14 @@ function Test-GuardPathWithin([string]$Path, [string]$Root) {
     $Path.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Get-GuardSignaturePublisher($Signature) {
+    $certificate = $Signature.SignerCertificate
+    if ($Signature.Status -eq 'Valid' -and $certificate -and
+        $certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ceq 'Anthropic, PBC') {
+        $certificate.Subject
+    }
+}
+
 function Test-GuardAnthropicSignature([string]$Path, [string]$ExpectedPublisher) {
     if ($Path -notmatch '^[A-Za-z]:\\' -or [IO.Path]::GetExtension($Path) -ine '.exe') { return $false }
     Initialize-GuardApplicationInterop
@@ -344,19 +352,63 @@ function Test-GuardAnthropicSignature([string]$Path, [string]$ExpectedPublisher)
             return $cached.Valid -and (!$ExpectedPublisher -or $cached.Publisher -ceq $ExpectedPublisher)
         }
         $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
-        $certificate = $signature.SignerCertificate
-        $valid = $signature.Status -eq 'Valid' -and $certificate -and (
-            $certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ceq 'Anthropic, PBC'
-        )
-        if ($revision -and $revision -cne [ClaudeGuardNative.ApplicationInterop]::FileRevision($Path)) { return $false }
-        $publisher = if ($valid) { $certificate.Subject }
+        $publisher = Get-GuardSignaturePublisher $signature
         if ($revision) {
-            $script:GuardSignatureCache[$Path] = @{ Revision = $revision; Valid = $valid; Publisher = $publisher }
+            if ($revision -cne [ClaudeGuardNative.ApplicationInterop]::FileRevision($Path)) { return $false }
+            $script:GuardSignatureCache[$Path] = @{ Revision = $revision; Valid = [bool]$publisher; Publisher = $publisher }
         }
-        return $valid -and (!$ExpectedPublisher -or $publisher -ceq $ExpectedPublisher)
+        return $publisher -and (!$ExpectedPublisher -or $publisher -ceq $ExpectedPublisher)
     } catch {
         return $false
     }
+}
+
+function Start-GuardSignatureCheck($Checks, [string]$Path) {
+    if ($Checks.Unavailable -or $Checks.Pending.Count -ge 2 -or $Checks.Pending.ContainsKey($Path) -or
+        $Path -notmatch '^[A-Za-z]:\\.*\.exe$') { return }
+    $shell = $null
+    try {
+        $revision = [ClaudeGuardNative.ApplicationInterop]::FileRevision($Path)
+        if (!$revision -or ($script:GuardSignatureCache -and $script:GuardSignatureCache[$Path].Revision -ceq $revision)) { return }
+        if (!$Checks.Pool) {
+            $state = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
+            $state.Variables.Add([System.Management.Automation.Runspaces.SessionStateVariableEntry]::new('PSModuleAutoLoadingPreference', 'None', 'Load only the inbox signature module.'))
+            $module = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'
+            $state.ImportPSModule([string[]]@($module))
+            $Checks.Pool = [RunspaceFactory]::CreateRunspacePool(1, 2, $state, $Host)
+            $Checks.Pool.Open()
+        }
+        $shell = [PowerShell]::Create()
+        $shell.RunspacePool = $Checks.Pool
+        $null = $shell.AddScript({
+            param([string]$Path, [string]$Revision)
+            if ([ClaudeGuardNative.ApplicationInterop]::FileRevision($Path) -cne $Revision) { return }
+            $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            if ([ClaudeGuardNative.ApplicationInterop]::FileRevision($Path) -ceq $Revision) { $signature }
+        }.ToString()).AddArgument($Path).AddArgument($revision)
+        $Checks.Pending[$Path] = @{ Shell=$shell; Async=$shell.BeginInvoke(); Revision=$revision }
+        $shell = $null
+    } catch {
+        if (!$Checks.Pool -or $Checks.Pool.RunspacePoolStateInfo.State -ne 'Opened') { $Checks.Unavailable = $true }
+    } finally {
+        if ($shell) { try { $shell.Dispose() } catch { } }
+    }
+}
+
+function Receive-GuardSignatureCheck($Checks, [string]$Path) {
+    $check = $Checks.Pending[$Path]
+    if (!$check) { return }
+    $Checks.Pending.Remove($Path)
+    try {
+        $result = @($check.Shell.EndInvoke($check.Async))
+        if ($check.Shell.HadErrors -or $result.Count -ne 1 -or $result[0].Path -ine $Path) { return }
+        $publisher = Get-GuardSignaturePublisher $result[0]
+        if (!$publisher -or $check.Revision -cne [ClaudeGuardNative.ApplicationInterop]::FileRevision($Path)) { return }
+        if (-not $script:GuardSignatureCache) { $script:GuardSignatureCache = @{} }
+        $script:GuardSignatureCache[$Path] = @{ Revision=$check.Revision; Valid=$true; Publisher=$publisher }
+    } catch {
+        # Leave the existing synchronous check responsible for an unusable speculative result.
+    } finally { try { $check.Shell.Dispose() } catch { } }
 }
 
 function Get-GuardInstallationExecutables([string]$Root) {
@@ -504,6 +556,17 @@ function Get-GuardRegisteredCoworkServices {
 
 function Get-GuardInventory {
     Initialize-GuardApplicationInterop
+    $checks = @{ Pending=@{}; Pool=$null; Unavailable=$false }
+    try { Get-GuardInventoryWithSignatures $checks }
+    finally {
+        foreach ($check in $checks.Pending.Values) { try { $check.Shell.Dispose() } catch { } }
+        if ($checks.Pool) { try { $checks.Pool.Dispose() } catch { } }
+    }
+}
+
+function Get-GuardInventoryWithSignatures($Checks) {
+    $earlyCli = Get-Command -Name 'claude.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($earlyCli) { Start-GuardSignatureCheck $Checks $earlyCli.Path }
     $programs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $roots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $desktopPaths = [Collections.Generic.List[string]]::new()
@@ -540,10 +603,6 @@ function Get-GuardInventory {
         $root = [IO.Path]::GetFullPath($package.InstallLocation).TrimEnd('\')
         $resolvedRoot = [ClaudeGuardNative.ApplicationInterop]::FinalPath($root)
         Add-GuardInstallInventory $root $programs $roots
-        foreach ($path in Get-GuardDesktopCodeExecutables $local $package.PackageFamilyName $desktopCodeRoots) {
-            $null = $programs.Add($path)
-            $null = $desktopCodePaths.Add($path)
-        }
         $packages.Add([pscustomobject]@{
             Family = $package.PackageFamilyName
             Root = $root
@@ -557,9 +616,20 @@ function Get-GuardInventory {
                 if (-not $programs.Contains($path)) { throw 'Windows did not expose the registered Claude Desktop executable.' }
                 $desktopPaths.Add($path)
                 if ($direct) { $directDesktops[$path] = Join-Path $resolvedRoot $path.Substring($root.Length + 1) }
+                try {
+                    $resolved = [ClaudeGuardNative.ApplicationInterop]::FinalPath($path)
+                    if ($programs.Contains($resolved) -and (!$direct -or $resolved -ieq $directDesktops[$path])) {
+                        Start-GuardSignatureCheck $Checks $resolved
+                    }
+                } catch { # The later classification resolves and verifies this path independently.
+                }
             } elseif ($direct) {
                 throw 'The registered Claude Desktop launcher resolves outside its registered package.'
             }
+        }
+        foreach ($path in Get-GuardDesktopCodeExecutables $local $package.PackageFamilyName $desktopCodeRoots) {
+            $null = $programs.Add($path)
+            $null = $desktopCodePaths.Add($path)
         }
     }
 
@@ -590,6 +660,7 @@ function Get-GuardInventory {
             throw 'The registered Claude Desktop executable resolved outside its expected installed path.'
         }
         $publisher = if ($registeredPath) { $directPublisher }
+        if ($programs.Contains($resolved)) { Receive-GuardSignatureCheck $Checks $resolved }
         if (!$programs.Contains($resolved) -or -not (Test-GuardAnthropicSignature $resolved $publisher)) {
             if ($publisher) { throw 'The registered Claude Desktop executable signature could not be verified.' }
             continue
@@ -605,6 +676,7 @@ function Get-GuardInventory {
     $cliProcessPaths = @()
     $command = Get-Command -Name 'claude.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $cliDiscovery = if ($command) { 'Rejected' } else { 'Missing' }
+    if ($command) { Receive-GuardSignatureCheck $Checks $command.Path }
     if ($command -and (Test-GuardAnthropicSignature $command.Path)) {
         $resolved = [ClaudeGuardNative.ApplicationInterop]::FinalPath($command.Path)
         if ($resolved -ieq $command.Path -or (Test-GuardAnthropicSignature $resolved)) {

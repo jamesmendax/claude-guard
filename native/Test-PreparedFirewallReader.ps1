@@ -95,6 +95,24 @@ foreach ($family in 'Application','Address','Interface','InterfaceType','Port','
     'PASS prepared firewall reader: complete coverage, fresh negation, fresh profiles, strict payload, untrusted host.'
 } finally { $session.Dispose() }
 
+# An in-flight monitor read must return control to the job owner on a stop request.
+$pipeName = 'GuardMonitorStopFixture-' + [guid]::NewGuid().ToString('N')
+$pipeOptions = [IO.Pipes.PipeOptions]::Asynchronous
+$server = [IO.Pipes.NamedPipeServerStream]::new($pipeName, 'InOut', 1, 'Byte', $pipeOptions)
+$client = [IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, 'InOut', $pipeOptions)
+try {
+    $connection = $server.BeginWaitForConnection($null, $null)
+    $client.Connect(3000)
+    $server.EndWaitForConnection($connection)
+    $transfer = $type.GetMethod('Transfer', $flags)
+    $waitArgs = [object[]]@($client, [byte[]]::new(49), $false, [Diagnostics.Stopwatch]::StartNew(), 3000, [Func[bool]]{ $true })
+    $cancelled = $false
+    try { $null = $transfer.Invoke($null, $waitArgs) }
+    catch { $cancelled = $_.Exception.GetBaseException() -is [OperationCanceledException] }
+    if (!$cancelled) { throw 'An incomplete monitor reply did not yield to the verified stop request.' }
+    'PASS an in-flight monitor read cannot supply coverage after a stop request.'
+} finally { $server.Dispose(); $client.Dispose() }
+
 # Run the production process-creation method from a launcher which exits immediately.
 # Both executables are inert fixtures. No installed Guard, firewall, or Claude is invoked.
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('GuardDispatchFixture-' + [guid]::NewGuid().ToString('N'))

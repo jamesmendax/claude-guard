@@ -87,6 +87,29 @@ function Get-GuardFirewallFilters($Rules) {
     $filters
 }
 
+function Get-GuardRecordedActiveRules([string[]]$Names) {
+    $wanted = [Collections.Generic.HashSet[string]]::new($Names, [StringComparer]::OrdinalIgnoreCase)
+    $generations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $Names) {
+        if ($name -cnotmatch '^(ClaudeGuardNative-Block-[a-f0-9]{32})-[0-9]+$') {
+            return @(Get-NetFirewallRule -PolicyStore ActiveStore -Name $Names -ErrorAction Stop)
+        }
+        $null = $generations.Add($Matches[1] + '-*')
+    }
+    if ($generations.Count -lt $Names.Count) {
+        try {
+            $selected = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name ([string[]]$generations) -ErrorAction Stop |
+                Where-Object { $wanted.Contains([string]$_.Name) })
+        } catch { $selected = @() }
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($rule in $selected) {
+            if (!$seen.Add([string]$rule.Name)) { throw 'Windows returned an ambiguous effective firewall rule.' }
+        }
+        if ($selected.Count -eq $Names.Count) { return $selected }
+    }
+    Get-NetFirewallRule -PolicyStore ActiveStore -Name $Names -ErrorAction Stop
+}
+
 function Get-GuardFirewallKey([string]$Alias, [string]$Program, [string]$Package, [string]$RemoteAddress) {
     $separator = [string][char]31
     $Alias, $Program, $Package, $RemoteAddress -join $separator
@@ -224,7 +247,7 @@ function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$Du
 
     # Associated effective-store queries also work for standard users, unlike
     # querying every filter in that store.
-    $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name $names -ErrorAction Stop)
+    $rules = @(Get-GuardRecordedActiveRules $names)
     if ($rules.Count -ne $names.Count) {
         throw 'Windows is missing a recorded firewall rule.'
     }

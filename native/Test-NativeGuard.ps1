@@ -592,7 +592,8 @@ Assert-Check (
     foreach ($definition in $inventoryAst.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-            $node.Name -in @('Initialize-GuardApplicationInterop', 'Get-GuardInventory')
+            $node.Name -in @('Initialize-GuardApplicationInterop', 'Get-GuardInventory', 'Get-GuardInventoryWithSignatures',
+                'Start-GuardSignatureCheck', 'Receive-GuardSignatureCheck', 'Get-GuardSignaturePublisher')
     }, $false)) {
         . ([scriptblock]::Create($definition.Extent.Text))
     }
