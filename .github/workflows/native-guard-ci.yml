@@ -64,19 +64,28 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          .\native\Test-LocalStartupPolicy.ps1
-          .\native\Test-ExitHistory.ps1
-          .\native\Test-ConsentCoverage.ps1
-          .\native\Test-ConsentRunspace.ps1
-          .\native\Test-CaptureImageWindow.ps1
-          .\native\Test-ParallelAlias.ps1
-          .\native\Test-ParallelGuard.ps1
-          .\native\Test-ParallelOutcome.ps1
-          .\native\Test-ParallelRouting.ps1
-          .\native\Test-ParallelTimeZone.ps1
-          .\native\Test-LaunchWindow.ps1
-          .\native\Test-JobShutdown.ps1
-          .\native\Test-AdmissionMutex.ps1
+          $engine = Join-Path $PSHOME 'powershell.exe'
+          $suites = @(
+            'Test-LocalStartupPolicy.ps1'
+            'Test-ExitHistory.ps1'
+            'Test-ConsentCoverage.ps1'
+            'Test-ConsentRunspace.ps1'
+            'Test-CaptureImageWindow.ps1'
+            'Test-ParallelAlias.ps1'
+            'Test-ParallelGuard.ps1'
+            'Test-ParallelOutcome.ps1'
+            'Test-ParallelRouting.ps1'
+            'Test-ParallelTimeZone.ps1'
+            'Test-LaunchWindow.ps1'
+            'Test-JobShutdown.ps1'
+            'Test-AdmissionMutex.ps1'
+          )
+          # Some suites load the built assembly while others define fixture types with the same names.
+          foreach ($suite in $suites) {
+            $command = "`$ErrorActionPreference = 'Stop'; & (Join-Path '.\native' '$suite')"
+            & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $command
+            if ($LASTEXITCODE -ne 0) { throw "$suite failed with exit code $LASTEXITCODE." }
+          }
 
       - name: Upload Native Guard build artifacts
         uses: actions/upload-artifact@v4
