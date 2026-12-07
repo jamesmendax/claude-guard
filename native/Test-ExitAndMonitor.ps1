@@ -1,13 +1,13 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param()
+param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.0.16-x64.exe'))
 
 $ErrorActionPreference = 'Stop'
 
 # The compiled Guard uses .NET Framework and its WPF controls need an STA thread.
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    & $windowsPowerShell -NoProfile -NonInteractive -STA -ExecutionPolicy RemoteSigned -File $PSCommandPath
+    & $windowsPowerShell -NoProfile -NonInteractive -STA -ExecutionPolicy RemoteSigned -File $PSCommandPath -ConsoleExe $ConsoleExe
     if ($LASTEXITCODE -ne 0) { throw "The Windows PowerShell tests exited with code $LASTEXITCODE." }
     return
 }
@@ -33,8 +33,6 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
     throw "Expected failure containing '$Expected'."
 }
 
-$buildDir = Join-Path $PSScriptRoot '.build'
-$consoleExe = Join-Path $buildDir 'ClaudeGuardNativeConsole-2.0.15-x64.exe'
 if (-not (Test-Path -LiteralPath $consoleExe -PathType Leaf)) {
     throw "Build Native Guard first with ./native/Build-NativeGuard.ps1 (missing $consoleExe)."
 }

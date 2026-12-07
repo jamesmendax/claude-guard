@@ -611,6 +611,21 @@ function Assert-GuardNativeCoverage($State, $Context, [switch]$Direct, [switch]$
     }
     $checkingProfiles = $true
     try {
+        if ($GuardPreparedFirewall) {
+            if (-not $Direct -and -not $IncludeEvidence) {
+                $specs = @($Context.Rules)
+                # Typed columns preserve empty program/package scopes. A fresh worker reply
+                # covers only this call. Any failure repeats the original checks locally.
+                $accepted = [ClaudeGuardNative.PreparedFirewallReader]::TryCoverage([string[]]$State.Rules,
+                    [string[]]$specs.Alias, [string[]]$specs.Program, [string[]]$specs.Package,
+                    [string[]]$specs.RemoteAddress, [bool[]]$specs.RequireEnforced)
+                if ($accepted) { return }
+            }
+            if (-not (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue)) {
+                $module = [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell\v1.0\Modules\NetSecurity\NetSecurity.psd1')
+                Import-Module -Name $module -Global -ErrorAction Stop
+            }
+        }
         Assert-GuardProfiles
         $checkingProfiles = $false
         if ($IncludeEvidence) { return (Assert-GuardCoverage $Context.Rules @($State.Rules) -IncludeEvidence) }

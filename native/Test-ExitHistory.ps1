@@ -1,17 +1,16 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param()
+param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.0.16-x64.exe'))
 
 $ErrorActionPreference = 'Stop'
 
 if ($PSVersionTable.PSEdition -ne 'Desktop') {
     $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $PSCommandPath
+    & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $PSCommandPath -ConsoleExe $ConsoleExe
     if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell tests exited with code $LASTEXITCODE." }
     return
 }
 
-$consoleExe = Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.0.15-x64.exe'
 if (-not (Test-Path -LiteralPath $consoleExe -PathType Leaf)) {
     throw "Build Native Guard first (missing $consoleExe)."
 }

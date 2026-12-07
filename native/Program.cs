@@ -15,8 +15,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.0.15.0")]
-[assembly: AssemblyFileVersion("2.0.15.0")]
+[assembly: AssemblyVersion("2.0.16.0")]
+[assembly: AssemblyFileVersion("2.0.16.0")]
 
 namespace ClaudeGuardNative
 {
@@ -95,7 +95,7 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.0.15";
+        internal const string VersionText = "2.0.16";
 
         internal static ExitProbeResult CheckExit(ExitPolicy policy)
         {
@@ -330,16 +330,17 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             return Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "Modules");
         }
 
-        private static Runspace OpenWindowsChecksRunspace(string moduleRoot)
+        private static Runspace OpenWindowsChecksRunspace(string moduleRoot, bool preparedFirewall = false, bool readTaskStatus = true)
         {
             string schedPath = Path.Combine(moduleRoot, "ScheduledTasks", "ScheduledTasks.psd1");
-            string[] modules = File.Exists(schedPath)
-                ? new[] { "CimCmdlets", "NetAdapter", "NetTCPIP", "NetSecurity", "Appx", "ScheduledTasks" }
-                : new[] { "CimCmdlets", "NetAdapter", "NetTCPIP", "NetSecurity", "Appx" };
-            Runspace session = RunspaceFactory.CreateRunspace(CreateSessionState(modules));
+            var modules = new System.Collections.Generic.List<string> { "CimCmdlets", "NetAdapter", "NetTCPIP", "Appx" };
+            if (!preparedFirewall) modules.Add("NetSecurity");
+            if (readTaskStatus && File.Exists(schedPath)) modules.Add("ScheduledTasks");
+            Runspace session = RunspaceFactory.CreateRunspace(CreateSessionState(modules.ToArray()));
             try
             {
                 session.Open();
+                session.SessionStateProxy.SetVariable("GuardPreparedFirewall", preparedFirewall);
                 using (PowerShell shell = PowerShell.Create())
                 {
                     shell.Runspace = session;
@@ -404,7 +405,10 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 }
 
                 string moduleRoot = WindowsModuleRoot();
-                using (Runspace session = OpenWindowsChecksRunspace(moduleRoot))
+                bool preparedFirewall = (sessionMode || mode.StartsWith("Status", StringComparison.Ordinal)) && !IsElevated();
+                if (preparedFirewall) PreparedFirewallReader.Start();
+                using (Runspace session = OpenWindowsChecksRunspace(moduleRoot, preparedFirewall,
+                    mode != "LaunchCli" || onMonitoringUpdate != null))
                 {
                     using (PowerShell shell = PowerShell.Create())
                     {
@@ -521,6 +525,30 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             return null;
         }
 
+        // Windows starts the windowless GUI entry in this user's interactive session.
+        // Portable copies and administrative maintenance processes never register themselves.
+        internal static void RememberPrewarmAtLogon()
+        {
+            string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                "Claude Guard Native", VersionText);
+            string gui = Path.Combine(directory, "ClaudeGuardNative.exe");
+            if ((!String.Equals(Application.ExecutablePath, gui, StringComparison.OrdinalIgnoreCase) && !IsInstalledConsole()) ||
+                !File.Exists(gui)) return;
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                {
+                    const string name = "Claude Guard Prewarm";
+                    string value = "\"" + gui + "\" --prewarm";
+                    if (key != null && !String.Equals(key.GetValue(name) as string, value, StringComparison.OrdinalIgnoreCase))
+                        key.SetValue(name, value, Microsoft.Win32.RegistryValueKind.String);
+                }
+            }
+            catch (UnauthorizedAccessException) { }
+            catch (System.Security.SecurityException) { }
+            catch (IOException) { }
+        }
+
         internal static string RunElevatedConsoleMaintenance(string consolePath, string arguments)
         {
             try
@@ -629,6 +657,19 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
         [STAThread]
         private static int Main(string[] args)
         {
+            if (args.Length == 1 && args[0] == "--prewarm-worker")
+                return PreparedFirewallReader.RunWorker();
+            if (args.Length == 1 && args[0] == "--prewarm")
+            {
+                if (GuardEngine.IsElevated()) return 1;
+                GuardEngine.RememberPrewarmAtLogon();
+                PreparedFirewallReader.StartAndDispatch();
+                return 0;
+            }
+            if (args.Length == 1 && args[0] == "--prewarm-status")
+                return PreparedFirewallReader.Ready() ? 0 : 1;
+            if (args.Length == 1 && args[0] == "--stop-prewarm")
+                return PreparedFirewallReader.Stop() ? 0 : 1;
             if (args.Length == 2 && args[0] == "--verify-firewall-admin")
             {
                 using (var reader = new GuardEngine.ApprovedFirewallChecks())
@@ -693,6 +734,11 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                     }
                 }
                 return 0;
+            }
+            if (!GuardEngine.IsElevated())
+            {
+                GuardEngine.RememberPrewarmAtLogon();
+                PreparedFirewallReader.Start();
             }
             var wpfApp = new System.Windows.Application();
             wpfApp.Run(new GuardMainWindow(autoLaunchDesktop));
@@ -761,6 +807,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             }
             using (studioRun)
             {
+                if (!GuardEngine.IsElevated()) GuardEngine.RememberPrewarmAtLogon();
                 // The child receives console control signals. Keep the guard alive for cleanup.
                 ConsoleCancelEventHandler keepGuardOpen = delegate(object sender, ConsoleCancelEventArgs e)
                 {
@@ -872,6 +919,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             TextWriter writer = exitCode == 0 ? Console.Out : Console.Error;
             writer.WriteLine("Claude Guard Native " + GuardEngine.VersionText);
             writer.WriteLine("  --status [--cli]");
+            writer.WriteLine("  --prewarm | --prewarm-status | --stop-prewarm");
             writer.WriteLine("  --check-exit [--host HOST] [--allow-country US,JP] [--allow-ip IP1,IP2]");
             writer.WriteLine("  --configure [--cli]");
             writer.WriteLine("  --desktop [--time-zone ID]");

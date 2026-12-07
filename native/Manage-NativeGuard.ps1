@@ -11,7 +11,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$version = '2.0.15'
+$version = '2.0.16'
 $taskName = 'Claude Guard Native Refresh'
 $taskPath = '\'
 $files = [ordered]@{
@@ -226,6 +226,9 @@ try {
             try { Register-NativeRefresh $consolePath $installRoot $userSid }
             catch { throw "Native Guard files are installed at $installDirectory. Refresh registration could not be confirmed. $($_.Exception.Message)" }
         }
+        $run = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
+        try { $run.SetValue('Claude Guard Prewarm', ('"' + (Join-Path $installDirectory 'ClaudeGuardNative.exe') + '" --prewarm')) }
+        finally { $run.Dispose() }
         Write-Output "Native Guard $version is installed at $installDirectory."
         return
     }
@@ -250,6 +253,17 @@ try {
         Assert-ProtectedItem $consolePath $false
         & $consolePath '--remove-rules'
         if ($LASTEXITCODE -ne 0) { throw 'Native Guard rule removal failed. Installed files were retained for retry.' }
+    }
+    if ([IO.File]::Exists($consolePath)) {
+        & $consolePath '--stop-prewarm'
+        if ($LASTEXITCODE -ne 0) { throw 'Windows could not confirm that the prewarm helper exited. The installed files were retained.' }
+    }
+    $run = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run', $true)
+    if ($run) {
+        try {
+            $registered = '"' + (Join-Path $installDirectory 'ClaudeGuardNative.exe') + '" --prewarm'
+            if ($run.GetValue('Claude Guard Prewarm') -ieq $registered) { $run.DeleteValue('Claude Guard Prewarm') }
+        } finally { $run.Dispose() }
     }
     foreach ($item in $contents) { [IO.File]::Delete($item.FullName) }
     [IO.Directory]::Delete($installDirectory)

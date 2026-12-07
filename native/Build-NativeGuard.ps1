@@ -1,10 +1,10 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param()
+param([string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
-$version = '2.0.15'
-$buildFolder = Join-Path $PSScriptRoot '.build'
+$version = '2.0.16'
+$buildFolder = [IO.Path]::GetFullPath($OutputDirectory)
 $corePath = Join-Path $buildFolder 'NetworkCore.ps1'
 $coreFiles = @(
     'NetworkAdapters.ps1'
@@ -51,6 +51,7 @@ $compilerArguments = @(
     (Join-Path $PSScriptRoot 'Program.cs'),
     (Join-Path $PSScriptRoot 'GuardMutex.cs'),
     (Join-Path $PSScriptRoot 'FirewallVerification.cs'),
+    (Join-Path $PSScriptRoot 'PreparedFirewallReader.cs'),
     (Join-Path $PSScriptRoot 'GuardStateFile.cs'),
     (Join-Path $PSScriptRoot 'ConsentProofFiles.cs'),
     (Join-Path $PSScriptRoot 'CliProcessJob.cs'),

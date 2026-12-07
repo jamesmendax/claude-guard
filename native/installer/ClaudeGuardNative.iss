@@ -1,4 +1,4 @@
-; Optional Inno Setup script for Claude Guard Native 2.0.15 (Windows x64)
+; Optional Inno Setup script for Claude Guard Native 2.0.16 (Windows x64)
 ; Build prerequisites:
 ;   1. Run .\native\Build-NativeGuard.ps1 to generate native\.build\*.exe and SHA256SUMS.txt
 ;   2. Compile with Inno Setup 6: iscc native\installer\ClaudeGuardNative.iss
@@ -6,7 +6,7 @@
 ; Note: Unsigned builds may trigger Windows SmartScreen or Smart App Control in Enforcement mode.
 
 #define MyAppName "Claude Guard Native"
-#define MyAppVersion "2.0.15"
+#define MyAppVersion "2.0.16"
 #define MyAppPublisher "Claude Guard Contributors"
 #define MyAppURL "https://github.com/jamesmendax/claude-guard"
 #define MyAppExeName "ClaudeGuardNative.exe"
@@ -52,12 +52,26 @@ Source: "..\.build\SHA256SUMS.txt"; DestDir: "{tmp}\ngstage"; Flags: deleteafter
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\Claude Desktop (Guarded)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--launch-desktop"
+Name: "{group}\Claude Code (Guarded)"; Filename: "{app}\{#MyConsoleExeName}"; Parameters: "--cli"; WorkingDir: "{userdocs}"
 Name: "{group}\Windows Region and Language"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--region"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--prewarm"; Flags: runhidden waituntilterminated runasoriginaluser
 Filename: "{tmp}\ngstage\ClaudeGuardNativeConsole-{#MyAppVersion}-x64.exe"; Parameters: "--install --enable-refresh"; WorkingDir: "{tmp}\ngstage"; Flags: runhidden waituntilterminated; Tasks: enablerefresh
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
+Filename: "{app}\{#MyConsoleExeName}"; Parameters: "--stop-prewarm"; Flags: runhidden waituntilterminated; RunOnceId: "StopGuardPrewarm"
 Filename: "{app}\{#MyConsoleExeName}"; Parameters: "--disable-refresh"; Flags: runhidden waituntilterminated; RunOnceId: "DisableNativeRefresh"
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var Command: String;
+begin
+  if (CurUninstallStep = usUninstall) and
+     RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Claude Guard Prewarm', Command) and
+     (CompareText(Command, '"' + ExpandConstant('{app}\{#MyAppExeName}') + '" --prewarm') = 0) then
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Claude Guard Prewarm');
+end;
