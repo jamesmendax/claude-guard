@@ -8,15 +8,17 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.0.17.0")]
-[assembly: AssemblyFileVersion("2.0.17.0")]
+[assembly: AssemblyVersion("2.0.18.0")]
+[assembly: AssemblyFileVersion("2.0.18.0")]
 
 namespace ClaudeGuardNative
 {
@@ -95,7 +97,7 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.0.17";
+        internal const string VersionText = "2.0.18";
 
         internal static ExitProbeResult CheckExit(ExitPolicy policy)
         {
@@ -525,9 +527,63 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             return null;
         }
 
+        private const string LogonRunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string TrayRunName = "Claude Guard Tray";
+
+        internal static bool ShouldMigrateTray(string command, string installRoot, Version nextVersion, object approval)
+        {
+            if (String.IsNullOrEmpty(command)) return false;
+            Match match = Regex.Match(command,
+                @"\A""" + Regex.Escape(installRoot + "\\") + @"([0-9]+\.[0-9]+\.[0-9]+)\\ClaudeGuardNative\.exe""\z",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            Version previous;
+            if (!match.Success || !Version.TryParse(match.Groups[1].Value, out previous) ||
+                match.Groups[1].Value != previous.ToString(3) || previous >= nextVersion) return false;
+            // Explorer's Run approval remains under the same value name. Skip disabled or unknown states.
+            if (approval == null) return true;
+            byte[] state = approval as byte[];
+            if (state == null || state.Length != 12 || (state[0] != 2 && state[0] != 6)) return false;
+            for (int index = 1; index < state.Length; index++)
+                if (state[index] != 0) return false;
+            return true;
+        }
+
+        internal static void MigrateTrayAtLogon()
+        {
+            string installRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Claude Guard Native");
+            string gui = Path.Combine(installRoot, VersionText, "ClaudeGuardNative.exe");
+            if (!File.Exists(gui)) return;
+            try
+            {
+                using (Mutex mutex = GuardMutex.TryEnter(@"Global\ClaudeGuardNativeInstallation", 0))
+                {
+                    if (mutex == null) return;
+                    try
+                    {
+                        using (RegistryKey run = Registry.CurrentUser.OpenSubKey(LogonRunKey, true))
+                        using (RegistryKey approved = Registry.CurrentUser.OpenSubKey(
+                            @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", false))
+                        {
+                            if (run == null) return;
+                            string current = run.GetValue(TrayRunName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                            if (ShouldMigrateTray(current, installRoot, new Version(VersionText),
+                                approved == null ? null : approved.GetValue(TrayRunName)) &&
+                                run.GetValueKind(TrayRunName) == RegistryValueKind.String)
+                                run.SetValue(TrayRunName, "\"" + gui + "\"", RegistryValueKind.String);
+                        }
+                    }
+                    finally { mutex.ReleaseMutex(); }
+                }
+            }
+            catch (UnauthorizedAccessException) { }
+            catch (System.Security.SecurityException) { }
+            catch (IOException) { }
+            catch (WaitHandleCannotBeOpenedException) { }
+        }
+
         // Windows starts the windowless GUI entry in this user's interactive session.
         // Portable copies and administrative maintenance processes never register themselves.
-        internal static void RememberPrewarmAtLogon()
+        internal static void RememberPrewarmAtLogon(bool migrateTray = false)
         {
             string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
                 "Claude Guard Native", VersionText);
@@ -543,6 +599,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                     if (key != null && !String.Equals(key.GetValue(name) as string, value, StringComparison.OrdinalIgnoreCase))
                         key.SetValue(name, value, Microsoft.Win32.RegistryValueKind.String);
                 }
+                if (migrateTray) MigrateTrayAtLogon();
             }
             catch (UnauthorizedAccessException) { }
             catch (System.Security.SecurityException) { }
@@ -662,7 +719,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             if (args.Length == 1 && args[0] == "--prewarm")
             {
                 if (GuardEngine.IsElevated()) return 1;
-                GuardEngine.RememberPrewarmAtLogon();
+                GuardEngine.RememberPrewarmAtLogon(migrateTray: true);
                 PreparedFirewallReader.StartAndDispatch();
                 return 0;
             }
@@ -905,6 +962,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                             Console.WriteLine(item.ToString());
                     }
                 }
+                if (action == "Install") GuardEngine.MigrateTrayAtLogon();
                 return 0;
             }
             catch (Exception error)

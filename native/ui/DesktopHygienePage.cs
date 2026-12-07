@@ -260,7 +260,7 @@ namespace ClaudeGuardNative
 
             keyDataDir.Text = UiStrings.T("Claude Desktop data directories", "Desktop 数据目录");
             keyMcp.Text = "claude_desktop_config.json";
-            keyStartup.Text = UiStrings.T("Windows auto-start check", "Windows 开机自启检查");
+            keyStartup.Text = UiStrings.T("Claude Desktop startup at sign-in", "Claude Desktop 开机自启");
             keyBackup.Text = UiStrings.T("Restorable quarantine backups", "历史归档备份");
 
             restoreBtn.Content = UiStrings.T("Restore", "一键还原");

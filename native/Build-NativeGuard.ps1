@@ -3,7 +3,7 @@
 param([string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
-$version = '2.0.17'
+$version = '2.0.18'
 $buildFolder = [IO.Path]::GetFullPath($OutputDirectory)
 $corePath = Join-Path $buildFolder 'NetworkCore.ps1'
 $coreFiles = @(

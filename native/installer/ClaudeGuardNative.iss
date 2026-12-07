@@ -1,4 +1,4 @@
-; Optional Inno Setup script for Claude Guard Native 2.0.17 (Windows x64)
+; Optional Inno Setup script for Claude Guard Native 2.0.18 (Windows x64)
 ; Build prerequisites:
 ;   1. Run .\native\Build-NativeGuard.ps1 to generate native\.build\*.exe and SHA256SUMS.txt
 ;   2. Compile with Inno Setup 6: iscc native\installer\ClaudeGuardNative.iss
@@ -6,7 +6,7 @@
 ; Note: Unsigned builds may trigger Windows SmartScreen or Smart App Control in Enforcement mode.
 
 #define MyAppName "Claude Guard Native"
-#define MyAppVersion "2.0.17"
+#define MyAppVersion "2.0.18"
 #define MyAppPublisher "Claude Guard Contributors"
 #define MyAppURL "https://github.com/jamesmendax/claude-guard"
 #define MyAppExeName "ClaudeGuardNative.exe"
@@ -70,8 +70,13 @@ Filename: "{app}\{#MyConsoleExeName}"; Parameters: "--disable-refresh"; Flags: r
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var Command: String;
 begin
-  if (CurUninstallStep = usUninstall) and
-     RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Claude Guard Prewarm', Command) and
-     (CompareText(Command, '"' + ExpandConstant('{app}\{#MyAppExeName}') + '" --prewarm') = 0) then
-    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Claude Guard Prewarm');
+  if CurUninstallStep = usUninstall then
+  begin
+    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Claude Guard Prewarm', Command) and
+       (CompareText(Command, '"' + ExpandConstant('{app}\{#MyAppExeName}') + '" --prewarm') = 0) then
+      RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Claude Guard Prewarm');
+    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Claude Guard Tray', Command) and
+       (CompareText(Command, '"' + ExpandConstant('{app}\{#MyAppExeName}') + '"') = 0) then
+      RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Claude Guard Tray');
+  end;
 end;

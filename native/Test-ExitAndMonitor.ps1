@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.0.17-x64.exe'))
+param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.0.18-x64.exe'))
 
 $ErrorActionPreference = 'Stop'
 
@@ -403,7 +403,68 @@ try {
     [IO.File]::WriteAllText((Join-Path $storeClaude 'Network\Cookies'), 'store-cookie')
     [IO.File]::WriteAllText((Join-Path $storeClaude 'claude_desktop_config.json'), '{"mcpServers":{"store":{}}}')
 
-    $fakeStartup = @([ClaudeGuardNative.DesktopStartupEntry]@{ Source = 'RegistryRun'; Name = 'Claude'; Detail = 'Claude.exe'; Enabled = $true })
+    $startupType = [ClaudeGuardNative.DesktopHygiene]
+    $createRunEntry = $startupType.GetMethod('CreateRunStartupEntry', $staticNonPublic)
+    $storeEnabled = $startupType.GetMethod('IsStoreStartupEnabled', $staticNonPublic)
+    $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+    $localApps = [Environment]::GetFolderPath('LocalApplicationData')
+    $tray = '"' + (Join-Path $programFiles 'Claude Guard Native\2.0.18\ClaudeGuardNative.exe') + '"'
+    $prewarm = $tray + ' --prewarm'
+    $migrate = [ClaudeGuardNative.DesktopHygiene].Assembly.GetType('ClaudeGuardNative.GuardEngine').GetMethod('ShouldMigrateTray', $staticNonPublic)
+    $installRoot = Join-Path $programFiles 'Claude Guard Native'
+    $nextVersion = [Version]'9.8.7'
+    $priorTray = '"' + (Join-Path $installRoot '9.8.6\ClaudeGuardNative.exe') + '"'
+    Assert-Case ($migrate.Invoke($null, @($priorTray, $installRoot, $nextVersion, $null))) 'A prior opted-in tray entry without a StartupApproved override migrates.'
+    foreach ($state in 2, 3, 6, 7, 255) {
+        $approval = [byte[]]::new(12)
+        $approval[0] = $state
+        Assert-Case ($migrate.Invoke($null, @($priorTray, $installRoot, $nextVersion, $approval)) -eq ($state -in 2, 6)) "Tray migration preserves sign-in approval state $state."
+    }
+    foreach ($command in @('', ($priorTray + ' --prewarm'), $priorTray.Replace('9.8.6', '9.8.7'), $priorTray.Replace('Claude Guard Native', 'Claude Guard Native Other'))) {
+        Assert-Case (!$migrate.Invoke($null, @($command, $installRoot, $nextVersion, $null))) "Tray migration rejects a missing or unrelated prior command: $command"
+    }
+    $storeActivation = 'shell:AppsFolder\AnthropicPBC.Claude_fnn82j28hfe8t!Claude'
+    $classic = Join-Path $localApps 'AnthropicClaude'
+    $direct = '"' + (Join-Path $programFiles 'Claude\Claude.exe') + '" --start-in-tray'
+    $versioned = '"' + (Join-Path $classic 'app-1.2.3\Claude.exe') + '"'
+    $updater = '"' + (Join-Path $classic 'Update.exe') + '"'
+    $entry = $createRunEntry.Invoke($null, @('Claude Guard Prewarm', $prewarm, $null))
+    Assert-Case ($null -eq $entry) 'The installed Guard prewarm registration is excluded from Desktop startup entries.'
+    $entry = $createRunEntry.Invoke($null, @('Claude Guard Tray', $tray, $null))
+    Assert-Case ($null -eq $entry) 'The Guard dashboard can start at sign-in without a Claude Desktop startup warning.'
+    $ignored = @(
+        ('"' + (Join-Path $env:USERPROFILE '.local\bin\claude.exe') + '"')
+        ('notepad.exe "' + (Join-Path $classic 'Claude.exe') + '"')
+        ($updater + ' --processStart Other.exe')
+        ($updater + ' --checkForUpdate Claude.exe')
+        ('explorer.exe "' + $storeActivation + 'Helper"')
+    )
+    foreach ($command in $ignored) {
+        $entry = $createRunEntry.Invoke($null, @('Claude', $command, $null))
+        Assert-Case ($null -eq $entry) "A Claude-related registry label does not turn this command into a Desktop launch: $command"
+    }
+    foreach ($command in @($direct, $versioned, ($updater + ' --processStart "Claude.exe"'), ($updater + ' --processStartAndWait Claude.exe'), ('explorer.exe "' + $storeActivation + '"'))) {
+        $entry = $createRunEntry.Invoke($null, @('At logon', $command, $null))
+        Assert-Case ($entry.Enabled -and $entry.Source -eq 'RegistryRun' -and $entry.Name -ceq 'At logon' -and $entry.Detail -ceq $command) "The Desktop launch command is recognized under an unrelated registry label: $command"
+    }
+    $entry = $createRunEntry.Invoke($null, @('Claude Guard Prewarm', $direct, $null))
+    Assert-Case $entry.Enabled 'A real Desktop launch still warns when its registry label matches the Guard label.'
+    $entry = $createRunEntry.Invoke($null, @('At logon', $direct, 'unknown'))
+    Assert-Case $entry.Enabled 'An unreadable approval state preserves the warning for an actual Desktop launch.'
+    foreach ($state in 2, 3, 6, 7) {
+        $approval = [byte[]]::new(12)
+        $approval[0] = $state
+        $entry = $createRunEntry.Invoke($null, @('At logon', $direct, $approval))
+        Assert-Case ($null -ne $entry -and $entry.Enabled -eq ($state -in 2, 6)) "Classic StartupApproved state $state is reported correctly."
+    }
+    foreach ($state in 0, 1, 2, 3, 4, 5) {
+        Assert-Case ($storeEnabled.Invoke($null, @($state)) -eq ($state -in 2, 4)) "Packaged StartupTask state $state is reported correctly."
+    }
+    $disabledEntry = $createRunEntry.Invoke($null, @('Claude', $direct, [byte[]]@(3,0,0,0,0,0,0,0,0,0,0,0)))
+    $disabledOnly = [ClaudeGuardNative.DesktopHygiene]::Scan($classicClaude, [string[]]@($storeClaude), [ClaudeGuardNative.DesktopStartupEntry[]]@($disabledEntry), $qRoot)
+    Assert-Case (!$disabledOnly.HasAutoStartEnabled) 'A disabled Desktop registration does not trigger the auto-start warning.'
+
+    $fakeStartup = @($createRunEntry.Invoke($null, @('Claude', $direct, $null)))
     $scan1 = [ClaudeGuardNative.DesktopHygiene]::Scan($classicClaude, [string[]]@($storeClaude), $fakeStartup, $qRoot)
     Assert-Case (
         $scan1.HasAutoStartEnabled -and $scan1.Locations.Count -eq 2 -and

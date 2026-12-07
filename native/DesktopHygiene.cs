@@ -6,6 +6,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
@@ -567,6 +568,101 @@ namespace ClaudeGuardNative
             return loc;
         }
 
+        internal static bool IsClaudeDesktopRunCommand(string command)
+        {
+            if (String.IsNullOrWhiteSpace(command) || command.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0) return false;
+            const RegexOptions options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+            string text = command.Trim();
+            if (IsDesktopActivation(text)) return true;
+            // Only the executable at the head of the Run command can identify the app.
+            Match match = Regex.Match(text, @"^(?:""(?<exe>[^""]+\.exe)""|(?<exe>[^""]+?\.exe))(?=\s|$)(?<args>.*)$", options);
+            if (!match.Success) return false;
+            string exe = match.Groups["exe"].Value;
+            if (String.Equals(exe, "explorer.exe", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(exe, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), StringComparison.OrdinalIgnoreCase))
+                return IsDesktopActivation(match.Groups["args"].Value.Trim());
+            if (exe.Length < 3 || !Char.IsLetter(exe[0]) || exe[1] != ':' || exe[2] != '\\') return false;
+            try
+            {
+                exe = Path.GetFullPath(exe);
+                string file = Path.GetFileName(exe);
+                bool direct = String.Equals(file, "Claude.exe", StringComparison.OrdinalIgnoreCase);
+                if (!direct && (!String.Equals(file, "Update.exe", StringComparison.OrdinalIgnoreCase) ||
+                    !Regex.IsMatch(match.Groups["args"].Value, @"^\s+--processStart(?:AndWait)?(?:=|\s+)(?:""Claude\.exe""|Claude\.exe)(?=\s|$)", options))) return false;
+                string folder = Path.GetDirectoryName(exe);
+                string installFolder = folder;
+                if (direct && Regex.IsMatch(Path.GetFileName(folder), @"^app-[0-9]+(?:\.[0-9]+)*(?:[-+][0-9a-z.-]+)?$", options))
+                    folder = Path.GetDirectoryName(folder);
+                // The same classic install roots that ApplicationInventory.ps1 searches.
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string[] roots = {
+                    Path.Combine(local, "AnthropicClaude"), Path.Combine(local, @"Programs\Claude"),
+                    Path.Combine(local, @"Programs\Anthropic\Claude"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Claude"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Claude")
+                };
+                if (Array.Exists(roots, root => String.Equals(root, folder, StringComparison.OrdinalIgnoreCase))) return true;
+                // Custom/relocated Electron installs carry their own desktop product resources.
+                if (new DriveInfo(Path.GetPathRoot(exe)).DriveType != DriveType.Fixed || !File.Exists(exe)) return false;
+                if (HasDesktopProduct(Path.Combine(installFolder, "Claude.exe"))) return true;
+                if (!String.Equals(folder, installFolder, StringComparison.OrdinalIgnoreCase) ||
+                    !File.Exists(Path.Combine(folder, "Update.exe"))) return false;
+                foreach (string app in Directory.EnumerateDirectories(folder, "app-*"))
+                    if (HasDesktopProduct(Path.Combine(app, "Claude.exe"))) return true;
+                return false;
+            }
+            catch (ArgumentException) { return false; }
+            catch (NotSupportedException) { return false; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (System.Security.SecurityException) { return false; }
+            catch (Win32Exception) { return false; }
+        }
+
+        private static bool IsDesktopActivation(string target)
+        {
+            if (target.Length > 1 && target[0] == '"' && target[target.Length - 1] == '"') target = target.Substring(1, target.Length - 2);
+            return Array.Exists(StorePackageFamilies, family =>
+                String.Equals(target, @"shell:AppsFolder\" + family + "!Claude", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool HasDesktopProduct(string exe)
+        {
+            if (!File.Exists(exe) || !File.Exists(Path.Combine(Path.GetDirectoryName(exe), @"resources\app.asar"))) return false;
+            var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe);
+            return (String.Equals(info.ProductName, "Claude", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(info.ProductName, "Claude Desktop", StringComparison.OrdinalIgnoreCase)) &&
+                Regex.IsMatch(info.CompanyName ?? "", @"^Anthropic(?:,? P\.?B\.?C\.?)?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        }
+
+        private static object ReadRunStartupApproval(string name)
+        {
+            const string key = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+            try { return Registry.GetValue(key, name, null); }
+            catch (System.Security.SecurityException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+            catch (IOException) { return null; }
+        }
+
+        internal static bool IsRunStartupEnabled(object startupApproval)
+        {
+            if (startupApproval == null) return true; // A Run value is active by default.
+            byte[] data = startupApproval as byte[];
+            if (data == null || data.Length < 4) return true;
+            uint state = BitConverter.ToUInt32(data, 0);
+            return state != 3 && state != 7; // Only suppress a warning for a recognized disabled state.
+        }
+
+        internal static bool IsStoreStartupEnabled(int state) { return state == 2 || state == 4; }
+
+        internal static DesktopStartupEntry CreateRunStartupEntry(string name, string command, object startupApproval)
+        {
+            if (!IsClaudeDesktopRunCommand(command)) return null;
+            return new DesktopStartupEntry {
+                Source = "RegistryRun", Name = name, Detail = command, Enabled = IsRunStartupEnabled(startupApproval)
+            };
+        }
+
         private static DesktopStartupEntry[] DetectStartupEntries()
         {
             var entries = new List<DesktopStartupEntry>();
@@ -580,19 +676,9 @@ namespace ClaudeGuardNative
                     {
                         foreach (string valueName in runKey.GetValueNames())
                         {
-                            string val = Convert.ToString(runKey.GetValue(valueName), CultureInfo.InvariantCulture) ?? "";
-                            if (valueName.IndexOf("Claude", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                val.IndexOf("Claude.exe", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                val.IndexOf("AnthropicClaude", StringComparison.OrdinalIgnoreCase) >= 0)
-                            {
-                                entries.Add(new DesktopStartupEntry
-                                {
-                                    Source = "RegistryRun",
-                                    Name = valueName,
-                                    Detail = val,
-                                    Enabled = true
-                                });
-                            }
+                            DesktopStartupEntry entry = CreateRunStartupEntry(valueName, runKey.GetValue(valueName) as string,
+                                ReadRunStartupApproval(valueName));
+                            if (entry != null) entries.Add(entry);
                         }
                     }
                 }
@@ -619,7 +705,7 @@ namespace ClaudeGuardNative
                                 if (rawState == null)
                                     continue;
                                 int state = Convert.ToInt32(rawState, CultureInfo.InvariantCulture);
-                                bool enabled = state == 2 || state == 4;
+                                bool enabled = IsStoreStartupEnabled(state);
                                 entries.Add(new DesktopStartupEntry
                                 {
                                     Source = "StoreStartupTask",

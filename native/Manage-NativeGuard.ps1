@@ -11,7 +11,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$version = '2.0.17'
+$version = '2.0.18'
 $taskName = 'Claude Guard Native Refresh'
 $taskPath = '\'
 $files = [ordered]@{
@@ -261,8 +261,13 @@ try {
     $run = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run', $true)
     if ($run) {
         try {
-            $registered = '"' + (Join-Path $installDirectory 'ClaudeGuardNative.exe') + '" --prewarm'
-            if ($run.GetValue('Claude Guard Prewarm') -ieq $registered) { $run.DeleteValue('Claude Guard Prewarm') }
+            $guiCommand = '"' + (Join-Path $installDirectory 'ClaudeGuardNative.exe') + '"'
+            if ($run.GetValue('Claude Guard Prewarm') -ieq ($guiCommand + ' --prewarm')) { $run.DeleteValue('Claude Guard Prewarm') }
+            $trayCommand = $run.GetValue('Claude Guard Tray', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if (($trayCommand -is [string]) -and ($trayCommand -ieq $guiCommand) -and
+                ($run.GetValueKind('Claude Guard Tray') -eq [Microsoft.Win32.RegistryValueKind]::String)) {
+                $run.DeleteValue('Claude Guard Tray', $false)
+            }
         } finally { $run.Dispose() }
     }
     foreach ($item in $contents) { [IO.File]::Delete($item.FullName) }
