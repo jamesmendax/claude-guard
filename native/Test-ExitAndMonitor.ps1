@@ -411,7 +411,7 @@ try {
     $tray = '"' + (Join-Path $programFiles 'Claude Guard Native\2.0.18\ClaudeGuardNative.exe') + '"'
     $prewarm = $tray + ' --prewarm'
     $migrate = [ClaudeGuardNative.DesktopHygiene].Assembly.GetType('ClaudeGuardNative.GuardEngine').GetMethod('ShouldMigrateTray', $staticNonPublic)
-    $installRoot = Join-Path $programFiles 'Claude Guard Native'
+    $installRoot = [IO.Path]::Combine($programFiles, 'Claude Guard Native')
     $nextVersion = [Version]'9.8.7'
     $priorTray = '"' + (Join-Path $installRoot '9.8.6\ClaudeGuardNative.exe') + '"'
     Assert-Case ($migrate.Invoke($null, @($priorTray, $installRoot, $nextVersion, $null))) 'A prior opted-in tray entry without a StartupApproved override migrates.'
