@@ -2,7 +2,8 @@
 $ErrorActionPreference = 'Stop'
 # Exercise the production transitions with a headless window and a worker that never launches a process.
 $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ui\GuardMainWindow.cs'))
-$methods = foreach ($name in 'StartGuardedDesktopLaunch','MonitoringUpdated','ActionCompleted','DescribeGuardFailure','CheckCurrentSession') {
+$methods = foreach ($name in 'StartGuardedDesktopLaunch','OpenDesktop','TryPendingDesktopLaunch','DesktopFocusCompleted',
+        'MonitoringUpdated','ActionCompleted','DescribeGuardFailure','CheckCurrentSession') {
     $match = [regex]::Match($source, "(?ms)^        (?:private void|internal static string) $name\([^\r\n]*\)\s*?^        \{.*?^        \}")
     if (-not $match.Success) { throw "Missing window method $name." }
     $match.Value
@@ -32,15 +33,17 @@ public class LaunchWindowFixture {
         }
     }
     readonly Tray tray = new Tray();
-    bool IsLoaded = true, IsVisible, pendingAutoLaunch;
+    bool IsLoaded = true, IsVisible, pendingAutoLaunch, desktopFocusPending, closeAfterFocus, closed;
     string activeMode, sessionZone;
     GuardResult lastResult = new GuardResult {Ready = true};
-    int starts;
+    int starts, focuses;
     int observedCount;
     bool peerHintPresent;
     string observedClients, attemptedClients, attemptedPolicyFiles;
     DateTime lastIdleCheckUtc, lastAdoptionAttemptUtc;
     void StartAction(string mode) { starts++; activeMode = mode; }
+    void StartDesktopFocus(bool closeAfterFocus) { focuses++; desktopFocusPending = true; this.closeAfterFocus = closeAfterFocus; }
+    void Close() { closed = true; }
     void Hide() { IsVisible = false; }
     void RestoreWindow() { IsVisible = true; }
     void SetTrayText(string text) {}
@@ -49,9 +52,37 @@ public class LaunchWindowFixture {
     void TriggerStatusCheck() {}
     string ReadClientProcessSignature(out int count) { count = observedCount; return count.ToString(); }
     string ReadFileSignature(string path) { return "fixture"; }
-    bool CanLaunchDesktop(GuardResult result, string zone) { return result != null && result.Ready; }
+    bool CanOpenDesktop(GuardResult result, string zone, string mode) {
+        return result != null && ((mode == null && (result.Ready || result.VerifiedDesktopSession)) ||
+            ((mode == "Adopt" || mode == "Launch") && result.SessionMonitored && result.VerifiedDesktopSession));
+    }
     /* PRODUCTION TRANSITIONS */
     static void Check(bool value, string reason) { if(!value) throw new Exception(reason); }
+    public static void CheckConcurrentDesktop() {
+        var verifiedPeer = new GuardResult { Ok = true, VerifiedDesktopSession = true };
+        var shortcut = new LaunchWindowFixture { pendingAutoLaunch = true, activeMode = "Status" };
+        shortcut.ActionCompleted("Status", verifiedPeer, DateTime.UtcNow);
+        shortcut.TryPendingDesktopLaunch(true);
+        shortcut.StartGuardedDesktopLaunch();
+        Check(!shortcut.pendingAutoLaunch && shortcut.closeAfterFocus && shortcut.focuses == 1 && shortcut.starts == 0,
+            "A shortcut focuses the verified Desktop exactly once without starting a monitor.");
+        shortcut.DesktopFocusCompleted(new GuardResult { Ok = true }, shortcut.closeAfterFocus);
+        Check(shortcut.closed, "The shortcut's transient Guard window should close after focusing Desktop.");
+
+        var monitor = new LaunchWindowFixture { pendingAutoLaunch = true, activeMode = "Adopt" };
+        monitor.MonitoringUpdated("Adopt", new GuardResult { Ok = true, SessionMonitored = true });
+        Check(monitor.focuses == 0 && monitor.pendingAutoLaunch, "An unverified adoption must not consume a shortcut request.");
+        var verifiedMonitor = new GuardResult { Ok = true, SessionMonitored = true, VerifiedDesktopSession = true };
+        monitor.MonitoringUpdated("Adopt", verifiedMonitor);
+        monitor.MonitoringUpdated("Adopt", verifiedMonitor);
+        Check(!monitor.pendingAutoLaunch && monitor.focuses == 1 && !monitor.closeAfterFocus && monitor.activeMode == "Adopt",
+            "The first verified callback consumes the shortcut without replacing the active monitor.");
+        monitor.DesktopFocusCompleted(new GuardResult { Message = "Window unavailable" }, monitor.closeAfterFocus);
+        Check(!monitor.desktopFocusPending && monitor.IsVisible && monitor.tray.Warnings == 1 &&
+            monitor.lastResult == verifiedMonitor && monitor.activeMode == "Adopt", "A failed focus remains visible and preserves the monitor.");
+        monitor.StartGuardedDesktopLaunch();
+        Check(monitor.focuses == 2 && monitor.starts == 0, "The verified Desktop can be focused again after completion.");
+    }
     public static void CheckPeerRouting() {
         var window = new LaunchWindowFixture {observedCount = 2};
         ParallelRun.DesktopPresent = true;
@@ -106,6 +137,8 @@ $fixture = $fixture.Replace('/* PRODUCTION TRANSITIONS */', ($methods -join [Env
 Add-Type -TypeDefinition $fixture -ReferencedAssemblies System.Windows.Forms -IgnoreWarnings -WarningAction SilentlyContinue
 [LaunchWindowFixture]::CheckPeerRouting()
 'PASS existing Desktop ownership selects observation and preserves adoption for unverified clients'
+[LaunchWindowFixture]::CheckConcurrentDesktop()
+'PASS verified Desktop focus preserves the active monitor and consumes shortcut requests once'
 foreach ($minimize in $true,$false) {
     foreach ($initiallyVisible in $true,$false) {
         [LaunchWindowFixture]::Run($minimize,$initiallyVisible)

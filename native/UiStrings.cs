@@ -84,7 +84,7 @@ namespace ClaudeGuardNative
                 case "Desktop verified": return "Claude Desktop 已验证";
                 case "Claude Code verified": return "Claude Code CLI 已验证";
                 case "Already running": return "Claude 已在运行";
-                case "Disabled": return "未启用（仅检查本地路由）";
+                case "Disabled": return "未启用";
                 case "Verified": return "已验证通过";
                 case "Policy mismatch": return "出口不匹配策略";
                 case "Probe failed": return "探测失败";

@@ -3,7 +3,7 @@
 param([string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
-$version = '2.0.18'
+$version = '2.1.0'
 $buildFolder = [IO.Path]::GetFullPath($OutputDirectory)
 $corePath = Join-Path $buildFolder 'NetworkCore.ps1'
 $coreFiles = @(
@@ -56,6 +56,7 @@ $compilerArguments = @(
     (Join-Path $PSScriptRoot 'ConsentProofFiles.cs'),
     (Join-Path $PSScriptRoot 'CliProcessJob.cs'),
     (Join-Path $PSScriptRoot 'ParallelRun.cs'),
+    (Join-Path $PSScriptRoot 'GuardedDesktopWindow.cs'),
     (Join-Path $PSScriptRoot 'StudioCliRun.cs'),
     (Join-Path $PSScriptRoot 'UiStrings.cs'),
     (Join-Path $PSScriptRoot 'ExitProbe.cs'),
@@ -69,6 +70,7 @@ $compilerArguments = @(
     (Join-Path $PSScriptRoot 'ui\SystemMaintenancePage.cs'),
     (Join-Path $PSScriptRoot 'ui\GuardMainWindow.cs'),
     (Join-Path $PSScriptRoot 'RegionalSettingsWindow.cs'),
+    (Join-Path $PSScriptRoot 'WindowsStartupRegion.cs'),
     (Join-Path $PSScriptRoot 'DnsSettingsWindow.cs'),
     (Join-Path $PSScriptRoot 'GuardDiagnostics.cs')
 )

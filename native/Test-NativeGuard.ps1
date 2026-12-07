@@ -98,10 +98,9 @@ function Get-Item {
     }
 }
 
-function Get-Content {
-    param([string]$LiteralPath, [switch]$Raw)
-    if ($LiteralPath -ne $script:GuardState -or -not $Raw) { throw 'Unexpected fixture state read.' }
-    $script:FixtureState | ConvertTo-Json -Depth 5 -Compress
+function Read-GuardStateJson([string]$Path) {
+    if ($Path -ne $script:GuardState) { throw 'Unexpected fixture state read.' }
+    $script:FixtureState
 }
 
 function Assert-GuardNoProxy {
@@ -118,6 +117,7 @@ function Assert-GuardProfiles {
 function Get-GuardRefreshTaskState { 'Not installed' }
 function Test-GuardDesktopAutoStart { $false }
 function Get-GuardExitPolicy { $script:MockExitPolicy }
+function Get-GuardStartupRegion { [pscustomobject]@{ Status = 'Allowed' } }
 function Get-GuardAdapterIpv4($Vpn) { $null }
 function Invoke-GuardExitCheck($Policy, [bool]$AllowRetry, [string]$LocalIpv4) {
     if (-not $Policy -or -not $Policy.Enabled) { return $null }
@@ -1092,13 +1092,18 @@ Assert-Check ($script:CreateCount -eq 0 -and $script:WriteCount -eq 0) 'Refresh 
 Reset-Fixture
 $script:MockExitPolicy = $null
 $status = Get-GuardNativeStatus
-Assert-Throws { Invoke-GuardNativeDesktop } 'cannot be determined'
+Assert-Throws { Invoke-GuardNativeDesktop } 'No saved exit policy'
 Assert-Check (
     $status.VpnName -ceq 'Fixture Wintun VPN' -and $status.BlockedAdapterCount -eq 1 -and
     $status.ProtectedTargetCount -eq 1 -and $status.DesktopReady -and $status.CliReady -and
-    $status.ExitStatus -ceq 'Disabled' -and $status.ProxyIssue -ceq 'None' -and
-    -not $status.Ready -and $status.TimeZoneStatus -ceq 'Unknown' -and -not $script:Started
-) 'Status shows disabled exit verification and blocks launch when the exit zone cannot be verified.'
+    $status.ExitStatus -ceq 'Not configured' -and $status.ProxyIssue -ceq 'None' -and
+    -not $status.Ready -and $status.TimeZoneStatus -ceq 'ExitPolicyMissing' -and -not $script:Started
+) 'Status identifies a missing exit policy and blocks launch.'
+$script:MockExitPolicy = [pscustomobject]@{ Enabled = $false }
+$status = Get-GuardNativeStatus
+Assert-Throws { Invoke-GuardNativeDesktop } 'requires public exit verification'
+Assert-Check ($status.ExitStatus -ceq 'Disabled' -and -not $status.Ready -and
+    $status.TimeZoneStatus -ceq 'ExitVerificationRequired' -and -not $script:Started) 'Status distinguishes a saved disabled exit policy.'
 
 Reset-Fixture
 $script:ProxyPresent = $true

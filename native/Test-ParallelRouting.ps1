@@ -12,6 +12,7 @@ $State=[pscustomobject]@{OwnerSid='lab';VpnGuid=[guid]::NewGuid();Rules=@('mock'
 $Policy=[pscustomobject]@{Enabled=$true;MonitorIntervalSeconds=99}
 function Assert-GuardNoDailyPolicy{}; function Read-GuardNativeState{$State};function Get-GuardNativeContext{$Coverage}
 function Assert-GuardNativeCoverage{}; function Assert-GuardProfiles{};function Get-GuardExitPolicy{$Policy}
+function Get-GuardStartupRegion { [pscustomobject]@{ Status = 'Allowed' } }
 function Get-GuardAdapterIpv4{'192.0.2.2'};function Confirm-GuardSessionExit{[pscustomobject]@{PolicyAllowed=$true}}
 function Get-GuardStartupTimeZone{[pscustomobject]@{TimeZoneStatus='Matched';ExitTimeZone='Fixture'}}
 function Get-GuardNativeFingerprint{'test'};function Get-GuardSessionZone{'Fixture'}

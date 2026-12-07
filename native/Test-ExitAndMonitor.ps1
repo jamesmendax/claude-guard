@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.0.18-x64.exe'))
+param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.0-x64.exe'))
 
 $ErrorActionPreference = 'Stop'
 
@@ -408,7 +408,7 @@ try {
     $storeEnabled = $startupType.GetMethod('IsStoreStartupEnabled', $staticNonPublic)
     $programFiles = [Environment]::GetFolderPath('ProgramFiles')
     $localApps = [Environment]::GetFolderPath('LocalApplicationData')
-    $tray = '"' + (Join-Path $programFiles 'Claude Guard Native\2.0.18\ClaudeGuardNative.exe') + '"'
+    $tray = '"' + (Join-Path $programFiles 'Claude Guard Native\2.1.0\ClaudeGuardNative.exe') + '"'
     $prewarm = $tray + ' --prewarm'
     $migrate = [ClaudeGuardNative.DesktopHygiene].Assembly.GetType('ClaudeGuardNative.GuardEngine').GetMethod('ShouldMigrateTray', $staticNonPublic)
     $installRoot = [IO.Path]::Combine($programFiles, 'Claude Guard Native')
@@ -779,7 +779,7 @@ try {
             DesktopReady = $clientCase.Desktop; CliReady = $clientCase.Cli; CliDiscovery = $clientCase.Discovery
         }
         $clientResult = $readResult.Invoke($null, [System.Management.Automation.PSObject[]]@($fixtureStatus))
-        $null = $update.Invoke($overview, [object[]]@($clientResult, $null, $null, $clientCase.Console, $null, $null))
+        $null = $update.Invoke($overview, [object[]]@($clientResult, $null, $null, $clientCase.Console, $null, $null, $false))
         Assert-Case (
             $desktopButton.IsEnabled -eq $clientCase.Desktop -and
             $cliButton.IsEnabled -eq ($clientCase.Cli -and $clientCase.Console) -and
@@ -807,29 +807,29 @@ try {
     $ready.CanConfigure = $true
     $ready.Route = 'VPN route verified'
     $ready.Firewall = 'Setup required'
-    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null, $false))
     Assert-Case ($configureButton.IsEnabled -and -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) 'CLI-only Overview offers firewall setup before allowing a launch.'
     $ready.Firewall = 'Repair required'
     $ready.CanRepair = $true
-    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null, $false))
     Assert-Case (-not $desktopButton.IsEnabled -and $cliButton.IsEnabled) 'CLI-only repair is available through the guarded CLI entry point without enabling Desktop.'
     $ready.Firewall = 'Effective blocks verified'
     $ready.CanRepair = $false
     $ready.ExitStatus = 'Policy mismatch'
-    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null, $false))
     Assert-Case (-not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled -and $headline.Text -like '*exit policy mismatch*') 'Overview exit rejection disables launching the verified CLI.'
     $alertButton = $pageType.GetField('alertButton', $instanceNonPublic).GetValue($overview)
     Assert-Case ($alertButton.Content -ceq 'Open exit policy') 'A policy mismatch offers the configured policy.'
     $ready.ExitStatus = 'Probe failed'
-    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null, $false))
     Assert-Case ($headline.Text -like '*public exit probe failed*' -and $alertButton.Content -ceq 'Re-check') 'A probe failure offers a retry in the same Overview.'
 
     $launchFailure = $makeResult.Invoke($null, [object[]]@('Windows could not create process in job: Access is denied.'))
     $launchFailure.GuardReason = 'unavailable'
-    $null = $update.Invoke($overview,[object[]]@($launchFailure,$null,$null,$true,$null,$null))
+    $null = $update.Invoke($overview,[object[]]@($launchFailure,$null,$null,$true,$null,$null, $false))
     Assert-Case ($headline.Text -ceq 'Windows could not start the guarded application' -and $subtitle.Text -like '*Access is denied*' -and -not $desktopButton.IsEnabled) 'An OS launch rejection shows its real reason rather than claiming the VPN is down.'
     $launchFailure.GuardReason = 'capacity'
-    $null = $update.Invoke($overview,[object[]]@($launchFailure,$null,$null,$true,$null,$null))
+    $null = $update.Invoke($overview,[object[]]@($launchFailure,$null,$null,$true,$null,$null, $false))
     $adapterStatus = $pageType.GetField('valAdapterMain', $instanceNonPublic).GetValue($overview)
     Assert-Case ($headline.Text -ceq 'Guard could not start another session' -and $adapterStatus.Text -ceq 'Unchecked' -and
         -not $desktopButton.IsEnabled) 'A capacity rejection keeps the untested VPN route unchecked and prevents Desktop launch.'
@@ -838,30 +838,62 @@ try {
     $observed.Ok = $true
     $observed.RunningClaudeCount = 13
     $observed.DesktopReady = $true
+    $observed.CliReady = $true
     $observed.VerifiedDesktopSession = $true
     $observed.Route = 'VPN route verified'
     $observed.Firewall = 'Effective blocks verified'
     $observed.ExitStatus = 'Verified'
     $observed.TimeZoneStatus = 'Matched'
-    $null = $update.Invoke($overview, [object[]]@($observed,$null,$null,$true,$null,$null))
+    $null = $update.Invoke($overview, [object[]]@($observed,$null,$null,$true,$null,$null, $false))
     $alertStrip = $pageType.GetField('alertStrip', $instanceNonPublic).GetValue($overview)
-    Assert-Case ($headline.Text -ceq 'Claude Desktop is guarded by another Guard instance' -and -not $desktopButton.IsEnabled -and
-        $alertStrip.Visibility.ToString() -ceq 'Collapsed') 'An authenticated existing Desktop is shown as guarded without a duplicate-launch or stop warning.'
+    Assert-Case ($headline.Text -ceq 'Claude Desktop is guarded by another Guard instance' -and $desktopButton.IsEnabled -and
+        $desktopButton.Content -ceq 'Show Claude Desktop' -and $cliButton.IsEnabled -and
+        $alertStrip.Visibility.ToString() -ceq 'Collapsed') 'An authenticated peer Desktop can be focused and does not block new CLI terminals.'
+
+    $observed.SessionMonitored = $true
+    $lastResult.SetValue($window, $observed)
+    $activeMode.SetValue($window, 'Launch')
+    $null = $redraw.Invoke($window, $null)
+    $trayDesktop = $windowType.GetField('trayOpenDesktopItem', $instanceNonPublic).GetValue($window)
+    $trayCli = $windowType.GetField('trayOpenCliItem', $instanceNonPublic).GetValue($window)
+    $findSibling = $guardAssembly.GetType('ClaudeGuardNative.GuardEngine').GetMethod('FindSiblingConsole', $staticNonPublic)
+    $hasConsole = $null -ne $findSibling.Invoke($null, $null)
+    Assert-Case ($desktopButton.IsEnabled -and $trayDesktop.Enabled -and $trayDesktop.Text -ceq 'Show Claude Desktop' -and
+        $cliButton.IsEnabled -eq $hasConsole -and $trayCli.Enabled -eq $hasConsole) 'The active Desktop monitor and its tray allow the same verified actions.'
+
+    $null = $update.Invoke($overview, [object[]]@($observed, 'Launch', $null, $true, $null, $null, $true))
+    Assert-Case (-not $desktopButton.IsEnabled -and $cliButton.IsEnabled) 'A pending Desktop focus blocks a duplicate focus without blocking CLI.'
+    $null = $update.Invoke($overview, [object[]]@($observed, 'Configure', $null, $true, $null, $null, $false))
+    Assert-Case (-not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) 'Firewall configuration blocks both launch actions even with a previously verified session.'
+
     $observed.VerifiedDesktopSession = $false
-    $null = $update.Invoke($overview, [object[]]@($observed,$null,$null,$true,$null,$null))
+    $null = $update.Invoke($overview, [object[]]@($observed, 'Adopt', $null, $true, $null, $null, $false))
+    Assert-Case (-not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) 'An adopted external session without verified Desktop job ownership cannot admit concurrent launches.'
+    $observed.SessionMonitored = $false
+    $null = $update.Invoke($overview, [object[]]@($observed,$null,$null,$true,$null,$null, $false))
     Assert-Case ($headline.Text -like '*monitoring unverified*') 'An unowned running process never receives the verified Desktop status.'
+
+    $observed.VerifiedStudioOnly = $true
+    $observed.Ready = $true
+    $null = $update.Invoke($overview, [object[]]@($observed, $null, $null, $true, $null, $null, $false))
+    Assert-Case ($headline.Text -ceq 'Claude Code is guarded' -and $desktopButton.IsEnabled -and
+        $desktopButton.Content -ceq 'Launch Claude Desktop' -and $cliButton.IsEnabled) 'Verified concurrent CLI sessions permit more CLI terminals and a first Desktop launch.'
+    $observed.VerifiedStudioOnly = $false
+    $observed.Ready = $false
     $observed.VerifiedDesktopSession = $true
     $observed.Ok = $false
     $observed.ExitStatus = 'Probe failed'
-    $null = $update.Invoke($overview, [object[]]@($observed,$null,$null,$true,$null,$null))
-    Assert-Case ($headline.Text -like '*public exit probe failed*') 'Verified ownership never hides an independent exit verification failure.'
+    $null = $update.Invoke($overview, [object[]]@($observed,$null,$null,$true,$null,$null, $false))
+    Assert-Case ($headline.Text -like '*public exit probe failed*' -and -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) `
+        'Verified ownership never hides or bypasses an independent exit verification failure.'
+    $activeMode.SetValue($window, $null)
 
     $identityFailure = $makeResult.Invoke($null, [object[]]@('Windows could not verify the path of a running Claude process.'))
     $identityFailure.ProcessIdentityFailure = $true
     $identityFailure.ShutdownStatus = 'Unconfirmed'
     $nodes = $pageType.GetField('nodes', $instanceNonPublic).GetValue($overview)
     $routeLabel = $nodes[2].GetType().GetField('Sub', $instanceNonPublic).GetValue($nodes[2])
-    $null = $update.Invoke($overview, [object[]]@($identityFailure, $null, $null, $true, $null, $null))
+    $null = $update.Invoke($overview, [object[]]@($identityFailure, $null, $null, $true, $null, $null, $false))
     Assert-Case ($headline.Text -ceq 'Claude process identity could not be verified' -and
         $subtitle.Text -like '*whether every Claude process stopped*' -and $routeLabel.Text -ceq 'Unchecked' -and
         $alertButton.Content -ceq 'Re-check' -and -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) `
@@ -880,12 +912,12 @@ try {
         $ready.Route = $fault.Route
         $ready.ProxyIssue = $fault.Proxy
         $ready.ExitStatus = $fault.Exit
-        $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+        $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null, $false))
         Assert-Case (-not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled -and $headline.Text -like 'Launch blocked*') "Overview blocks both launch controls with CanRepair and $($fault.Name)."
     }
     $ready.ExitStatus = 'Not checked'
     $ready.Firewall = 'Unverified'
-    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null, $false))
     Assert-Case (-not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) 'A generic repair flag cannot enable launch without repairable firewall coverage.'
 
     $ready.CanRepair = $false
@@ -893,9 +925,9 @@ try {
     $ready.ExitStatus = 'Verified'
     $ready.TimeZoneStatus = 'Mismatch'
     $ready.ExitTimeZone = 'Tokyo Standard Time'
-    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null))
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null, $false))
     $blockedWithoutRecovery = -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled
-    $null = $update.Invoke($overview, [object[]]@($ready, $null, 'Auto', $true, $null, $null))
+    $null = $update.Invoke($overview, [object[]]@($ready, $null, 'Auto', $true, $null, $null, $false))
     Assert-Case ($blockedWithoutRecovery -and $desktopButton.IsEnabled -and $cliButton.IsEnabled) 'Both clients can use explicitly selected time-zone recovery after verified firewall and exit checks.'
 } finally {
     if ($null -ne $window) {

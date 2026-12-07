@@ -1,4 +1,4 @@
-# Known Limitations and Scope Boundaries (Native Guard 2.0.18)
+# Known Limitations and Scope Boundaries (Native Guard 2.1.0)
 
 This document records what **Claude Guard Native** verifies, what it does **not** cover, and which scenarios require live testing on your own Windows environment.
 
@@ -32,8 +32,8 @@ This document records what **Claude Guard Native** verifies, what it does **not*
 
 - Native Guard combines Windows IP Helper notifications (`NotifyRouteChange2` / `NotifyIpInterfaceChange`) with tiered periodic checks so route/interface changes wake verification promptly instead of waiting for a full sleep cycle.
 - Even with event-driven wakeup, process termination after a fault is best-effort and asynchronous; if a process cannot be terminated, Native Guard surfaces an explicit error rather than claiming cleanup succeeded.
-- **Startup time-zone match** requires a verified exit in JP, SG, KR, TW, HK, GB, DE or FR and the corresponding installed Windows time zone. An unverified exit or an unsupported country blocks a new guarded launch.
-- **Session time zone recovery**: If Native Guard changes the Windows time zone for a guarded session and the machine loses power or Guard is forcibly killed before exit, the pending journal (`%LOCALAPPDATA%\ClaudeGuardNative\session-zone.json`) is recovered on the **next** guarded launch (and preserves any later manual change by the user).
+- **Startup checks.** A new guarded Desktop or CLI launch requires a saved, enabled Exit Policy and a verified exit in JP, SG, KR, TW, HK, GB, DE or FR with the corresponding installed Windows time zone. Guard blocks a new launch if the configured Windows display language is Simplified Chinese (mainland China), if the default country or region is mainland China, or if either setting cannot be verified.
+- **Session time-zone recovery.** Guard restores a temporary time zone after it verifies that the last guarded job has exited. It preserves later manual changes. When a job's exit cannot be confirmed, including after a Guard crash, the pending journal (`%LOCALAPPDATA%\ClaudeGuardNative\session-zone.json`) is retained until a subsequent guarded launch after a fresh Windows boot.
 
 ## 5. Build Signing and Smart App Control
 

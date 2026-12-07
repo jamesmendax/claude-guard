@@ -274,13 +274,17 @@ namespace ClaudeGuardNative
             if (defaults.Count > 0 && defaults[0] != null && snapshot.Override.Length == 0)
                 throw new InvalidOperationException("Windows returned a default input method without its identifier.");
             string region = home.Count == 0 ? "" : PropertyText(home[0], "HomeLocation");
+            WindowsStartupRegionResult startupRegion = WindowsStartupRegion.Check();
             CultureInfo format = ReadRegionalFormat();
             TimeZoneInfo.ClearCachedData();
             var selected = snapshot.Keyboards.Find(choice => String.Equals(choice.Tip, snapshot.Override,
                 StringComparison.OrdinalIgnoreCase));
             snapshot.Summary = String.Join(Environment.NewLine, new[]
             {
-                "Country or region   " + (region.Length == 0 ? "Unavailable" : region),
+                "Country or region (GeoID)   " + (region.Length == 0 ? "Unavailable" : region),
+                "Configured Windows display language   " + (startupRegion.WindowsDisplayLanguage.Length == 0 ? "Unavailable" : startupRegion.WindowsDisplayLanguage),
+                "Windows UI resource language (fallback possible)   " + (startupRegion.WindowsUiResourceLanguage.Length == 0 ? "Unavailable" : startupRegion.WindowsUiResourceLanguage),
+                "Windows country or region   " + (startupRegion.WindowsHomeLocation.Length == 0 ? "Unavailable" : startupRegion.WindowsHomeLocation),
                 "Regional format   " + (format == null ? "Unavailable" : format.DisplayName + "  (" + format.Name + ")"),
                 "Date and time pattern   " + (format == null ? "Unavailable" :
                     format.DateTimeFormat.ShortDatePattern + "  " + format.DateTimeFormat.ShortTimePattern),

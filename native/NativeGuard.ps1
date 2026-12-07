@@ -48,6 +48,11 @@ function New-GuardResult([string]$Message = 'Checking local protection.') {
         FirewallReaderProcessId = 0
         ShutdownStatus = ''
         TimeZoneStatus = ''
+        RegionalStatus = 'Not checked'
+        RegionalMessage = ''
+        WindowsDisplayLanguage = ''
+        WindowsUiResourceLanguage = ''
+        WindowsHomeLocation = ''
         WindowsTimeZone = ''
         ExitTimeZone = ''
         ExitIp = ''
@@ -101,10 +106,15 @@ function Get-GuardRefreshTaskState {
 }
 
 function Get-GuardExitPolicy {
-    if ('ClaudeGuardNative.ExitPolicyStore' -as [type]) {
-        return [ClaudeGuardNative.ExitPolicyStore]::Load()
+    if (-not ('ClaudeGuardNative.ExitPolicyStore' -as [type])) {
+        throw (New-GuardExitFailure 'The exit policy reader is not available.' 'Configuration')
     }
-    $null
+    try {
+        $loaded = [ClaudeGuardNative.ExitPolicyStore]::ReadWithPresence()
+    } catch {
+        throw (New-GuardExitFailure 'The saved exit policy could not be read or validated. Check Exit Policy settings.' 'Configuration')
+    }
+    if ($loaded.Found) { $loaded.Policy }
 }
 
 function Get-GuardAdapterIpv4($Vpn) {
@@ -152,7 +162,8 @@ function Add-GuardFailureContext([string]$Message, [Exception]$Cause) {
 
 function Set-GuardFailureDetails($Answer, [Exception]$Failure) {
     foreach ($field in @('ProxyIssue', 'ExitStatus', 'ExitFailureStage', 'ExitProbeAttempts', 'ExitAttemptHistory', 'ExitAttemptTiming', 'ProcessIdentityFailure', 'ShutdownStatus',
-            'TimeZoneStatus', 'WindowsTimeZone', 'ExitTimeZone', 'ExitCheckedUtc', 'GuardReason')) {
+            'TimeZoneStatus', 'WindowsTimeZone', 'ExitTimeZone', 'ExitCheckedUtc', 'GuardReason',
+            'RegionalStatus', 'RegionalMessage', 'WindowsDisplayLanguage', 'WindowsUiResourceLanguage', 'WindowsHomeLocation')) {
         if ($Failure.Data.Contains($field)) { $Answer.$field = $Failure.Data[$field] }
     }
     if ($Answer.GuardReason -eq 'firewall-read-denied') {
@@ -161,10 +172,42 @@ function Set-GuardFailureDetails($Answer, [Exception]$Failure) {
     }
 }
 
-function Get-GuardStartupTimeZone($Probe) {
+function Get-GuardStartupRegion {
+    try {
+        if ('ClaudeGuardNative.WindowsStartupRegion' -as [type]) {
+            return [ClaudeGuardNative.WindowsStartupRegion]::Check()
+        }
+    } catch {}
+    [pscustomobject]@{
+        Status = 'Unverified'
+        WindowsDisplayLanguage = ''
+        WindowsUiResourceLanguage = ''
+        WindowsHomeLocation = ''
+        Message = 'Unable to verify the Windows default display language and country or region.'
+    }
+}
+
+function Assert-GuardStartupRegion($Region = (Get-GuardStartupRegion)) {
+    if ($region.Status -eq 'Allowed') { return }
+    $failure = [InvalidOperationException]::new($region.Message)
+    $failure.Data['RegionalStatus'] = $region.Status
+    $failure.Data['RegionalMessage'] = $region.Message
+    $failure.Data['WindowsDisplayLanguage'] = $region.WindowsDisplayLanguage
+    $failure.Data['WindowsUiResourceLanguage'] = $region.WindowsUiResourceLanguage
+    $failure.Data['WindowsHomeLocation'] = $region.WindowsHomeLocation
+    throw $failure
+}
+
+function Get-GuardStartupTimeZone($Probe, [switch]$ExitVerificationDisabled, [switch]$ExitPolicyMissing) {
     $required = [string](Get-GuardExitWindowsTimeZone $Probe)
     try { $current = [string](Get-GuardSessionZone) } catch { $current = '' }
-    if (-not $required -or -not $current) {
+    if ($ExitPolicyMissing) {
+        $status = 'ExitPolicyMissing'
+        $message = 'No saved exit policy was found for this Windows user. Configure and verify an exit before a new guarded launch.'
+    } elseif ($ExitVerificationDisabled) {
+        $status = 'ExitVerificationRequired'
+        $message = 'A new guarded launch requires public exit verification. Enable it in Exit Policy and verify a supported exit before launching.'
+    } elseif (-not $required -or -not $current) {
         $status = 'Unknown'
         $message = if (-not $required) {
             'The expected Windows time zone cannot be determined. Verify an exit in JP, SG, KR, TW, HK, GB, DE, or FR and make sure its time zone is installed in Windows.'
@@ -191,6 +234,8 @@ function New-GuardTimeZoneFailure($ZoneCheck, [string]$Message = $ZoneCheck.Mess
     $failure.Data['TimeZoneStatus'] = $ZoneCheck.TimeZoneStatus
     $failure.Data['WindowsTimeZone'] = $ZoneCheck.WindowsTimeZone
     $failure.Data['ExitTimeZone'] = $ZoneCheck.ExitTimeZone
+    if ($ZoneCheck.TimeZoneStatus -eq 'ExitVerificationRequired') { $failure.Data['ExitStatus'] = 'Disabled' }
+    if ($ZoneCheck.TimeZoneStatus -eq 'ExitPolicyMissing') { $failure.Data['ExitStatus'] = 'Not configured' }
     $failure
 }
 
@@ -231,6 +276,16 @@ function Test-GuardAdministratorStateFile([string]$Path) {
     $true
 }
 
+function Read-GuardStateJson([string]$Path) {
+    try {
+        $utf8 = [Text.UTF8Encoding]::new($false, $true)
+        $json = $utf8.GetString([IO.File]::ReadAllBytes($Path)).TrimStart([char]0xfeff)
+        $json | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw 'The native firewall state file could not be read as valid JSON. Check the firewall state in System maintenance.'
+    }
+}
+
 function Read-GuardNativeState([switch]$RequireAdministratorFile) {
     Assert-GuardNativeFolder
     if (-not (Test-Path -LiteralPath $script:GuardState -PathType Leaf)) { return $null }
@@ -241,7 +296,7 @@ function Read-GuardNativeState([switch]$RequireAdministratorFile) {
     if ($RequireAdministratorFile -and -not (Test-GuardAdministratorStateFile $file.FullName)) {
         throw 'The saved firewall state file does not have administrator-only write permissions. Run firewall repair in Guard to replace it.'
     }
-    $state = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+    $state = Read-GuardStateJson $file.FullName
     $pin = [guid]::Empty
     $names = @($state.Rules)
     if ($state.Version -ne 1 -or -not [guid]::TryParse([string]$state.VpnGuid, [ref]$pin) -or
@@ -710,6 +765,12 @@ function Get-GuardNativeClientProcesses($Inventory, [switch]$DetectNewWorkers) {
 
 function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
     $answer = New-GuardResult
+    $region = Get-GuardStartupRegion
+    $answer.RegionalStatus = $region.Status
+    $answer.RegionalMessage = $region.Message
+    $answer.WindowsDisplayLanguage = $region.WindowsDisplayLanguage
+    $answer.WindowsUiResourceLanguage = $region.WindowsUiResourceLanguage
+    $answer.WindowsHomeLocation = $region.WindowsHomeLocation
     $answer.RefreshTaskState = Get-GuardRefreshTaskState
     $answer.DesktopAutoStart = Test-GuardDesktopAutoStart
     try {
@@ -718,7 +779,7 @@ function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
         $inventory = Get-GuardInventory
         $runningClients = @(Get-GuardNativeClientProcesses $inventory)
         $answer.RunningClaudeCount = $runningClients.Count
-        if ($Overview -and $runningClients.Count -and ('ClaudeGuardNative.ParallelRun' -as [type])) {
+        if ($runningClients.Count -and ('ClaudeGuardNative.ParallelRun' -as [type])) {
             $owner = [ClaudeGuardNative.ParallelRun]::ObserveSessionsForUi([int[]]$runningClients.Id, [long[]]$runningClients.Created)
             $answer.VerifiedStudioOnly = $owner -ceq 'Studio'
             $answer.VerifiedDesktopSession = $owner -ceq 'Desktop'
@@ -752,9 +813,15 @@ function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
             return $answer
         }
 
+        if ($region.Status -ne 'Allowed' -and -not $answer.VerifiedDesktopSession) {
+            $answer.Message = $region.Message
+            return $answer
+        }
         $exitResult = $null
         $exitPolicy = Get-GuardExitPolicy
-        if ($exitPolicy -and $exitPolicy.Enabled) {
+        if (-not $exitPolicy) {
+            $answer.ExitStatus = 'Not configured'
+        } elseif ($exitPolicy.Enabled) {
             $localIpv4 = Get-GuardAdapterIpv4 $context.Vpn
             $exitResult = Invoke-GuardExitCheck $exitPolicy $true $localIpv4 ([string]$context.Vpn.InterfaceGuid)
             if (-not $exitResult) {
@@ -779,7 +846,7 @@ function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
             $answer.ExitStatus = 'Disabled'
         }
 
-        $zone = Get-GuardStartupTimeZone $exitResult
+        $zone = Get-GuardStartupTimeZone $exitResult -ExitVerificationDisabled:($answer.ExitStatus -eq 'Disabled') -ExitPolicyMissing:(-not $exitPolicy)
         $answer.TimeZoneStatus = $zone.TimeZoneStatus
         $answer.WindowsTimeZone = $zone.WindowsTimeZone
         $answer.ExitTimeZone = $zone.ExitTimeZone
@@ -788,7 +855,11 @@ function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
             return $answer
         }
 
-        $answer.Ready = -not $answer.VerifiedDesktopSession
+        if ($answer.VerifiedDesktopSession) {
+            $desktopPaths = [string[]]@($inventory.DesktopProcessPaths | Where-Object { $_ })
+            $answer | Add-Member -NotePropertyName DesktopWindowPaths -NotePropertyValue $desktopPaths
+        }
+        $answer.Ready = -not $answer.VerifiedDesktopSession -or ($Cli -and $answer.CliReady -and $region.Status -eq 'Allowed')
         $answer.Message = if ($answer.VerifiedDesktopSession) {
             'The running Claude processes belong to an existing guarded session. This window verified the current route and firewall.'
         } elseif ($answer.ExitStatus -eq 'Verified') {
@@ -1018,8 +1089,9 @@ function Remove-GuardNativeProtection {
     }
 }
 
-# Caller holds the firewall admission gate; policy writes require *both* machine slots free.
+# Caller holds the writer gate. Active conversation jobs permit additive refresh only.
 function Enter-GuardAllSlots {
+    if ([ClaudeGuardNative.GuardMutex]::HasConversationGroup($script:GuardSessionMutexName + '-Studio')) { return }
     $legacy = Enter-GuardNativeMutex $script:GuardSessionMutexName
     if (-not $legacy) { return }
     try {
@@ -1043,17 +1115,33 @@ function New-ParallelOwnershipError([string]$Message) {
     $e.Data['GuardReason']='ownership'; return $e
 }
 function Get-GuardOwnedObservation($Rows, [switch]$BeforeStart) {
-    foreach($r in $Rows) {
+    $rowsArray = @($Rows)
+    [bool[]]$peerOwnership = $null
+    if ($ParallelOwner -and $rowsArray.Length -gt 0 -and $ParallelOwner.PSObject.Methods['PeersOwn']) {
+        try {
+            $peerOwnership = $ParallelOwner.PeersOwn([int[]]$rowsArray.Id, [long[]]$rowsArray.Created)
+            if ($peerOwnership.Length -ne $rowsArray.Length) { throw 'Incomplete Guard peer observation.' }
+        } catch {
+            # One job may finish mid-snapshot. Retry individual identities below, where
+            # a verified exit is distinguished from a still-live process with no owner.
+            $peerOwnership = $null
+        }
+    }
+    $index = -1
+    foreach($r in $rowsArray) {
+        $index++
         if(-not $ParallelOwner) { $r; continue }
         try {
             if($r.Id -le 0 -or $r.Created -le 0){throw 'Process identity is incomplete.'}
             if(-not (Test-GuardSessionProcessRunning $r)){continue}
             if(-not $BeforeStart -and $ParallelOwner.Mine($r.Id,$r.Created)) {$r;continue}
-            if($ParallelOwner.HasPeer -and $ParallelOwner.PeerOwns($r.Id,$r.Created)){continue}
+            if ($null -ne $peerOwnership) {
+                if ($peerOwnership[$index]) { continue }
+            } elseif ($ParallelOwner.HasPeer -and $ParallelOwner.PeerOwns($r.Id,$r.Created)) { continue }
             # Completed rows are not live unknown processes; an access error is not proof of exit.
             if(-not (Test-GuardSessionProcessRunning $r)){continue}
             if($BeforeStart){$r;continue}
-            throw 'A live Claude process does not belong to either verified Guard job.'
+            throw 'A live Claude process does not belong to any verified Guard job.'
         } catch {
             $problem=$_.Exception.Message
             # Peer may complete between our WMI snapshot and its authenticated reply.
@@ -1205,6 +1293,21 @@ function Publish-GuardMonitoring($Context, $Running, $Probe, [bool]$Adopted) {
     }
     $answer.SessionMonitored = $true
     $answer.AdoptedSession = $Adopted
+    if ($desktopJob -and $ParallelOwner) {
+        $answer.VerifiedDesktopSession = $true
+        $answer.DesktopReady = $true
+        try { $null = Get-GuardNativeCli $Context.Inventory; $answer.CliReady = $true } catch { $answer.CliReady = $false }
+        $answer.CliDiscovery = [string]$Context.Inventory.CliDiscovery
+        $zone = Get-GuardStartupTimeZone $Probe
+        $answer.TimeZoneStatus = $zone.TimeZoneStatus
+        $answer.WindowsTimeZone = $zone.WindowsTimeZone
+        $answer.ExitTimeZone = $zone.ExitTimeZone
+        $answer.RegionalStatus = $launchRegion.Status
+        $answer.RegionalMessage = $launchRegion.Message
+        $answer.WindowsDisplayLanguage = $launchRegion.WindowsDisplayLanguage
+        $answer.WindowsUiResourceLanguage = $launchRegion.WindowsUiResourceLanguage
+        $answer.WindowsHomeLocation = $launchRegion.WindowsHomeLocation
+    }
     $answer.RunningClaudeCount = @($Running).Count
     $answer.Route = 'VPN route verified'
     $answer.Firewall = 'Effective blocks verified'
@@ -1277,6 +1380,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
     $studioShutdown = 'NotAttempted'
     try {
         if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
+        if (-not $Adopt) { Assert-GuardStartupRegion }
         if ($Adopt) {
             $adoptionResult.RefreshTaskState = Get-GuardRefreshTaskState
             $adoptionResult.DesktopAutoStart = Test-GuardDesktopAutoStart
@@ -1296,18 +1400,9 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             $unsupported.Data['GuardReason'] = 'unavailable'
             throw $unsupported
         }
-        if ($ParallelOwner -and -not $ParallelOwner.HasPeer) {
-            $otherLock = if($Cli){$script:GuardSessionMutexName}else{$script:GuardSessionMutexName+'-Studio'}
-            $testLock=Enter-GuardNativeMutex $otherLock
-            if(-not $testLock) {
-                $e=[InvalidOperationException]::new('The peer slot is occupied by an exclusive or incompatible Guard.')
-                $e.Data['GuardReason']='capacity'; throw $e
-            }
-            $testLock.ReleaseMutex(); $testLock.Dispose()
-        }
         $running = @(Get-GuardOwnedObservation @(Get-GuardNativeClientProcesses $context.Inventory) -BeforeStart)
         if (-not $Adopt -and $running.Count) {
-            if ($ParallelOwner) {throw (New-ParallelOwnershipError 'An existing Claude process is outside the verified peer job.')}
+            if ($ParallelOwner) {throw (New-ParallelOwnershipError 'An existing Claude process is outside the verified Guard jobs.')}
             throw 'Close the existing Claude session before opening a guarded one.'
         }
         if ($Adopt -and -not $running.Count) { return (Get-GuardNativeStatus -Overview) }
@@ -1343,8 +1438,10 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         $localIpv4 = if ($exitPolicy -and $exitPolicy.Enabled) { Get-GuardAdapterIpv4 $context.Vpn }
         $probe = Confirm-GuardSessionExit $exitPolicy $localIpv4 ([string]$state.VpnGuid)
         if (-not $Adopt) {
-            $zoneCheck = Get-GuardStartupTimeZone $probe
-            if ($zoneCheck.TimeZoneStatus -eq 'Unknown') { throw (New-GuardTimeZoneFailure $zoneCheck) }
+            $zoneCheck = Get-GuardStartupTimeZone $probe -ExitVerificationDisabled:($exitPolicy -and -not $exitPolicy.Enabled) -ExitPolicyMissing:(-not $exitPolicy)
+            if ($zoneCheck.TimeZoneStatus -in @('Unknown', 'ExitVerificationRequired', 'ExitPolicyMissing')) {
+                throw (New-GuardTimeZoneFailure $zoneCheck)
+            }
             $requestedZone = if ($Zone -ieq 'Auto') { $zoneCheck.ExitTimeZone } else { $Zone }
             if ($requestedZone -and $requestedZone -cne $zoneCheck.ExitTimeZone) {
                 throw (New-GuardTimeZoneFailure $zoneCheck "The selected session time zone must be '$($zoneCheck.ExitTimeZone)' to match this exit.")
@@ -1359,7 +1456,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 if($joining -and -not $ParallelOwner.PolicyMatches($fingerprint)){throw 'Peer Guard has a different verified policy contract.'}
                 $ParallelOwner.JoinPolicyLease($fingerprint); $leaseTaken=$true
                 if(-not $joining){Start-GuardSessionZone $requestedZone}
-                $zoneHold=New-GuardZoneHold ([bool]$Cli)
+                $zoneHold=New-GuardZoneHold $ParallelOwner.Role
             }else{$zoneStarted=$true; Start-GuardSessionZone $requestedZone}
         }
         $beforeSession = Get-GuardNativeContext ([string]$state.VpnGuid) -Cli:$Cli -CoverageOnly:$Adopt
@@ -1380,6 +1477,8 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             if ((Get-GuardNativeFingerprint $beforeSession -ForSession) -cne (Get-GuardNativeFingerprint $context -ForSession)) {
                 throw 'The verified VPN or Claude application inventory changed before launch.'
             }
+            $launchRegion = Get-GuardStartupRegion
+            Assert-GuardStartupRegion $launchRegion
             $zoneCheck = Get-GuardStartupTimeZone $probe
             if ($zoneCheck.TimeZoneStatus -ne 'Matched') { throw (New-GuardTimeZoneFailure $zoneCheck) }
             $stageReason='unavailable'
@@ -1669,12 +1768,18 @@ function Stop-GuardClaudeSessions {
 function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
     $command = Get-GuardNativeCliCommandLine $Arguments
     $job = [ClaudeGuardNative.CliProcessJob]::new()
+    $jobPublished = $false
     try {
+        # Sibling monitors can observe the suspended root as soon as Windows creates it.
+        # Publish the empty job first so they can prove its membership before it resumes.
+        if ($ParallelOwner) {
+            $ParallelOwner.SetJob($job)
+            $jobPublished = $true
+        }
         $job.StartSuspended($Path, $command, (Get-Location).ProviderPath)
         if (-not (Get-GuardStartedProcessIdentity $job.Root $Path)) {
             throw 'Windows did not verify the guarded CLI before startup.'
         }
-        if($ParallelOwner){$ParallelOwner.SetJob($job)}
         $job.Resume()
         return $job
     } catch {
@@ -1689,7 +1794,10 @@ function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
                     $failure.Data['ShutdownStatus'] = 'Unconfirmed'
                 }
             }
-        } finally { if ($ParallelOwner) { $ParallelOwner.ClearJob() }; $job.Dispose() }
+        } finally {
+            try { if ($jobPublished) { $ParallelOwner.ClearJob() } }
+            finally { $job.Dispose() }
+        }
         throw $failure
     }
 }

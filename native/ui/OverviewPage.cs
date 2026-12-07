@@ -66,6 +66,7 @@ namespace ClaudeGuardNative
         private GuardResult currentResult;
         private string currentActiveMode;
         private string currentSessionZone;
+        private bool desktopFocusPending;
         private bool hasSiblingConsole;
 
         internal event Action CheckRequested;
@@ -459,13 +460,12 @@ namespace ClaudeGuardNative
             checkBtn.Content = UiStrings.T("Re-check", "重新检查");
             configureBtn.Content = UiStrings.T("Configure firewall", "配置防火墙");
             openCliBtn.Content = UiStrings.T("Launch CLI", "启动 CLI");
-            openDesktopBtn.Content = UiStrings.T("Launch Claude Desktop", "启动 Claude Desktop");
 
             RenderState();
         }
 
         internal void UpdateState(GuardResult result, string activeMode, string sessionZone, bool siblingConsolePresent,
-            DateTime? checkedUtc, DateTime? readyCheckUtc)
+            DateTime? checkedUtc, DateTime? readyCheckUtc, bool focusPending)
         {
             currentResult = result;
             currentActiveMode = activeMode;
@@ -473,6 +473,7 @@ namespace ClaudeGuardNative
             hasSiblingConsole = siblingConsolePresent;
             lastCheckedUtc = checkedUtc;
             lastReadyCheckUtc = readyCheckUtc;
+            desktopFocusPending = focusPending;
             RenderState();
         }
 
@@ -482,7 +483,11 @@ namespace ClaudeGuardNative
             GuardResult r = currentResult;
             bool monitored = r != null && r.SessionMonitored;
             bool verifiedObserver = GuardMainWindow.HasHealthyDesktopObserverResult(r);
-            subtitle.TextWrapping = r != null && (r.TimeZoneStatus == "Mismatch" || r.ProcessIdentityFailure)
+            bool verifiedCliSession = r != null && r.VerifiedStudioOnly && r.Ok && r.Ready;
+            subtitle.TextWrapping = r != null && (r.TimeZoneStatus == "Mismatch" || r.ProcessIdentityFailure ||
+                r.TimeZoneStatus == "ExitVerificationRequired" || r.TimeZoneStatus == "ExitPolicyMissing" ||
+                r.RegionalStatus == "Blocked" || r.RegionalStatus == "Unverified" ||
+                (r.RegionalStatus == "Allowed" && r.WindowsDisplayLanguage != r.WindowsUiResourceLanguage))
                 ? TextWrapping.Wrap : TextWrapping.NoWrap;
 
             if (!idle)
@@ -521,10 +526,14 @@ namespace ClaudeGuardNative
                 : UiStrings.T("Configure firewall", "配置防火墙");
             configureBtn.SetResourceReference(StyleProperty,
                 (r != null && r.CanConfigure && !r.Ready) ? "SecondaryButtonStyle" : "GhostButtonStyle");
-            openDesktopBtn.IsEnabled = idle && (!claudeRunning || (r!=null && r.VerifiedStudioOnly)) && GuardMainWindow.CanLaunchDesktop(r, currentSessionZone);
-            openCliBtn.IsEnabled = idle && !claudeRunning && hasSiblingConsole && GuardMainWindow.CanLaunchCli(r, currentSessionZone);
+            openDesktopBtn.Content = GuardMainWindow.DesktopActionLabel(r);
+            openDesktopBtn.IsEnabled = !desktopFocusPending && GuardMainWindow.CanOpenDesktop(r, currentSessionZone, currentActiveMode);
+            openDesktopBtn.ToolTip = verifiedObserver
+                ? UiStrings.T("Use New chat in Claude Desktop for another conversation.", "在 Claude Desktop 里选择「新对话」可开启另一段对话。")
+                : null;
+            openCliBtn.IsEnabled = hasSiblingConsole && GuardMainWindow.CanOpenCli(r, currentSessionZone, currentActiveMode);
             string cliHelp = "";
-            if (idle && !claudeRunning && r != null)
+            if (r != null && ((idle && !claudeRunning) || verifiedObserver || verifiedCliSession))
             {
                 if (r.CliReady && !hasSiblingConsole)
                     cliHelp = UiStrings.T("Keep the Claude Guard console executable beside this app to launch the CLI.",
@@ -606,6 +615,10 @@ namespace ClaudeGuardNative
             bool exitOk = String.Equals(r.ExitStatus, "Verified", StringComparison.OrdinalIgnoreCase);
             bool exitDisabled = String.Equals(r.ExitStatus, "Disabled", StringComparison.OrdinalIgnoreCase);
             bool exitProbeFailed = String.Equals(r.ExitStatus, "Probe failed", StringComparison.OrdinalIgnoreCase);
+            bool regionalBlocked = r.RegionalStatus == "Blocked" || r.RegionalStatus == "Unverified";
+            headline.ToolTip = String.IsNullOrEmpty(r.RegionalMessage) ? null : r.RegionalMessage;
+            bool exitMissing = r.ExitStatus == "Not configured";
+            bool exitRequired = !claudeRunning && (r.TimeZoneStatus == "ExitVerificationRequired" || r.TimeZoneStatus == "ExitPolicyMissing");
             bool exitFailed = exitProbeFailed || String.Equals(r.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase);
             string exitFailureMessage = exitFailed ? GuardMainWindow.DescribeGuardFailure(r) : null;
             bool zoneMismatch = r.TimeZoneStatus == "Mismatch";
@@ -650,13 +663,27 @@ namespace ClaudeGuardNative
                         : UiStrings.T("This window verified the running session, VPN route, firewall and public exit.", "本窗口已核实会话归属、VPN 路由、防火墙和公网出口。");
                     SetChip(NodeTone.Ok, UiStrings.T("Guarding", "守卫运行中"));
                 }
-                else if (claudeRunning && !r.VerifiedDesktopSession)
+                else if (verifiedCliSession)
+                {
+                    headline.Text = UiStrings.T("Claude Code is guarded", "Claude Code 正在受守护");
+                    subtitle.Text = UiStrings.T("This window verified the running session, VPN route, firewall and public exit.", "本窗口已核实会话归属、VPN 路由、防火墙和公网出口。");
+                    SetChip(NodeTone.Ok, UiStrings.T("Guarding", "守卫运行中"));
+                }
+                else if (claudeRunning && !r.VerifiedDesktopSession && !r.VerifiedStudioOnly)
                 {
                     headline.Text = UiStrings.T("Claude is running with monitoring unverified", "Claude 正在运行，守卫监控尚未核验");
                     subtitle.Text = String.IsNullOrWhiteSpace(r.Message)
                         ? UiStrings.T("Guard will retry verification while Claude is open.", "Claude 保持打开时，Guard 会重新核验。")
                         : r.Message;
                     SetChip(NodeTone.Warn, UiStrings.T("Monitoring unverified", "监控未核验"));
+                }
+                else if (regionalBlocked)
+                {
+                    headline.Text = r.RegionalStatus == "Blocked"
+                        ? UiStrings.T("Launch blocked by Windows display language or region", "Windows 显示语言或地区触发拦截")
+                        : UiStrings.T("Windows display language or region could not be verified", "无法核验 Windows 显示语言或地区，已阻止启动");
+                    subtitle.Text = r.RegionalMessage;
+                    SetChip(NodeTone.Danger, UiStrings.T("Blocked", "已阻止放行"));
                 }
                 else if (selectedZoneConflicts)
                 {
@@ -680,6 +707,10 @@ namespace ClaudeGuardNative
                     subtitle.Text = UiStrings.T(
                         "For verified Claude apps, public IPv4 uses " + vpnLabel + " and IPv6 is blocked.",
                         "已核验的 Claude 程序通过 " + vpnLabel + " 连接公网 IPv4，IPv6 已封锁。");
+                    if (r.WindowsDisplayLanguage != r.WindowsUiResourceLanguage && !String.IsNullOrEmpty(r.WindowsUiResourceLanguage))
+                        subtitle.Text += Environment.NewLine + UiStrings.T(
+                            "Windows display: " + r.WindowsDisplayLanguage + " · UI resources: " + r.WindowsUiResourceLanguage + " · Region: " + r.WindowsHomeLocation,
+                            "Windows 设置语言：" + r.WindowsDisplayLanguage + " · 界面资源：" + r.WindowsUiResourceLanguage + " · 默认地区：" + r.WindowsHomeLocation);
                     SetChip(NodeTone.Ok, UiStrings.T("All checks passed", "全部核验通过"));
                 }
                 else if (proxyConflict)
@@ -701,6 +732,15 @@ namespace ClaudeGuardNative
                         "Windows 当前为 " + r.WindowsTimeZone + "，出口要求 " + r.ExitTimeZone + "。");
                     SetChip(canMatchAtLaunch ? NodeTone.Warn : NodeTone.Danger,
                         canMatchAtLaunch ? UiStrings.T("Temporary match", "临时匹配") : UiStrings.T("Time zone mismatch", "时区不符"));
+                }
+                else if (exitRequired)
+                {
+                    headline.Text = UiStrings.T("New launch requires exit verification", "新启动必须先核验公网出口");
+                    subtitle.Text = exitMissing
+                        ? UiStrings.T("No exit policy was saved for this Windows user. Configure and verify an exit first.", "未找到当前 Windows 用户的出口策略。请先在「出口策略」配置并核验出口。")
+                        : UiStrings.T("The saved policy has exit verification disabled. Enable and verify a supported exit first.", "已保存的策略关闭了出口核验。请在「出口策略」启用并核验受支持的公网出口。");
+                    SetChip(NodeTone.Warn, exitMissing ? UiStrings.T("Policy not found", "未找到策略")
+                        : UiStrings.T("Exit verification disabled", "出口核验已关闭"));
                 }
                 else if (zoneUnknown)
                 {
@@ -772,7 +812,8 @@ namespace ClaudeGuardNative
             }
 
             // --- 4-Node Connected-Rail Conduit Schematic ---
-            NodeTone n0Tone = clientFound ? (claudeRunning && !monitored && !r.VerifiedDesktopSession ? NodeTone.Warn : NodeTone.Ok) : NodeTone.Idle;
+            bool runningUnverified = claudeRunning && !monitored && !verifiedObserver && !verifiedCliSession;
+            NodeTone n0Tone = clientFound ? (runningUnverified ? NodeTone.Warn : NodeTone.Ok) : NodeTone.Idle;
             string n0Sub = claudeRunning
                 ? UiStrings.T("Running (" + (runningCount > 0 ? runningCount.ToString() : "1") + ")", "运行中 (" + (runningCount > 0 ? runningCount.ToString() : "1") + ")")
                 : (desktopFound
@@ -878,11 +919,18 @@ namespace ClaudeGuardNative
                 n3Sub = String.IsNullOrWhiteSpace(shownIp) ? UiStrings.TranslateStatus(r.ExitStatus) : shownIp + " ×";
                 r23 = RailKind.Broken;
             }
+            else if (exitMissing)
+            {
+                n3Tone = NodeTone.Warn;
+                n3Sub = UiStrings.T("No saved policy", "未找到已保存策略");
+                r23 = RailKind.Broken;
+            }
             else if (exitDisabled)
             {
-                n3Tone = NodeTone.Idle;
-                n3Sub = UiStrings.T("Policy off (optional)", "策略未启用（可选）");
-                r23 = (r12 == RailKind.Ok) ? RailKind.Ok : RailKind.Muted;
+                n3Tone = exitRequired ? NodeTone.Warn : NodeTone.Idle;
+                n3Sub = exitRequired ? UiStrings.T("Disabled · required to launch", "未启用 · 新启动必需")
+                    : UiStrings.T("Exit verification disabled", "出口核验已关闭");
+                r23 = exitRequired ? RailKind.Broken : (r12 == RailKind.Ok ? RailKind.Ok : RailKind.Muted);
             }
             else
             {
@@ -913,6 +961,11 @@ namespace ClaudeGuardNative
                         else { if (CheckRequested != null) CheckRequested(); }
                     });
             }
+            else if (regionalBlocked && !claudeRunning)
+            {
+                ShowAlert(true, r.RegionalMessage, UiStrings.T("Re-check", "重新检查"),
+                    delegate { if (CheckRequested != null) CheckRequested(); });
+            }
             else if (proxyConflict)
             {
                 ShowAlert(
@@ -934,6 +987,11 @@ namespace ClaudeGuardNative
                             "可更改 Windows 时区后重新检查，或在「系统与维护」选择「自动匹配出口时区」。"),
                     UiStrings.T("Open Date & time", "打开日期和时间设置"),
                     delegate { if (OpenTimeZoneSettingsRequested != null) OpenTimeZoneSettingsRequested(); });
+            }
+            else if (exitRequired)
+            {
+                ShowAlert(true, subtitle.Text, UiStrings.T("Open exit policy", "打开出口策略"),
+                    delegate { if (NavigateToTabRequested != null) NavigateToTabRequested(1); });
             }
             else if (zoneUnknown)
             {
@@ -1045,11 +1103,18 @@ namespace ClaudeGuardNative
                 valExitMain.Foreground = BrushFrom("#B91C1C");
                 valExitSub.Text = String.IsNullOrWhiteSpace(shownIp) ? "" : shownIp;
             }
+            else if (exitMissing)
+            {
+                valExitMain.Text = UiStrings.T("Policy not found", "未找到策略");
+                valExitMain.Foreground = BrushFrom("#B45309");
+                valExitSub.Text = UiStrings.T("No saved policy was found for this Windows user", "当前 Windows 用户找不到已保存策略");
+            }
             else if (exitDisabled)
             {
                 valExitMain.Text = UiStrings.T("Disabled", "未启用");
                 valExitMain.Foreground = BrushFrom("#4B5162");
-                valExitSub.Text = UiStrings.T("Configure in Exit Policy to lock your VPS IPv4", "建议在「出口策略」锁定独享 VPS IPv4");
+                valExitSub.Text = exitRequired ? UiStrings.T("Required before a new guarded launch", "新守卫会话启动前必须核验")
+                    : UiStrings.T("Public exit verification is off", "公网出口核验已关闭");
             }
             else
             {
@@ -1068,13 +1133,13 @@ namespace ClaudeGuardNative
 
             if (r.DesktopAutoStart)
             {
-                valHygieneMain.Text = UiStrings.T("Auto-start ON (warning)", "已启用开机自启");
+                valHygieneMain.Text = UiStrings.T("Claude Desktop auto-start detected", "检测到 Claude Desktop 开机自启");
                 valHygieneMain.Foreground = BrushFrom("#B45309");
                 valHygieneSub.Text = UiStrings.T("· Disable in Desktop Hygiene", "· 建议在「桌面卫生」中关闭");
             }
             else
             {
-                valHygieneMain.Text = UiStrings.T("Auto-start OFF", "开机自启已关闭");
+                valHygieneMain.Text = UiStrings.T("Claude Desktop auto-start not detected", "未检测到 Claude Desktop 开机自启");
                 valHygieneMain.Foreground = BrushFrom("#121418");
                 valHygieneSub.Text = UiStrings.T("· MCP config protected", "· MCP 配置受保护");
             }

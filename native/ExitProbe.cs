@@ -73,6 +73,12 @@ namespace ClaudeGuardNative
         }
     }
 
+    public sealed class ExitPolicyReadResult
+    {
+        public bool Found;
+        public ExitPolicy Policy;
+    }
+
     public static class ExitPolicyStore
     {
         private const int MaxPolicyBytes = 65536;
@@ -100,8 +106,25 @@ namespace ClaudeGuardNative
 
         public static ExitPolicy Load(string path)
         {
-            if (String.IsNullOrWhiteSpace(path) || !File.Exists(path))
-                return ExitPolicy.CreateDefault();
+            return ReadWithPresence(path).Policy;
+        }
+
+        public static ExitPolicyReadResult ReadWithPresence()
+        {
+            return ReadWithPresence(DefaultPath);
+        }
+
+        public static ExitPolicyReadResult ReadWithPresence(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path))
+                return MissingPolicy();
+
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(path); }
+            catch (FileNotFoundException) { return MissingPolicy(); }
+            catch (DirectoryNotFoundException) { return MissingPolicy(); }
+            if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                throw new IOException("The exit policy is not a regular file.");
 
             string folder = Path.GetDirectoryName(path);
             if (!String.IsNullOrEmpty(folder) && Directory.Exists(folder))
@@ -119,7 +142,12 @@ namespace ClaudeGuardNative
             ExitPolicy parsed = serializer.Deserialize<ExitPolicy>(json);
             if (parsed == null)
                 throw new InvalidOperationException("The exit policy file is empty or malformed.");
-            return NormalizeAndValidate(parsed);
+            return new ExitPolicyReadResult { Found = true, Policy = NormalizeAndValidate(parsed) };
+        }
+
+        private static ExitPolicyReadResult MissingPolicy()
+        {
+            return new ExitPolicyReadResult { Found = false, Policy = ExitPolicy.CreateDefault() };
         }
 
         public static void Save(ExitPolicy policy)
@@ -711,7 +739,7 @@ namespace ClaudeGuardNative
                         timing.Enter("HTTP", sw.ElapsedMilliseconds);
                         string request = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                             "Host: " + targetHost + "\r\n" +
-                            "User-Agent: ClaudeGuardNative/2.0.18\r\n" +
+                            "User-Agent: ClaudeGuardNative/2.1.0\r\n" +
                             "Accept: text/plain\r\n" +
                             "Connection: close\r\n\r\n";
                         byte[] payload = Encoding.ASCII.GetBytes(request);

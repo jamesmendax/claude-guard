@@ -15,6 +15,9 @@ namespace ClaudeGuardNative
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
         private static extern SafeWaitHandle CreateMutexExW(IntPtr attributes, string name, uint flags, uint desiredAccess);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafeWaitHandle OpenEventW(uint desiredAccess, bool inherit, string name);
+
         private static Mutex Open(string name)
         {
             if (String.IsNullOrEmpty(name) || name.IndexOf('\0') >= 0) throw new ArgumentException("Expected a mutex name.", "name");
@@ -116,6 +119,95 @@ namespace ClaudeGuardNative
                 }
             } while (Retry(clock, milliseconds));
             return null;
+        }
+
+        // Admission is serialized with the pre-conversation and earlier conversation builds.
+        // A shared group must already carry this build and installation's marker before joining.
+        internal static Mutex[] EnterConversation(string writerName, string desktopName, string studioName, string groupIdentity,
+            bool cli, int cliSlots, int milliseconds, Func<bool> cancelled, Func<bool> verifyOwner, Action<int> publish,
+            out EventWaitHandle[] group)
+        {
+            if (String.IsNullOrEmpty(groupIdentity)) throw new ArgumentException("Expected a Guard group identity.", "groupIdentity");
+            group = null;
+            string groupName = studioName + "-ConversationGroup-v1-" + groupIdentity;
+            Stopwatch clock = Stopwatch.StartNew();
+            do
+            {
+                if (cancelled != null && cancelled()) return null;
+                Mutex writer = null, slot = null;
+                EventWaitHandle legacyDesktop = null, legacyStudio = null, marker = null;
+                EventWaitHandle legacyDesktopSlot = null, legacyCliSlot = null;
+                try
+                {
+                    writer = TryEnter(writerName, 0);
+                    if (writer != null)
+                    {
+                        bool newDesktop, newStudio;
+                        legacyDesktop = new EventWaitHandle(false, EventResetMode.ManualReset, desktopName, out newDesktop);
+                        legacyStudio = new EventWaitHandle(false, EventResetMode.ManualReset, studioName, out newStudio);
+                        bool newGroup = newDesktop && newStudio;
+                        if (newGroup)
+                        {
+                            bool newMarker;
+                            marker = new EventWaitHandle(false, EventResetMode.ManualReset, groupName, out newMarker);
+                            if (!newMarker) return null;
+                        }
+                        else if (!EventWaitHandle.TryOpenExisting(groupName, out marker)) return null;
+
+                        // Earlier conversation builds probe the Desktop slot and CLI slot zero
+                        // as mutexes. The incompatible object type rejects them before launch.
+                        bool newDesktopBlocker, newCliBlocker;
+                        legacyDesktopSlot = new EventWaitHandle(false, EventResetMode.ManualReset, desktopName + "-Desktop", out newDesktopBlocker);
+                        legacyCliSlot = new EventWaitHandle(false, EventResetMode.ManualReset, studioName + "-0", out newCliBlocker);
+                        if (newGroup && (!newDesktopBlocker || !newCliBlocker)) return null;
+                        // Process teardown can leave a marker handle alive after the other group
+                        // handles disappear. A live matching owner must back an existing marker.
+                        if (!newGroup && !verifyOwner()) return null;
+                        int index = -1;
+                        if (cli)
+                        {
+                            for (index = 0; index < cliSlots; ++index)
+                            {
+                                slot = TryEnter(studioName + "-ConversationSlot-v1-CLI-" + index.ToString(System.Globalization.CultureInfo.InvariantCulture), 0);
+                                if (slot != null) break;
+                            }
+                        }
+                        else slot = TryEnter(desktopName + "-ConversationSlot-v1-Desktop", 0);
+                        if (slot == null) return null;
+                        publish(index);
+                        Mutex[] held = new[] { slot };
+                        slot = null;
+                        // Keep the old gates until after this owner's identity marker is released.
+                        group = new[] { marker, legacyDesktopSlot, legacyCliSlot, legacyDesktop, legacyStudio };
+                        marker = legacyDesktopSlot = legacyCliSlot = legacyDesktop = legacyStudio = null;
+                        return held;
+                    }
+                }
+                catch (UnauthorizedAccessException) { /* An elevated writer can temporarily deny open. */ }
+                catch (WaitHandleCannotBeOpenedException) { return null; }
+                finally
+                {
+                    if (slot != null) { slot.ReleaseMutex(); slot.Dispose(); }
+                    if (marker != null) marker.Dispose();
+                    if (legacyDesktopSlot != null) legacyDesktopSlot.Dispose();
+                    if (legacyCliSlot != null) legacyCliSlot.Dispose();
+                    if (legacyDesktop != null) legacyDesktop.Dispose();
+                    if (legacyStudio != null) legacyStudio.Dispose();
+                    if (writer != null) { writer.ReleaseMutex(); writer.Dispose(); }
+                }
+            } while (Retry(clock, milliseconds));
+            return null;
+        }
+
+        public static bool HasConversationGroup(string legacyStudioName)
+        {
+            using (SafeWaitHandle group = OpenEventW(Synchronize, false, legacyStudioName))
+            {
+                if (!group.IsInvalid) return true;
+                int error = Marshal.GetLastWin32Error();
+                if (error == 2 || error == 6) return false; // Absent, or a legacy mutex; the caller then checks that mutex.
+                throw new System.ComponentModel.Win32Exception(error);
+            }
         }
 
         internal static void Release(Mutex[] slots)

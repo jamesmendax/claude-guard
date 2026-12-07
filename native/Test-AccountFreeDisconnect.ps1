@@ -87,6 +87,7 @@ function Start-GuardSessionZone {}
 function Restore-GuardSessionZone {}
 function New-GuardNetworkWatcher { $null }
 function Get-GuardExitPolicy { [pscustomobject]@{ Enabled = $true } }
+function Get-GuardStartupRegion { [pscustomobject]@{ Status = 'Allowed' } }
 function Get-GuardAdapterIpv4 { '127.0.0.1' }
 
 function Invoke-GuardExitCheck {

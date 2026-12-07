@@ -1,4 +1,8 @@
-# Claude Guard Native 2.0.18
+# Claude Guard Native 2.1.0
+
+One guarded Claude Desktop instance can run alongside up to 32 Claude Code sessions started from the Overview, tray, `--cli`, or Studio. Each CLI has its own terminal streams, working directory and Windows job. Close a terminal or stop its Studio run independently. In Desktop, use the application's New chat action for additional conversations. Reopening a verified Desktop from Guard brings its existing window forward. Guard verifies the shared network and time-zone policy for each launch.
+
+Start concurrent sessions from the same Guard installation. When upgrading, finish sessions from the earlier installation before starting the first session in the new version.
 
 Guard reports enabled Claude Desktop startup entries separately from its own tray and prewarm entries. An upgrade moves an existing, enabled Guard tray registration to the new installed version. People who have not enabled the tray keep their existing preference.
 
@@ -49,13 +53,15 @@ Version 2.0.8 improved Windows package recognition and local exit checks.
 
 See [the source comparison and validation scope](../docs/windows-local-improvements.md).
 
-This folder contains the complete source for Windows x64 **Native Guard 2.0.18**. The build uses tools included with Windows to produce the WPF app (`ClaudeGuardNative-2.0.18-x64.exe`) and the console app (`ClaudeGuardNativeConsole-2.0.18-x64.exe`).
+This folder contains the complete source for Windows x64 **Native Guard 2.1.0**. The build uses tools included with Windows to produce the WPF app (`ClaudeGuardNative-2.1.0-x64.exe`) and the console app (`ClaudeGuardNativeConsole-2.1.0-x64.exe`).
 
 > Read [LIMITATIONS.md](LIMITATIONS.md) for scope boundaries, policy caveats, and the distinction between offline-verified checks and live-environment verification.
 
 Guard follows a verified Store or official website MSIX installation and a Desktop Code folder moved through a local Windows directory junction. Guard verifies the worker's publisher and records firewall rules for its actual path as well as its original path. Moving conversations, changing projects, or setting `CLAUDE_CONFIG_DIR` does not change these program identities.
 
-A new guarded Desktop or CLI launch requires Windows to report the time zone for the verified exit. The mapping accepts verified JP, SG, KR, TW, HK, GB, DE and FR exits and requires the corresponding installed Windows time zone. An unverified exit or a country without a supported mapping blocks launch. The Overview shows the current and required time zones and can open Windows Date & time settings. Under System, selecting **Auto-match exit** changes the Windows time zone for the session and restores the previous one when that session ends, unless the user has since changed it. By default, a mismatch blocks launch and prompts the user to adjust the setting.
+A new guarded Desktop or CLI launch requires a saved, enabled Exit Policy and a verified exit in JP, SG, KR, TW, HK, GB, DE or FR with the corresponding Windows time zone installed. Guard also checks the configured Windows display language and default country or region. Launch is blocked if either setting cannot be verified, if the display language is Simplified Chinese (mainland China), or if the default region is mainland China.
+
+The Overview shows the current and required time zones and can open Windows Date & time settings. By default, a mismatch blocks launch. Under System, **Auto-match exit** can temporarily set the verified exit's time zone when the first guarded session starts. Concurrent sessions share that time zone. Guard restores the previous setting after it confirms that the last guarded job has exited and preserves later manual changes. If a job's exit remains unconfirmed, recovery waits for a fresh Windows boot and a subsequent guarded launch.
 
 The local event log records the final failure stage, the number of attempts, and a short result for each attempt. For example, `exitHistory=TCP.Timeout,TLS.Reset,Policy.Verified` means the third attempt obtained an allowed exit after two transport failures. The history contains no addresses or raw exception messages. Process verification failures record `failureStage=ProcessIdentity`. The `shutdown` field records `Confirmed`, `Unconfirmed`, or `NotAttempted`.
 
@@ -87,25 +93,25 @@ Version 2.0.1 prevents tray exit from interrupting an active guard, preserves ne
 | **Desktop Hygiene (`桌面卫生`)** | Scan Classic & Store MSIX Claude Desktop folders, inspect Windows auto-start race risks, archive old cache/cookies/logs with strict `claude_desktop_config.json` (MCP) protection, 1-click restore from timestamped backups, and fingerprint-browser OAuth login tip. |
 | **System (`系统与维护`)** | Apply/refresh or remove Windows Firewall rules, create a guarded Desktop shortcut (`--launch-desktop`), install/disable the 5-minute background refresh task, configure optional temporary session time zone, open Windows Region/Input (`--region`) and Encrypted DNS (DoH) tools, verify SHA-256 checksums, open logs, export masked diagnostics, or uninstall. |
 
-The standalone region and input window also launches directly with `ClaudeGuardNative-2.0.18-x64.exe --region`, and guarded Desktop auto-launch works via `ClaudeGuardNative-2.0.18-x64.exe --launch-desktop`.
+The standalone region and input window also launches directly with `ClaudeGuardNative-2.1.0-x64.exe --region`, and guarded Desktop auto-launch works via `ClaudeGuardNative-2.1.0-x64.exe --launch-desktop`.
 
 ## Portable and console use
 
-Keep the two executables and `SHA256SUMS.txt` together in the download folder or `native/.build/`. Double-click `ClaudeGuardNative-2.0.18-x64.exe` for the main window, or use the console:
+Keep the two executables and `SHA256SUMS.txt` together in the download folder or `native/.build/`. Double-click `ClaudeGuardNative-2.1.0-x64.exe` for the main window, or use the console:
 
 ```powershell
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --verify-package
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --status
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --status --cli
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --check-exit
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --check-exit --host claude.ai --allow-country US,JP
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --desktop
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --cli
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --cli --time-zone "Tokyo Standard Time" -- --help
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --stop-claude
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --verify-package
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --status
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --status --cli
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --check-exit
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --check-exit --host claude.ai --allow-country US,JP
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --desktop
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --cli
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --cli --time-zone "Tokyo Standard Time" -- --help
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --stop-claude
 ```
 
-A guarded Desktop or native CLI launch can request administrator approval to repair incomplete firewall coverage for the saved VPN. Guard verifies the rules, exit, and Windows time zone before opening Claude. Use `--time-zone Auto` to select the temporary automatic match from the console.
+A guarded Desktop or native CLI launch can request administrator approval to repair incomplete firewall coverage for the saved VPN. Guard checks the rules, the enabled Exit Policy and the Windows settings described above before opening Claude. Use `--time-zone Auto` to select the temporary automatic match from the console.
 
 For standalone Claude Code, put the directory of an Anthropic-signed native `claude.exe` on the Windows user's `PATH` and refresh Guard's firewall rules. The installed console's `--refresh` operation keeps the configured VPN and verifies that the rules cover the selected executable. Launch CLI through Guard for session monitoring.
 
@@ -113,22 +119,27 @@ For standalone Claude Code, put the directory of an Anthropic-signed native `cla
 
 Studio starts the console with `--cli -- <Claude arguments>` and sets `CLAUDE_GUARD_STUDIO_RUN_DIR` to a new directory directly under the Windows temporary directory. The directory name begins with `studio-claude-guard-`. Guard removes the variable before launching Claude. Claude's standard streams remain available to Studio.
 
-Studio can create an empty `stop.request` in that directory to stop this run. After Guard exits, Studio reads `outcome.json`, which contains `schema` (currently `1`), `ok`, `shutdown`, and `exitCode`. Normal CLI completion returns Claude's exit code and `NotAttempted`. A verified cooperative stop returns `130` and `Confirmed`, or `130` and `NotAttempted` when no CLI process was launched. An `Unconfirmed` or missing result leaves shutdown unverified.
+Studio can create an empty `stop.request` in that directory to stop this run. After Guard exits, Studio reads `outcome.json`. Both schemas contain `schema`, `ok`, `shutdown`, and `exitCode`.
+
+- **Schema 1** carries the normal run and shutdown results. Natural CLI completion returns Claude's exit code with `NotAttempted`. A successful Studio stop returns `130` with `Confirmed` after Windows verifies that the job has exited, or `130` with `NotAttempted` if the stop arrived before the CLI started.
+- **Schema 2** carries a failed launch with `ok: false`, `shutdown: "NotAttempted"`, and a `reason` of `capacity`, `policy`, `ownership`, or `unavailable`.
+
+An `Unconfirmed` or missing receipt leaves shutdown unverified.
 
 ## Optional installation and upkeep
 
 Run from an elevated Windows Terminal under the Windows account that uses Claude (or trigger directly from the GUI **System** tab):
 
 ```powershell
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --install
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --install --enable-refresh
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --disable-refresh
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --remove-rules
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --uninstall
-.\ClaudeGuardNativeConsole-2.0.18-x64.exe --uninstall --remove-rules
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --install
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --install --enable-refresh
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --disable-refresh
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --remove-rules
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --uninstall
+.\ClaudeGuardNativeConsole-2.1.0-x64.exe --uninstall --remove-rules
 ```
 
-Installed files live in `%ProgramFiles%\Claude Guard Native\2.0.18` with administrator-only write ACLs.
+Installed files live in `%ProgramFiles%\Claude Guard Native\2.1.0` with administrator-only write ACLs.
 
 ## Build and verification
 
@@ -141,7 +152,7 @@ On Windows x64 with Windows PowerShell 5.1 or PowerShell 7:
 powershell.exe -NoProfile -File .\native\Test-DesktopCodeInventory.ps1
 .\native\Test-NativeGuard.ps1
 .\native\Test-PreparedAdmission.ps1
-.\native\Test-PreparedFirewallReader.ps1 -GuardPath .\native\.build\ClaudeGuardNativeConsole-2.0.18-x64.exe
+.\native\Test-PreparedFirewallReader.ps1 -GuardPath .\native\.build\ClaudeGuardNativeConsole-2.1.0-x64.exe
 .\native\Test-ExitAndMonitor.ps1
 .\native\Test-GuardShutdown.ps1
 .\native\Test-CliProcessTree.ps1

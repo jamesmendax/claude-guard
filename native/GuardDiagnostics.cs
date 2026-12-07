@@ -59,6 +59,7 @@ namespace ClaudeGuardNative
                 + " " + action + " " + outcome
                 + (String.IsNullOrEmpty(result.ExitStatus) || result.ExitStatus == "Not checked" ? "" : " exit=" + result.ExitStatus)
                 + (String.IsNullOrEmpty(result.ProxyIssue) || result.ProxyIssue == "None" ? "" : " proxy=" + result.ProxyIssue)
+                + (result.RegionalStatus == "Blocked" || result.RegionalStatus == "Unverified" ? " regional=" + result.RegionalStatus : "")
                 + FormatTripFields(result)
                 + Environment.NewLine;
         }
@@ -131,6 +132,7 @@ namespace ClaudeGuardNative
                     writer.WriteLine("Route: " + last.Route + (String.IsNullOrEmpty(last.VpnName) ? "" : " (" + last.VpnName + ")"));
                     writer.WriteLine("Firewall: " + last.Firewall + " (targets=" + last.ProtectedTargetCount + ", blockedAdapters=" + last.BlockedAdapterCount + ")");
                     writer.WriteLine("Claude: " + last.Claude + " (desktop=" + last.DesktopReady + ", cli=" + last.CliReady + ")");
+                    writer.WriteLine("Windows language/region gate: " + last.RegionalStatus + " " + last.RegionalMessage);
                     writer.WriteLine("ProxyIssue: " + (String.IsNullOrEmpty(last.ProxyIssue) ? "None" : last.ProxyIssue));
                     writer.WriteLine("Exit: " + (String.IsNullOrEmpty(last.ExitStatus) ? "Not checked" : last.ExitStatus) +
                         (String.IsNullOrEmpty(last.ExitMaskedIp) ? "" : " " + last.ExitMaskedIp) +

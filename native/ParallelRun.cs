@@ -1,9 +1,11 @@
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -13,14 +15,42 @@ namespace ClaudeGuardNative {
     public sealed class ParallelRun : IDisposable {
 #if GUARD_PARALLEL_TEST
         static readonly string TestNamespace = new Guid(Environment.GetEnvironmentVariable("GUARD_REVIEW_NAMESPACE")).ToString("N");
-        static readonly string Marker=@"Local\GuardReviewLease_"+TestNamespace;
-        static readonly string Broker="GuardReviewPipe_"+TestNamespace;
+        static readonly string MarkerPrefix = @"Local\GuardReviewLease_" + TestNamespace + "_";
+        static readonly string BrokerPrefix = "GuardReviewPipe_" + TestNamespace + "_";
 #else
-        const string Marker = @"Global\ClaudeGuardNative_Parallel3_";
-        const string Broker = "ClaudeGuardNative_Parallel3_";
+        const string MarkerPrefix = @"Global\ClaudeGuardNative_Parallel4_";
+        const string BrokerPrefix = "ClaudeGuardNative_Parallel4_";
 #endif
+        internal static string GroupIdentity { get { return Group.Value; } }
+        internal static string MarkerName(string role) { return MarkerPrefix + GroupIdentity + "_" + role; }
+        static string BrokerName(string role) { return BrokerPrefix + GroupIdentity + "_" + role; }
+        public const int CliSlotCount = 32;
+        const string DesktopRole = "Desktop";
+        const string StudioRole = "Studio";
+        static readonly string[] Roles = CreateRoles();
+
+        public static string CliRole(int index) {
+            if (index < 0 || index >= CliSlotCount) throw new ArgumentOutOfRangeException("index");
+            return index == 0 ? StudioRole : StudioRole + index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        static string[] CreateRoles() {
+            var roles = new string[CliSlotCount + 1];
+            roles[0] = DesktopRole;
+            for (int i = 0; i < CliSlotCount; ++i) roles[i + 1] = CliRole(i);
+            return roles;
+        }
+
+        static byte RoleId(string role) {
+            int index = Array.IndexOf(Roles, role);
+            if (index < 0) throw new ArgumentException("Unknown Guard role.", "role");
+            return (byte)(index + 1);
+        }
+
         string policy;
-        readonly string role, other;
+        readonly string role;
+        public string Role { get { return role; } }
+        readonly byte roleId;
         readonly object gate = new object();
         readonly EventWaitHandle started = new ManualResetEvent(false);
         readonly SecurityIdentifier user = WindowsIdentity.GetCurrent().User;
@@ -30,20 +60,97 @@ namespace ClaudeGuardNative {
         bool closed;
         Exception startupError;
         CliProcessJob job;
-        private ParallelRun(){role="Desktop";other="Studio";} // Query, never publish a marker or claim a slot.
-        public static bool StudioPresentForUi(){try{return Active("Studio");}catch(UnauthorizedAccessException){return true;}}
-        public static bool ConfirmStudioMember(int id,long birth){
-            using(var reader=new ParallelRun())return reader.PeerOwns(id,birth);
+        private ParallelRun() {} // Query, never publish a marker or claim a slot.
+        public static bool StudioPresentForUi() {
+            try {
+                for (int i = 1; i < Roles.Length; ++i)
+                    if (Active(Roles[i])) return true;
+                return false;
+            } catch (UnauthorizedAccessException) { return true; }
         }
-        public static bool DesktopPresentForUi(){try{return Active("Desktop");}catch(UnauthorizedAccessException){return true;}}
+        public static bool ConfirmStudioMember(int id, long birth) {
+            using (var reader = new ParallelRun()) return reader.PeerOwns(id, birth, true);
+        }
+        public static bool ConfirmDesktopMember(int id, long birth) {
+            if (id <= 0 || birth <= 0) return false;
+            using (var reader = new ParallelRun()) return reader.ObserveRole(DesktopRole, IdentityRow(id, birth))[0] == 1;
+        }
+        public static bool DesktopPresentForUi(){try{return Active(DesktopRole);}catch(UnauthorizedAccessException){return true;}}
+
+        internal static bool HasVerifiedGroupOwner() {
+            using (Process self = Process.GetCurrentProcess())
+            using (var reader = new ParallelRun()) {
+                int selfId = self.Id;
+                byte[] row = IdentityRow(selfId, self.StartTime.ToUniversalTime().ToFileTimeUtc());
+                foreach (string role in Roles) {
+                    try {
+                        if (!Active(role)) continue;
+                        // A startup owner may have no policy lease or job yet. A valid empty
+                        // membership reply still authenticates its live pipe server.
+                        byte[] reply = reader.Query(role, -1, 1, 1, row, selfId);
+                        if (reply[ResponseHeaderBytes] <= 1 && Active(role)) return true;
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                    catch (ArgumentException) { }
+                    catch (InvalidOperationException) { }
+                    catch (Win32Exception) { }
+                    catch (TimeoutException) { }
+                }
+            }
+            return false;
+        }
 
         const int MaxObservedProcesses = 512;
         const int BuildStampBytes = 32;
-        static byte[] ObserverBuildStamp() {
+        const int ResponseHeaderBytes = 1 + BuildStampBytes;
+        static readonly Lazy<byte[]> BuildStamp = new Lazy<byte[]>(ReadBuildStamp);
+        static readonly Lazy<string> InstallationDirectory = new Lazy<string>(ReadInstallationDirectory);
+        static readonly Lazy<string> Group = new Lazy<string>(ReadGroupIdentity);
+
+        static byte[] ReadBuildStamp() {
             using (var stream = typeof(ParallelRun).Assembly.GetManifestResourceStream("GuardConsentBuild")) {
                 if (stream == null || stream.Length != BuildStampBytes) throw new IOException("Missing Guard build identity.");
                 using (var bytes = new BinaryReader(stream)) return bytes.ReadBytes(BuildStampBytes);
             }
+        }
+
+        static string ReadInstallationDirectory() {
+            using (Process process = Process.GetCurrentProcess()) {
+                string name;
+                return CanonicalImageDirectory(process.Handle, out name);
+            }
+        }
+
+        static string ReadGroupIdentity() {
+            byte[] directory = Encoding.UTF8.GetBytes(InstallationDirectory.Value.ToUpperInvariant() + "\0");
+            var identity = new byte[directory.Length + BuildStampBytes];
+            Buffer.BlockCopy(directory, 0, identity, 0, directory.Length);
+            Buffer.BlockCopy(BuildStamp.Value, 0, identity, directory.Length, BuildStampBytes);
+            using (SHA256 hash = SHA256.Create()) return BitConverter.ToString(hash.ComputeHash(identity)).Replace("-", "");
+        }
+
+        static string CanonicalImageDirectory(IntPtr process, out string name) {
+            var path = new StringBuilder(32768);
+            int size = path.Capacity;
+            if (!QueryFullProcessImageName(process, 0, path, ref size)) throw new Win32Exception();
+            // Resolve the loaded image to its long path on the physical volume, independent of how it was invoked.
+            using (SafeFileHandle image = CreateFile(path.ToString(), 0x80, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+                if (image.IsInvalid) throw new Win32Exception();
+                path.Clear();
+                uint length = GetFinalPathNameByHandle(image, path, (uint)path.Capacity, 1 /* VOLUME_NAME_GUID */);
+                if (length == 0) throw new Win32Exception();
+                if (length >= path.Capacity) throw new PathTooLongException();
+                string canonical = path.ToString();
+                int separator = canonical.LastIndexOf('\\');
+                if (separator < 0) throw new IOException("Windows did not resolve the Guard image directory.");
+                name = canonical.Substring(separator + 1);
+                return canonical.Substring(0, separator);
+            }
+        }
+
+        sealed class UnverifiedPeerException : IOException {
+            internal UnverifiedPeerException(string message) : base(message) { }
         }
 
         // A marker can trigger a check. Only the authenticated same-build owners can attest membership.
@@ -53,19 +160,23 @@ namespace ClaudeGuardNative {
             byte[] rows = new byte[ids.Length * 12];
             for (int i = 0; i < ids.Length; ++i) {
                 if (ids[i] <= 0 || births[i] <= 0) return "Unknown";
-                Buffer.BlockCopy(BitConverter.GetBytes(ids[i]), 0, rows, i * 12, 4);
-                Buffer.BlockCopy(BitConverter.GetBytes(births[i]), 0, rows, i * 12 + 4, 8);
+                WriteIdentityRow(rows, i, ids[i], births[i]);
             }
             try {
                 using (var reader = new ParallelRun()) {
-                    byte[] desktop = reader.ObserveRole("Desktop", rows);
-                    byte[] studio = reader.ObserveRole("Studio", rows);
+                    var owners = new int[ids.Length];
                     bool anyDesktop = false;
-                    for (int i = 0; i < ids.Length; ++i) {
-                        if (desktop[i] + studio[i] != 1) return "Unknown";
-                        anyDesktop |= desktop[i] == 1;
+                    foreach (string target in Roles) {
+                        byte[] members = reader.ObserveRole(target, rows);
+                        for (int i = 0; i < ids.Length; ++i) {
+                            owners[i] += members[i];
+                            if (owners[i] > 1) return "Unknown";
+                            anyDesktop |= target == DesktopRole && members[i] == 1;
+                        }
                     }
-                    return anyDesktop ? "Desktop" : "Studio";
+                    foreach (int ownersOfProcess in owners)
+                        if (ownersOfProcess != 1) return "Unknown";
+                    return anyDesktop ? DesktopRole : StudioRole;
                 }
             } catch (IOException) {} catch (UnauthorizedAccessException) {} catch (ArgumentException) {}
               catch (InvalidOperationException) {} catch (System.ComponentModel.Win32Exception) {} catch (TimeoutException) {}
@@ -75,35 +186,69 @@ namespace ClaudeGuardNative {
         byte[] ObserveRole(string target, byte[] rows) {
             int count = rows.Length / 12;
             byte[] members = new byte[count];
-            if (!Active(target)) return members;
-            byte[] stamp = ObserverBuildStamp();
-            byte[] result = Query(target, -1, count, 1 + BuildStampBytes + count, rows);
-            if (result[0] != (target == "Desktop" ? 1 : 2)) throw new IOException("Guard owner role mismatch.");
-            for (int i = 0; i < stamp.Length; ++i)
-                if (result[i + 1] != stamp[i]) throw new IOException("Guard owner build mismatch.");
-            Buffer.BlockCopy(result, 1 + BuildStampBytes, members, 0, count);
+            // Admission creates the marker before a slot has any authority to run a process.
+            string policyMarker = target + "Policy";
+            byte[] result;
+            try {
+                if (!Active(policyMarker)) return members;
+                result = Query(target, -1, count, count, rows);
+                if (!Active(policyMarker)) return members;
+            }
+            catch (UnverifiedPeerException) { return members; }
+            catch (UnauthorizedAccessException) { return members; }
+            catch (Exception error) {
+                // A known peer that leaves cannot attest ownership. Its absence does not
+                // invalidate proofs from other jobs for the same process inventory.
+                if ((error is IOException || error is TimeoutException || error is ArgumentException ||
+                    error is InvalidOperationException || error is System.ComponentModel.Win32Exception) &&
+                    !Active(policyMarker)) return members;
+                throw;
+            }
+            Buffer.BlockCopy(result, ResponseHeaderBytes, members, 0, count);
             for (int i = 0; i < count; ++i) if (members[i] > 1) throw new IOException("Invalid Guard membership.");
             return members;
         }
         public ParallelRun(string role) {
-            if(role!="Desktop" && role!="Studio")throw new ArgumentException("Unknown Guard role.");
-            this.role=role; other=role=="Desktop"?"Studio":"Desktop";
+            roleId = RoleId(role);
+            this.role = role;
             worker=new Thread(Serve);worker.IsBackground=true;worker.Start();
             try {
                 if(!started.WaitOne(2400)||startupError!=null)throw new IOException("Guard membership channel not ready.",startupError);
                 bool fresh;
-                alive=new EventWaitHandle(true,EventResetMode.ManualReset,Marker+role,out fresh);
+                alive=new EventWaitHandle(true,EventResetMode.ManualReset,MarkerName(role),out fresh);
                 if(!fresh)throw new IOException("Guard ownership marker is already in use.");
             } catch {Dispose(); throw;}
         }
         public void JoinPolicyLease(string fingerprint) {
-            if(fingerprint==null || fingerprint.Length!=64)throw new ArgumentException("Invalid policy fingerprint.");
-            lock(gate){policy=fingerprint;} bool fresh; lease=new EventWaitHandle(true,EventResetMode.ManualReset,Marker+role+"Policy",out fresh); if(!fresh)throw new IOException("Policy lease collision."); }
-        public bool PeerSharesPolicy { get {return Active(other+"Policy");} }
-        public void LeavePolicyLease(){if(lease!=null){lease.Dispose();lease=null;}}
-        public bool HasPeer { get { return Active(other); } }
+            if (fingerprint == null || fingerprint.Length != 64) throw new ArgumentException("Invalid policy fingerprint.");
+            lock (gate) {
+                if (closed || lease != null) throw new InvalidOperationException("Guard policy lease is unavailable.");
+                bool fresh;
+                var marker = new EventWaitHandle(true, EventResetMode.ManualReset, MarkerName(Role + "Policy"), out fresh);
+                if (!fresh) {
+                    marker.Dispose();
+                    throw new IOException("Policy lease collision.");
+                }
+                lease = marker;
+                policy = fingerprint;
+            }
+        }
+        public bool PeerSharesPolicy { get { return AnyPeer("Policy"); } }
+        public void LeavePolicyLease() {
+            lock (gate) {
+                if (lease != null) lease.Dispose();
+                lease = null;
+                policy = null;
+            }
+        }
+        public bool HasPeer { get { return AnyPeer(""); } }
+        bool AnyPeer(string suffix) {
+            foreach (string target in Roles)
+                if (target != Role && Active(target + suffix)) return true;
+            return false;
+        }
         public static bool Active(string r) {
-            try {using(var state=EventWaitHandle.OpenExisting(Marker+r,EventWaitHandleRights.Synchronize)){return true;}}
+            try {using(var state=EventWaitHandle.OpenExisting(MarkerName(r),EventWaitHandleRights.Synchronize)){return true;}}
             catch(WaitHandleCannotBeOpenedException){return false;}
         }
         public void SetJob(CliProcessJob owned) {lock(gate){if(closed||job!=null)throw new InvalidOperationException("Guard job already set.");job=owned;}}
@@ -131,28 +276,94 @@ namespace ClaudeGuardNative {
         static extern int GetApplicationUserModelId(SafeProcessHandle process,ref uint length,[Out] StringBuilder value);
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
         static extern int GetPackageFullName(SafeProcessHandle process,ref uint length,[Out] StringBuilder value);
-        public bool Mine(int id,long created){lock(gate){return job!=null&&job.ContainsObserved(id,created);}}
-        public bool PolicyMatches(string fingerprint){return String.Equals(fingerprint,System.Text.Encoding.ASCII.GetString(Query(0,0,64)),StringComparison.Ordinal);}
-        public bool PeerOwns(int id,long created) {
-            if(id<=0||created<=0)throw new IOException("Missing process identity for Guard ownership check.");
-            byte answer=Query(id,created,1)[0]; if(answer>1)throw new IOException("Invalid Guard peer membership response.");return answer==1;
+        public bool Mine(int id,long created){lock(gate){return !closed&&job!=null&&job.ContainsObserved(id,created);}}
+        public bool PolicyMatches(string fingerprint) {
+            bool verified = false;
+            foreach (string target in Roles) {
+                if (target == Role || !Active(target + "Policy")) continue;
+                byte[] result = Query(target, 0, 0, 64, null);
+                if (!Active(target + "Policy") || !String.Equals(fingerprint,
+                    Encoding.ASCII.GetString(result, ResponseHeaderBytes, 64), StringComparison.Ordinal)) return false;
+                verified = true;
+            }
+            return verified;
         }
-        byte[] Query(int id,long created,int length) {
-            return Query(other, id, created, length, null);
+        public bool PeerOwns(int id, long created) { return PeerOwns(id, created, false); }
+        bool PeerOwns(int id, long created, bool cliOnly) {
+            if (id <= 0 || created <= 0) throw new IOException("Missing process identity for Guard ownership check.");
+            return MatchPeerRows(IdentityRow(id, created), cliOnly)[0];
         }
-        byte[] Query(string target,int id,long created,int length,byte[] rows) {
-            using(var c=new NamedPipeClientStream(".",Broker+target,PipeDirection.InOut,PipeOptions.Asynchronous,TokenImpersonationLevel.Identification)) {
+
+        public bool[] PeersOwn(int[] ids, long[] births) {
+            if (ids == null || births == null || ids.Length != births.Length)
+                throw new ArgumentException("Guard ownership requires matching process and creation-time arrays.");
+            bool[] owned = new bool[ids.Length];
+            for (int offset = 0; offset < ids.Length;) {
+                int count = Math.Min(MaxObservedProcesses, ids.Length - offset);
+                byte[] rows = new byte[count * 12];
+                for (int i = 0; i < count; ++i) {
+                    int id = ids[offset + i];
+                    long birth = births[offset + i];
+                    if (id <= 0 || birth <= 0) throw new IOException("Missing process identity for Guard ownership check.");
+                    WriteIdentityRow(rows, i, id, birth);
+                }
+                Array.Copy(MatchPeerRows(rows, false), 0, owned, offset, count);
+                offset += count;
+            }
+            return owned;
+        }
+
+        bool[] MatchPeerRows(byte[] rows, bool cliOnly) {
+            bool[] found = new bool[rows.Length / 12];
+            for (int i = cliOnly ? 1 : 0; i < Roles.Length; ++i) {
+                if (Roles[i] == Role) continue;
+                byte[] members = ObserveRole(Roles[i], rows);
+                for (int row = 0; row < found.Length; ++row) {
+                    if (members[row] == 0) continue;
+                    if (found[row]) throw new IOException("Multiple Guard owners attested the same process.");
+                    found[row] = true;
+                }
+            }
+            return found;
+        }
+        static byte[] IdentityRow(int id, long birth) {
+            byte[] row = new byte[12];
+            WriteIdentityRow(row, 0, id, birth);
+            return row;
+        }
+        static void WriteIdentityRow(byte[] rows, int index, int id, long birth) {
+            Buffer.BlockCopy(BitConverter.GetBytes(id), 0, rows, index * 12, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(birth), 0, rows, index * 12 + 4, 8);
+        }
+        byte[] Query(string target,int id,long created,int length,byte[] rows,int excludedPid=0) {
+            using(var c=new NamedPipeClientStream(".",BrokerName(target),PipeDirection.InOut,PipeOptions.Asynchronous,TokenImpersonationLevel.Identification)) {
                 c.Connect(1200); uint pid;
-                if(!GetNamedPipeServerProcessId(c.SafePipeHandle,out pid))throw new IOException("Cannot verify Guard peer.");
+                if(!GetNamedPipeServerProcessId(c.SafePipeHandle,out pid))throw new UnverifiedPeerException("Cannot verify Guard peer.");
+                if (pid == (uint)excludedPid) throw new UnverifiedPeerException("The calling Guard cannot verify itself as a peer.");
                 using(var peer=VerifiedPeer(pid)){
                     byte[] req=new byte[12];Array.Copy(BitConverter.GetBytes(id),req,4);Array.Copy(BitConverter.GetBytes(created),0,req,4,8);
                     Transfer(c,req,true);
+                    Transfer(c,BuildStamp.Value,true);
                     if(rows!=null)Transfer(c,rows,true);
-                    byte[] a=new byte[length];Transfer(c,a,false);
+                    byte[] a=new byte[ResponseHeaderBytes + length];Transfer(c,a,false);
                     if(peer.HasExited)throw new IOException("Guard peer cannot verify ownership.");
+                    if (a[0] != RoleId(target)) throw new UnverifiedPeerException("Guard owner role mismatch.");
+                    AssertBuildStamp(a, 1);
                     return a;
                 }
             }
+        }
+        static void AssertBuildStamp(byte[] response, int offset) {
+            byte[] stamp = BuildStamp.Value;
+            for (int i = 0; i < stamp.Length; ++i)
+                if (response[offset + i] != stamp[i]) throw new UnverifiedPeerException("Guard owner build mismatch.");
+        }
+
+        byte[] CreateResponse(int length) {
+            byte[] result = new byte[ResponseHeaderBytes + length];
+            result[0] = roleId;
+            Buffer.BlockCopy(BuildStamp.Value, 0, result, 1, BuildStampBytes);
+            return result;
         }
         static void Transfer(PipeStream s, byte[] b,bool write) {
             int i=0;while(i<b.Length){
@@ -167,17 +378,20 @@ namespace ClaudeGuardNative {
             var p=Process.GetProcessById(checked((int)id));
             try {
                 IntPtr h=p.Handle; // Pins the process object and its identity.
-                using(var mine=Process.GetCurrentProcess())if(p.SessionId!=mine.SessionId||p.SessionId==0)throw new IOException("Guard peer Windows session mismatch.");
-                IntPtr tok;if(!OpenProcessToken(h,8,out tok))throw new IOException("Cannot check Guard peer user.");
-                try{using(var wi=new WindowsIdentity(tok)){if(!user.Equals(wi.User))throw new IOException("Guard peer user mismatch.");}}finally{CloseHandle(tok);}
-                string path=Path.GetFullPath(p.MainModule.FileName);
-                string dir=Path.GetDirectoryName(path), here=Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory).TrimEnd('\\');
-                string n=Path.GetFileNameWithoutExtension(path),v=GuardEngine.VersionText;
-                if(!dir.Equals(here,StringComparison.OrdinalIgnoreCase)||
-                    !(String.Equals(n,"ClaudeGuardNative",StringComparison.OrdinalIgnoreCase)||String.Equals(n,"ClaudeGuardNativeConsole",StringComparison.OrdinalIgnoreCase)||
-                    String.Equals(n,"ClaudeGuardNative-"+v+"-x64",StringComparison.OrdinalIgnoreCase)||String.Equals(n,"ClaudeGuardNativeConsole-"+v+"-x64",StringComparison.OrdinalIgnoreCase))||p.HasExited)
-                    throw new IOException("Membership peer is not the sibling Guard executable.");
+                using(var mine=Process.GetCurrentProcess())if(p.SessionId!=mine.SessionId||p.SessionId==0)throw new UnverifiedPeerException("Guard peer Windows session mismatch.");
+                IntPtr tok;if(!OpenProcessToken(h,8,out tok))throw new UnverifiedPeerException("Cannot check Guard peer user.");
+                try{using(var wi=new WindowsIdentity(tok)){if(!user.Equals(wi.User))throw new UnverifiedPeerException("Guard peer user mismatch.");}}finally{CloseHandle(tok);}
+                string name;
+                string directory = CanonicalImageDirectory(h, out name);
+                string version = GuardEngine.VersionText;
+                if (!String.Equals(directory, InstallationDirectory.Value, StringComparison.OrdinalIgnoreCase) ||
+                    !(String.Equals(name, "ClaudeGuardNative.exe", StringComparison.OrdinalIgnoreCase) ||
+                      String.Equals(name, "ClaudeGuardNativeConsole.exe", StringComparison.OrdinalIgnoreCase) ||
+                      String.Equals(name, "ClaudeGuardNative-" + version + "-x64.exe", StringComparison.OrdinalIgnoreCase) ||
+                      String.Equals(name, "ClaudeGuardNativeConsole-" + version + "-x64.exe", StringComparison.OrdinalIgnoreCase)) || p.HasExited)
+                    throw new UnverifiedPeerException("Membership peer is not the sibling Guard executable.");
                 return p;
+            }catch(Win32Exception error){p.Dispose();throw new UnverifiedPeerException("Cannot inspect Guard peer: " + error.Message);
             }catch{p.Dispose();throw;}
         }
         void Serve(){
@@ -186,30 +400,35 @@ namespace ClaudeGuardNative {
                 acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid,null),PipeAccessRights.FullControl,AccessControlType.Deny));
                 acl.AddAccessRule(new PipeAccessRule(user,PipeAccessRights.FullControl,AccessControlType.Allow));
                 while(true){
-                    using(var s=new NamedPipeServerStream(Broker+role,PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,32,32,acl)){
+                    using(var s=new NamedPipeServerStream(BrokerName(Role),PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,32,32,acl)){
                         lock(gate){if(closed)return;current=s;}started.Set();
                         try{s.WaitForConnection(); uint id;if(!GetNamedPipeClientProcessId(s.SafePipeHandle,out id))throw new IOException();
                             using(var p=VerifiedPeer(id)){
                                 byte[] req=new byte[12];Transfer(s,req,false);
                                 int process=BitConverter.ToInt32(req,0);long created=BitConverter.ToInt64(req,4);
-                                if(process==0&&created==0){ string f;lock(gate){f=policy;} if(f==null)throw new IOException("Peer policy not ready.");
-                                    Transfer(s,System.Text.Encoding.ASCII.GetBytes(f),true);
+                                byte[] stamp = new byte[BuildStampBytes];
+                                Transfer(s, stamp, false);
+                                AssertBuildStamp(stamp, 0);
+                                if(process==0&&created==0){
+                                    string f;
+                                    lock(gate){f=closed || lease==null ? null : policy;}
+                                    if(f==null)throw new IOException("Peer policy not ready.");
+                                    byte[] result = CreateResponse(64);
+                                    Buffer.BlockCopy(Encoding.ASCII.GetBytes(f), 0, result, ResponseHeaderBytes, 64);
+                                    Transfer(s, result, true);
                                 }else if(process == -1 && created > 0 && created <= MaxObservedProcesses) {
                                     int count = (int)created;
                                     byte[] rows = new byte[count * 12];
                                     Transfer(s, rows, false);
-                                    byte[] result = new byte[1 + BuildStampBytes + count];
-                                    result[0] = role == "Desktop" ? (byte)1 : (byte)2;
-                                    Buffer.BlockCopy(ObserverBuildStamp(), 0, result, 1, BuildStampBytes);
+                                    byte[] result = CreateResponse(count);
                                     lock(gate) {
-                                        if(job == null || closed) throw new IOException("Guard owner is unavailable.");
-                                        for(int i = 0; i < count; ++i)
-                                            result[1 + BuildStampBytes + i] = job.ContainsObserved(BitConverter.ToInt32(rows,i*12),
-                                                BitConverter.ToInt64(rows,i*12+4)) ? (byte)1 : (byte)0;
+                                        if (!closed && lease != null && job != null) {
+                                            for(int i = 0; i < count; ++i)
+                                                result[ResponseHeaderBytes + i] = job.ContainsObserved(BitConverter.ToInt32(rows,i*12),
+                                                    BitConverter.ToInt64(rows,i*12+4)) ? (byte)1 : (byte)0;
+                                        }
                                     }
                                     Transfer(s, result, true);
-                                }else{
-                                    bool owns=Mine(process,created);Transfer(s,new byte[]{owns?(byte)1:(byte)0},true);
                                 }
                             }
                         } catch(IOException){} catch(UnauthorizedAccessException){} catch(ArgumentException){} catch(InvalidOperationException){} catch(System.ComponentModel.Win32Exception){}
@@ -223,6 +442,12 @@ namespace ClaudeGuardNative {
         }
         [DllImport("kernel32.dll",SetLastError=true)]static extern bool GetNamedPipeServerProcessId(SafePipeHandle p,out uint pid);
         [DllImport("kernel32.dll",SetLastError=true)]static extern bool GetNamedPipeClientProcessId(SafePipeHandle p,out uint pid);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder name, ref int size);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, uint size, uint flags);
         [DllImport("advapi32.dll",SetLastError=true)]static extern bool OpenProcessToken(IntPtr p,uint access,out IntPtr tok);
         [DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr h);
     }

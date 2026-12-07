@@ -76,6 +76,7 @@ if ($Scenario -ne 'Driver') {
     function Assert-GuardNativeCoverage {}
     function New-GuardNetworkWatcher {}
     function Get-GuardExitPolicy {}
+    function Get-GuardStartupRegion { [pscustomobject]@{ Status = 'Allowed' } }
     function Confirm-GuardSessionExit {}
     function Get-GuardStartupTimeZone { [pscustomobject]@{ TimeZoneStatus = 'Matched' } }
     function Start-GuardSessionZone {}

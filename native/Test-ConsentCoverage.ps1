@@ -61,6 +61,7 @@ function Test-GuardDesktopAutoStart { $false }
 function Get-GuardInventory { @{} }
 function Get-GuardNativeClientProcesses($Inventory) {}
 function Get-GuardExitPolicy {}
+function Get-GuardStartupRegion { [pscustomobject]@{ Status = 'Allowed' } }
 function Get-GuardStartupTimeZone($Probe) { [pscustomobject]@{ TimeZoneStatus = 'Matched' } }
 function Read-GuardNativeState([switch]$RequireAdministratorFile) {
     $script:CheckedAdministratorFile = [bool]$RequireAdministratorFile

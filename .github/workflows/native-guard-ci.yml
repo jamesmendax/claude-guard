@@ -64,6 +64,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          .\native\Test-LocalStartupPolicy.ps1
           .\native\Test-ExitHistory.ps1
           .\native\Test-ConsentCoverage.ps1
           .\native\Test-ConsentRunspace.ps1

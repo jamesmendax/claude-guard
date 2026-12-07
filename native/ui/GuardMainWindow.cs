@@ -70,6 +70,7 @@ namespace ClaudeGuardNative
         private DateTime? lastCheckUtc;
         private DateTime? lastReadyCheckUtc;
         private bool pendingAutoLaunch;
+        private bool desktopFocusPending;
         private readonly DispatcherTimer sessionPoll = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         private string observedClients;
         private bool peerHintPresent;
@@ -532,7 +533,6 @@ namespace ClaudeGuardNative
 
             trayShowItem.Text = UiStrings.T("Show Claude Guard", "显示主窗口");
             trayCheckItem.Text = UiStrings.T("Check protection", "重新检查状态");
-            trayOpenDesktopItem.Text = UiStrings.T("Launch Claude Desktop", "启动 Claude Desktop");
             trayOpenCliItem.Text = UiStrings.T("Launch Claude CLI", "启动 Claude CLI");
             trayStopClaudeItem.Text = UiStrings.T("Stop Claude processes", "停止 Claude 进程树");
             trayHygieneItem.Text = UiStrings.T("Desktop hygiene", "桌面卫生与清理");
@@ -690,6 +690,7 @@ namespace ClaudeGuardNative
                         UiStrings.T("Double-click the tray icon to restore.", "双击托盘图标可恢复主窗口。"),
                         Forms.ToolTipIcon.Info);
             }
+            TryPendingDesktopLaunch(false);
         }
 
         private void RecordCheckCompletion(string finishedMode, GuardResult result, DateTime completedUtc)
@@ -745,13 +746,8 @@ namespace ClaudeGuardNative
                 }
             }
 
-            if ((finishedMode == "Status" || finishedMode == "Adopt") && pendingAutoLaunch)
-            {
-                pendingAutoLaunch = false;
-                if (finishedMode == "Status" && CanLaunchDesktop(result, sessionZone) &&
-                    (result.RunningClaudeCount == 0 || result.VerifiedStudioOnly))
-                    StartGuardedDesktopLaunch();
-            }
+            if (finishedMode == "Status" || finishedMode == "Adopt")
+                TryPendingDesktopLaunch(true);
         }
 
         internal static string DescribeGuardFailure(GuardResult result)
@@ -780,7 +776,7 @@ namespace ClaudeGuardNative
         private void SyncVisualState()
         {
             bool hasConsole = GuardEngine.FindSiblingConsole() != null;
-            overviewPage.UpdateState(lastResult, activeMode, sessionZone, hasConsole, lastCheckUtc, lastReadyCheckUtc);
+            overviewPage.UpdateState(lastResult, activeMode, sessionZone, hasConsole, lastCheckUtc, lastReadyCheckUtc, desktopFocusPending);
             systemPage.UpdateStatus(lastResult);
             systemPage.SetBusy(activeMode != null);
 
@@ -819,28 +815,50 @@ namespace ClaudeGuardNative
 
             // Tray menu item enablement
             bool idle = activeMode == null;
-            bool noClients = lastResult != null && lastResult.RunningClaudeCount == 0;
             trayCheckItem.Enabled = idle;
-            trayOpenDesktopItem.Enabled = idle && (noClients || (lastResult!=null && lastResult.VerifiedStudioOnly)) && CanLaunchDesktop(lastResult, sessionZone);
-            trayOpenCliItem.Enabled = idle && noClients && hasConsole && CanLaunchCli(lastResult, sessionZone);
+            trayOpenDesktopItem.Text = DesktopActionLabel(lastResult);
+            trayOpenDesktopItem.Enabled = !desktopFocusPending && CanOpenDesktop(lastResult, sessionZone, activeMode);
+            trayOpenCliItem.Enabled = hasConsole && CanOpenCli(lastResult, sessionZone, activeMode);
             trayStopClaudeItem.Enabled = idle;
         }
 
-        internal static bool CanLaunchDesktop(GuardResult result, string requestedZone)
+        internal static string DesktopActionLabel(GuardResult result)
         {
-            return result != null && result.DesktopReady && CanStartGuardedLaunch(result, requestedZone);
+            return result != null && result.VerifiedDesktopSession
+                ? UiStrings.T("Show Claude Desktop", "显示 Claude Desktop")
+                : UiStrings.T("Launch Claude Desktop", "启动 Claude Desktop");
         }
 
-        internal static bool CanLaunchCli(GuardResult result, string requestedZone)
+        internal static bool CanOpenDesktop(GuardResult result, string requestedZone, string mode)
         {
-            return result != null && result.CliReady && CanStartGuardedLaunch(result, requestedZone);
+            return CanRequestClient(result, mode) && (result.VerifiedDesktopSession ||
+                (result.DesktopReady && CanStartGuardedLaunch(result, requestedZone)));
+        }
+
+        internal static bool CanOpenCli(GuardResult result, string requestedZone, string mode)
+        {
+            return CanRequestClient(result, mode) && result.CliReady && CanStartGuardedLaunch(result, requestedZone);
+        }
+
+        private static bool CanRequestClient(GuardResult result, string mode)
+        {
+            if (result == null)
+                return false;
+            if (mode != null)
+                return (mode == "Launch" || mode == "Adopt") && result.SessionMonitored && HasHealthyDesktopObserverResult(result);
+            if (result.VerifiedDesktopSession)
+                return HasHealthyDesktopObserverResult(result);
+            if (result.VerifiedStudioOnly)
+                return result.Ok && result.Ready && result.Firewall == "Effective blocks verified";
+            return result.RunningClaudeCount == 0 && !String.Equals(result.Claude, "Already running", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool CanStartGuardedLaunch(GuardResult result, string requestedZone)
         {
             bool proxyConflict = !String.IsNullOrEmpty(result.ProxyIssue) &&
                 !String.Equals(result.ProxyIssue, "None", StringComparison.OrdinalIgnoreCase);
-            if (result.ProcessIdentityFailure || proxyConflict || !String.Equals(result.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase) ||
+            if (result.RegionalStatus == "Blocked" || result.RegionalStatus == "Unverified" ||
+                result.ProcessIdentityFailure || proxyConflict || !String.Equals(result.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase) ||
                 String.Equals(result.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase) ||
                 String.Equals(result.ExitStatus, "Probe failed", StringComparison.OrdinalIgnoreCase) ||
                 !TimeZoneAllowsLaunch(result, requestedZone))
@@ -850,7 +868,7 @@ namespace ClaudeGuardNative
                 (result.CanRepair && String.Equals(result.Firewall, "Repair required", StringComparison.OrdinalIgnoreCase)))
                 return true;
             return String.Equals(result.Firewall, "Effective blocks verified", StringComparison.OrdinalIgnoreCase) &&
-                (result.Ready || result.TimeZoneStatus == "Mismatch");
+                (result.Ready || HasHealthyDesktopObserverResult(result) || result.TimeZoneStatus == "Mismatch");
         }
 
         internal static bool SessionTimeZoneConflicts(GuardResult result, string requestedZone)
@@ -861,7 +879,8 @@ namespace ClaudeGuardNative
 
         private static bool TimeZoneAllowsLaunch(GuardResult result, string requestedZone)
         {
-            if (result.TimeZoneStatus == "Unknown" || SessionTimeZoneConflicts(result, requestedZone))
+            if (result.TimeZoneStatus == "Unknown" || result.TimeZoneStatus == "ExitVerificationRequired" ||
+                result.TimeZoneStatus == "ExitPolicyMissing" || SessionTimeZoneConflicts(result, requestedZone))
                 return false;
             if (result.TimeZoneStatus != "Mismatch")
                 return true;
@@ -886,27 +905,80 @@ namespace ClaudeGuardNative
             bool routeBad = !String.Equals(r.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase);
             bool exitBad = String.Equals(r.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase) ||
                            String.Equals(r.ExitStatus, "Probe failed", StringComparison.OrdinalIgnoreCase);
-            if (proxyConflict || routeBad || exitBad || r.TimeZoneStatus == "Mismatch" || r.TimeZoneStatus == "Unknown")
+            if (proxyConflict || routeBad || exitBad || r.RegionalStatus == "Blocked" || r.RegionalStatus == "Unverified" ||
+                r.TimeZoneStatus == "Mismatch" || r.TimeZoneStatus == "Unknown" ||
+                r.TimeZoneStatus == "ExitVerificationRequired" || r.TimeZoneStatus == "ExitPolicyMissing")
                 return GuardIconState.Blocked;
             return GuardIconState.Warning;
         }
 
         internal static bool HasHealthyDesktopObserverResult(GuardResult result)
         {
-            return result != null && result.VerifiedDesktopSession && result.Ok &&
+            return result != null && result.VerifiedDesktopSession && result.Ok && !result.ProcessIdentityFailure &&
                 result.Route == "VPN route verified" && result.Firewall == "Effective blocks verified" &&
                 (String.IsNullOrEmpty(result.ProxyIssue) || result.ProxyIssue == "None") &&
-                (result.ExitStatus == "Verified" || result.ExitStatus == "Disabled") &&
-                result.TimeZoneStatus != "Mismatch" && result.TimeZoneStatus != "Unknown";
+                result.ExitStatus == "Verified" && result.TimeZoneStatus == "Matched";
         }
 
         private void StartGuardedDesktopLaunch()
         {
-            if (activeMode != null || !CanLaunchDesktop(lastResult, sessionZone) || (lastResult.RunningClaudeCount > 0 && !lastResult.VerifiedStudioOnly))
+            OpenDesktop(false);
+        }
+
+        private void TryPendingDesktopLaunch(bool checkCompleted)
+        {
+            if (!pendingAutoLaunch)
                 return;
+            if (!desktopFocusPending && CanOpenDesktop(lastResult, sessionZone, activeMode))
+            {
+                pendingAutoLaunch = false;
+                OpenDesktop(true);
+            }
+            else if (checkCompleted)
+                pendingAutoLaunch = false;
+        }
+
+        private void OpenDesktop(bool fromShortcut)
+        {
+            if (desktopFocusPending || !CanOpenDesktop(lastResult, sessionZone, activeMode))
+                return;
+            if (lastResult.VerifiedDesktopSession)
+            {
+                StartDesktopFocus(fromShortcut && activeMode == null);
+                return;
+            }
             StartAction("Launch");
             if (!IsVisible)
                 RestoreWindow();
+        }
+
+        private void StartDesktopFocus(bool closeAfterFocus)
+        {
+            desktopFocusPending = true;
+            SyncVisualState();
+            Task.Factory.StartNew(delegate
+            {
+                GuardResult result;
+                try { result = GuardEngine.Run("FocusDesktop"); }
+                catch (Exception error) { result = GuardResult.Failure(error.Message); }
+                Dispatcher.BeginInvoke(new Action(() => DesktopFocusCompleted(result, closeAfterFocus)));
+            });
+        }
+
+        private void DesktopFocusCompleted(GuardResult result, bool closeAfterFocus)
+        {
+            if (!IsLoaded)
+                return;
+            desktopFocusPending = false;
+            SyncVisualState();
+            if (result == null || !result.Ok)
+            {
+                RestoreWindow();
+                tray.ShowBalloonTip(5000, UiStrings.T("Could not show Claude Desktop", "未能显示 Claude Desktop"),
+                    DescribeGuardFailure(result), Forms.ToolTipIcon.Warning);
+            }
+            else if (closeAfterFocus && activeMode == null)
+                Close();
         }
 
         private void ConfirmConfiguration()
@@ -952,7 +1024,7 @@ namespace ClaudeGuardNative
 
         private void LaunchGuardedCliTerminal()
         {
-            if (activeMode != null || !CanLaunchCli(lastResult, sessionZone) || lastResult.RunningClaudeCount > 0)
+            if (!CanOpenCli(lastResult, sessionZone, activeMode))
                 return;
             string console = GuardEngine.FindSiblingConsole();
             if (console == null)

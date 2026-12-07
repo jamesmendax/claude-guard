@@ -408,7 +408,8 @@ namespace ClaudeGuardNative
         {
             try
             {
-                ExitPolicy policy = ExitPolicyStore.Load();
+                ExitPolicyReadResult read = ExitPolicyStore.ReadWithPresence();
+                ExitPolicy policy = read.Policy;
                 suppressEvents = true;
                 enabledToggle.IsChecked = policy.Enabled;
                 hostBox.Text = policy.TargetHost;
@@ -419,6 +420,16 @@ namespace ClaudeGuardNative
                 suppressEvents = false;
                 SyncIpv4Display();
                 UpdateEnableLabel();
+                if (!read.Found)
+                    SetProbeBanner("#D97706", UiStrings.T("No saved exit policy", "未找到已保存的出口策略"),
+                        UiStrings.T("No policy was found for this Windows user. Defaults shown here have not been saved.",
+                            "当前 Windows 用户没有可读取的已保存策略。这里展示的是未保存的默认值。"));
+                else if (!policy.Enabled)
+                    SetProbeBanner("#D97706", UiStrings.T("Saved exit verification is off", "已保存的出口核验已关闭"),
+                        UiStrings.T("A saved policy exists, but new guarded launches require an enabled and verified exit.",
+                            "已找到策略文件；启动新守卫会话仍需启用出口核验并通过验证。"));
+                else
+                    RenderProbeBox();
             }
             catch (Exception error)
             {
@@ -449,7 +460,7 @@ namespace ClaudeGuardNative
         {
             string[] tokens = ExitPolicyStore.ParseCsvTokens(rawIpv4Input);
             ipv4CountBadge.Text = tokens.Length == 0
-                ? UiStrings.T("Optional", "可选")
+                ? UiStrings.T("Optional with country allowlist", "填写国家名单时可留空")
                 : UiStrings.T(tokens.Length + " locked", "已锁定 " + tokens.Length + " 个地址");
         }
 
