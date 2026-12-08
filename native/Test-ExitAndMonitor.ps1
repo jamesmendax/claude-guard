@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.0-x64.exe'))
+param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.1-x64.exe'))
 
 $ErrorActionPreference = 'Stop'
 
@@ -408,7 +408,7 @@ try {
     $storeEnabled = $startupType.GetMethod('IsStoreStartupEnabled', $staticNonPublic)
     $programFiles = [Environment]::GetFolderPath('ProgramFiles')
     $localApps = [Environment]::GetFolderPath('LocalApplicationData')
-    $tray = '"' + (Join-Path $programFiles 'Claude Guard Native\2.1.0\ClaudeGuardNative.exe') + '"'
+    $tray = '"' + (Join-Path $programFiles 'Claude Guard Native\2.1.1\ClaudeGuardNative.exe') + '"'
     $prewarm = $tray + ' --prewarm'
     $migrate = [ClaudeGuardNative.DesktopHygiene].Assembly.GetType('ClaudeGuardNative.GuardEngine').GetMethod('ShouldMigrateTray', $staticNonPublic)
     $installRoot = [IO.Path]::Combine($programFiles, 'Claude Guard Native')

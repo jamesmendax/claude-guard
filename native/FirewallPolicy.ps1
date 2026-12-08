@@ -137,6 +137,31 @@ function Get-GuardFirewallRequirements($Specifications) {
     $required
 }
 
+function Add-GuardRecordedWorkerRequirements($Required, $Specifications, $Rules, $Filters) {
+    # Only a current version in the same Desktop Code tree can supply the expected scopes.
+    $workerPath = '\A(?<root>[a-z]:\\(?:[^\\/:*?"<>|\x00-\x1f]+\\)*claude-code)\\[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9a-z.-]+)?\\[0-9a-f]{12,64}\\claude\.exe\z'
+    $templates = @{}
+    $known = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($spec in $Specifications) {
+        $program = [string]$spec.Program
+        if ($program -notmatch $workerPath) { continue }
+        $null = $known.Add($program)
+        $root = $Matches.root
+        if (!$templates.ContainsKey($root)) { $templates[$root] = [Collections.Generic.List[object]]::new() }
+        $template = $templates[$root]
+        if (!$template.Count -or $template[0].Program -ieq $program) { $template.Add($spec) }
+    }
+    foreach ($rule in $Rules) {
+        $program = [string]$Filters.Application[[string]$rule.Name].Program
+        if ($program -notmatch $workerPath -or !$templates.ContainsKey($Matches.root) -or !$known.Add($program)) { continue }
+        foreach ($spec in $templates[$Matches.root]) {
+            $remote = if ($spec.RemoteAddress) { [string]$spec.RemoteAddress } else { 'Any' }
+            $key = Get-GuardFirewallKey $spec.Alias $program '' $remote
+            $Required[$key] = $spec.RequireEnforced -ne $false
+        }
+    }
+}
+
 function Get-GuardEffectiveRuleKey($Rule, $Filters, $Required, [ref]$Enforced) {
     $name = [string]$Rule.Name
     if ([string]$Rule.Enabled -ne 'True' -or [string]$Rule.Action -ne 'Block' -or
@@ -258,37 +283,31 @@ function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$Du
         throw 'Windows is missing a recorded firewall rule.'
     }
     $filters = Get-GuardFirewallFilters $rules -MonitorStopRequested $MonitorStopRequested
+    if (!$DuringRefresh -and $names.Count -gt $required.Count) {
+        Add-GuardRecordedWorkerRequirements $required $Specifications $rules $filters
+    }
+    $remaining = $required.Clone()
     $recorded = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($name in $names) { $null = $recorded.Add($name) }
     if ($IncludeEvidence) {
-        $validatedRules = [Collections.Generic.List[object]]::new()
-        $validationRequirements = $required.Clone()
+        $evidence = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
     }
     foreach ($rule in $rules) {
         if (!$recorded.Remove([string]$rule.Name)) {
             throw 'Windows returned an unexpected or ambiguous effective firewall rule.'
         }
+        $enforced = $false
+        $key = Get-GuardEffectiveRuleKey $rule $filters $required ([ref]$enforced)
+        $remaining.Remove($key)
         if ($IncludeEvidence) {
-            # Validate duplicate scopes independently before combining their evidence.
-            $enforced = $false
-            $key = Get-GuardEffectiveRuleKey $rule $filters $validationRequirements ([ref]$enforced)
-            $validatedRules.Add(@($key, $enforced))
-        } else {
-            $key = Get-GuardEffectiveRuleKey $rule $filters $required
+            $canonicalKey = $key.ToUpperInvariant()
+            if (!$evidence.ContainsKey($canonicalKey) -or $enforced) { $evidence[$canonicalKey] = $enforced }
         }
-        if ($required.ContainsKey($key)) { $required.Remove($key) }
     }
-    if ($required.Count -or $recorded.Count) {
+    if ($remaining.Count -or $recorded.Count) {
         throw 'The recorded Windows Firewall rules no longer cover every required application and interface.'
     }
-    if ($IncludeEvidence) {
-        $evidence = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
-        foreach ($row in $validatedRules) {
-            $canonicalKey = ([string]$row[0]).ToUpperInvariant()
-            if (!$evidence.ContainsKey($canonicalKey) -or $row[1]) { $evidence[$canonicalKey] = $row[1] }
-        }
-        return $evidence
-    }
+    if ($IncludeEvidence) { return $evidence }
 }
 
 

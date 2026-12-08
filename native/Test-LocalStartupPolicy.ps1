@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-param([string]$ConsolePath = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.0-x64.exe'))
+param([string]$ConsolePath = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.1-x64.exe'))
 $ErrorActionPreference = 'Stop'
 
 function Assert-LocalPolicy([bool]$Condition, [string]$Message) {

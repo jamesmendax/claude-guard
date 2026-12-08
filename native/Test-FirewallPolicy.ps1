@@ -2,17 +2,21 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'FirewallPolicy.ps1')
 
-function Reset-FirewallFixture {
+function Get-FirewallFixtureSpecifications([string[]]$Programs) {
     $inventory = @{
-        Programs = @('C:\Fixture\Claude.exe')
+        Programs = $Programs
         Packages = @(@{ Sid = 'S-1-15-2-1-2-3-4-5-6-7' })
     }
-    $adapters = @(
+    Get-GuardSpecifications $inventory $script:Adapters
+}
+
+function Reset-FirewallFixture([string[]]$Programs = @('C:\Fixture\Claude.exe')) {
+    $script:Adapters = @(
         @{ Name = 'Test Ethernet'; Status = 'Up'; Ipv4Present = $true }
         @{ Name = 'Test Wi-Fi'; Status = 'Disconnected'; Ipv4Present = $true }
         @{ Name = 'Test IPv6 Adapter'; Status = 'Up'; Ipv4Present = $false }
     )
-    $script:Specs = @(Get-GuardSpecifications $inventory $adapters)
+    $script:Specs = @(Get-FirewallFixtureSpecifications $Programs)
     $script:Rules = @{}
     $script:Filters = @{}
     for ($i = 0; $i -lt $script:Specs.Count; $i++) {
@@ -113,6 +117,29 @@ function Assert-FirewallRejection([string]$Description, [string]$Expected, [scri
     throw "Firewall policy accepted an invalid fixture: $Description"
 }
 
+function Reset-DesktopCodeFirewallFixture {
+    Reset-FirewallFixture ($script:OldCodePrograms + $script:CurrentCodePrograms)
+    $script:Specs = @(Get-FirewallFixtureSpecifications $script:CurrentCodePrograms)
+}
+
+function Get-DesktopCodeFixtureRuleNames([string[]]$Programs, [string[]]$Aliases) {
+    foreach ($name in $script:RuleNames) {
+        $filter = $script:Filters[$name]
+        if ($filter.Application.Program -in $Programs -and $filter.Interface.InterfaceAlias -in $Aliases) {
+            $name
+        }
+    }
+}
+
+function Assert-DesktopCodeFirewallRejection([string]$Description, [string]$Expected) {
+    Assert-FirewallRejection $Description $Expected {
+        Assert-GuardCoverage $script:Specs $script:RuleNames
+    }
+    Assert-FirewallRejection "$Description (evidence)" $Expected {
+        $null = Assert-GuardCoverage $script:Specs $script:RuleNames -IncludeEvidence
+    }
+}
+
 Reset-FirewallFixture
 if ($script:Specs.Count -ne 6 -or $script:Specs.Alias -contains 'Test IPv6 Adapter') {
     throw 'Unexpected firewall scope count.'
@@ -211,4 +238,96 @@ if ($reusable.Count -ne 4 -or $reusable.Name -contains 'Test-Rule-0' -or $reusab
 }
 'PASS: Reuse skips candidates with missing or negated filters.'
 
-'13 offline firewall policy checks passed.'
+$script:OldCodePrograms = @(
+    'C:\Fixture\Claude-Data\AnthropicPBC.Claude_fnn82j28hfe8t\claude-code\2.1.334\aabbccddeeff\claude.exe'
+    'D:\Fixture\claude-code\2.1.334\aabbccddeeff\claude.exe'
+)
+$script:CurrentCodePrograms = @(
+    'C:\Fixture\Claude-Data\AnthropicPBC.Claude_fnn82j28hfe8t\claude-code\2.1.335\b4d854cb6e07\claude.exe'
+    'D:\Fixture\claude-code\2.1.335\b4d854cb6e07\claude.exe'
+)
+
+Reset-DesktopCodeFirewallFixture
+Assert-GuardCoverage $script:Specs $script:RuleNames
+'PASS: A retired Desktop Code version with intact blocks does not invalidate current coverage.'
+$evidence = Assert-GuardCoverage $script:Specs $script:RuleNames -IncludeEvidence
+$required = Get-GuardFirewallRequirements $script:Specs
+foreach ($key in $required.Keys) {
+    $canonicalKey = $key.ToUpperInvariant()
+    if (!$evidence.ContainsKey($canonicalKey) -or $evidence[$canonicalKey] -ne $required[$key]) {
+        throw 'Current firewall scope evidence does not match the enforcement requirement.'
+    }
+}
+'PASS: Evidence is produced for every current scope with retired Desktop Code rules still recorded.'
+Assert-FirewallRejection 'A refresh must select rules for the current inventory only.' 'do not cover the application inventory' {
+    Assert-GuardCoverage $script:Specs $script:RuleNames -DuringRefresh
+}
+
+Reset-DesktopCodeFirewallFixture
+$missing = @(Get-DesktopCodeFixtureRuleNames $script:CurrentCodePrograms @('Test Ethernet','Test Wi-Fi','Any'))
+$script:RuleNames = @($script:RuleNames | Where-Object { $_ -notin $missing })
+Assert-DesktopCodeFirewallRejection 'Retired rules cannot replace coverage for every current executable path.' 'not enforcing'
+
+Reset-DesktopCodeFirewallFixture
+$missing = @(Get-DesktopCodeFixtureRuleNames $script:CurrentCodePrograms[0] @('Test Ethernet','Test Wi-Fi','Any'))
+$script:RuleNames = @($script:RuleNames | Where-Object { $_ -notin $missing })
+Assert-DesktopCodeFirewallRejection 'An otherwise complete rule set must still cover every replacement path.' 'no longer cover'
+
+Reset-DesktopCodeFirewallFixture
+$name = Get-DesktopCodeFixtureRuleNames $script:CurrentCodePrograms[0] 'Test Ethernet'
+$script:Rules[$name].PrimaryStatus = 'Inactive'
+$script:Rules[$name].EnforcementStatus = @('ProfileInactive','NoInterface')
+Assert-DesktopCodeFirewallRejection 'A replacement executable block for a connected interface must be enforced.' 'not enforcing'
+
+Reset-DesktopCodeFirewallFixture
+$name = Get-DesktopCodeFixtureRuleNames $script:CurrentCodePrograms[0] 'Any'
+$script:Rules[$name].PrimaryStatus = 'Inactive'
+$script:Rules[$name].EnforcementStatus = @('ProfileInactive','NoInterface')
+Assert-DesktopCodeFirewallRejection 'A replacement executable must keep its global IPv6 block enforced.' 'not enforcing'
+
+Reset-DesktopCodeFirewallFixture
+$missing = @(Get-DesktopCodeFixtureRuleNames $script:OldCodePrograms @('Test Ethernet','Any'))
+$script:RuleNames = @($script:RuleNames | Where-Object { $_ -notin $missing })
+Assert-DesktopCodeFirewallRejection 'A retired executable with only optional disconnected-interface blocks is rejected.' 'no longer cover'
+
+Reset-DesktopCodeFirewallFixture
+$missing = Get-DesktopCodeFixtureRuleNames $script:OldCodePrograms[0] 'Any'
+$script:RuleNames = @($script:RuleNames | Where-Object { $_ -ne $missing })
+Assert-DesktopCodeFirewallRejection 'A retired executable with no global IPv6 block is rejected.' 'no longer cover'
+
+Reset-DesktopCodeFirewallFixture
+$name = Get-DesktopCodeFixtureRuleNames $script:OldCodePrograms[0] 'Test Ethernet'
+$script:Rules[$name].PrimaryStatus = 'Inactive'
+$script:Rules[$name].EnforcementStatus = @('ProfileInactive','NoInterface')
+Assert-DesktopCodeFirewallRejection 'A retired executable block for a connected interface must be enforced.' 'not enforcing'
+
+Reset-DesktopCodeFirewallFixture
+$name = Get-DesktopCodeFixtureRuleNames $script:OldCodePrograms[0] 'Any'
+$script:Rules[$name].PrimaryStatus = 'Inactive'
+$script:Rules[$name].EnforcementStatus = @('ProfileInactive','NoInterface')
+Assert-DesktopCodeFirewallRejection 'A retired executable must keep its global IPv6 block enforced.' 'not enforcing'
+
+Reset-DesktopCodeFirewallFixture
+$name = Get-DesktopCodeFixtureRuleNames $script:OldCodePrograms[0] 'Test Wi-Fi'
+$script:Rules[$name].Enabled = 'False'
+Assert-DesktopCodeFirewallRejection 'A malformed retired executable rule is rejected.' 'has been changed'
+
+Reset-DesktopCodeFirewallFixture
+$script:Adapters[1].Status = 'Up'
+$script:Specs = @(Get-FirewallFixtureSpecifications $script:CurrentCodePrograms)
+$oldWiFi = @(Get-DesktopCodeFixtureRuleNames $script:OldCodePrograms 'Test Wi-Fi')
+foreach ($name in $script:RuleNames) {
+    if ($script:Filters[$name].Interface.InterfaceAlias -eq 'Test Wi-Fi' -and $name -notin $oldWiFi) {
+        $script:Rules[$name].PrimaryStatus = 'OK'
+        $script:Rules[$name].EnforcementStatus = @('ProfileInactive','Enforced')
+    }
+}
+Assert-DesktopCodeFirewallRejection 'A formerly disconnected interface still needs enforced blocks after it connects.' 'not enforcing'
+
+Reset-DesktopCodeFirewallFixture
+$script:Specs = @(Get-FirewallFixtureSpecifications ($script:OldCodePrograms + $script:CurrentCodePrograms))
+$missing = Get-DesktopCodeFixtureRuleNames $script:OldCodePrograms[0] 'Test Wi-Fi'
+$script:RuleNames = @($script:RuleNames | Where-Object { $_ -ne $missing })
+Assert-DesktopCodeFirewallRejection 'A reappearing executable must satisfy every current scope.' 'no longer cover'
+
+'38 offline firewall policy checks passed.'
