@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Automation;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
@@ -19,6 +20,43 @@ using Forms = System.Windows.Forms;
 
 namespace ClaudeGuardNative
 {
+    // A single finite-width viewport for the form; keep commands outside it.
+    // Do not wrap the existing maintenance scroller in another ScrollViewer.
+    internal static class PageLayout
+    {
+        internal static TextBlock Number(int value)
+        {
+            var text = new TextBlock
+            {
+                Text = value.ToString("00", System.Globalization.CultureInfo.InvariantCulture),
+                FontFamily = new FontFamily("Consolas, Cascadia Mono"),
+                FontSize = 12,
+                MinWidth = 33,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            text.SetResourceReference(TextBlock.ForegroundProperty, "Ink3Brush");
+            return text;
+        }
+
+        internal static StackPanel CreateBody(Grid page)
+        {
+            page.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var body = new StackPanel { Margin = new Thickness(3, 3, 6, 8) };
+            var scroller = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Content = body,
+                IsTabStop = false
+            };
+            page.Children.Add(scroller);
+            return body;
+        }
+    }
+
+
     internal sealed class GuardMainWindow : Window
     {
         private const int DwmwaWindowCornerPreference = 33;
@@ -28,6 +66,8 @@ namespace ClaudeGuardNative
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
         private readonly Ellipse titleLedDot;
+        private Button minBtn;
+        private Button closeBtn;
         private readonly TextBlock navOverviewText = new TextBlock();
         private readonly TextBlock navExitText = new TextBlock();
         private readonly TextBlock navHygieneText = new TextBlock();
@@ -40,7 +80,6 @@ namespace ClaudeGuardNative
 
         private readonly TextBlock railRefreshCaption = new TextBlock();
         private readonly TextBlock railRefreshValue = new TextBlock();
-        private readonly TextBlock railLangCaption = new TextBlock();
         private readonly RadioButton langZhBtn = new RadioButton();
         private readonly RadioButton langEnBtn = new RadioButton();
 
@@ -86,14 +125,15 @@ namespace ClaudeGuardNative
             LoadThemeDictionary();
 
             Title = "Claude Guard " + GuardEngine.VersionText;
-            Width = 868;
-            Height = 560;
-            MinWidth = 840;
-            MinHeight = 544;
+            Rect workArea = SystemParameters.WorkArea;
+            MinWidth = 800;
+            MinHeight = 440;
+            Width = Math.Max(MinWidth, Math.Min(1040, workArea.Width - 24));
+            Height = Math.Max(MinHeight, Math.Min(684, workArea.Height - 24));
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.CanResize;
-            Background = BrushFrom("#F7F7F8");
+            Background = BrushFrom("#FDFDFC");
             FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
@@ -102,10 +142,10 @@ namespace ClaudeGuardNative
 
             WindowChrome.SetWindowChrome(this, new WindowChrome
             {
-                CaptionHeight = 40,
+                CaptionHeight = 60,
                 ResizeBorderThickness = new Thickness(6),
                 GlassFrameThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10)
+                CornerRadius = new CornerRadius(0)
             });
 
             // Initialize modular pages
@@ -114,38 +154,30 @@ namespace ClaudeGuardNative
             hygienePage = new DesktopHygienePage();
             systemPage = new SystemMaintenancePage();
 
+            overviewPage.AttachRefreshStatus(railRefreshCaption, railRefreshValue);
             WirePageEvents();
 
             // Build shell visual tree
             var outer = new Border
             {
-                Background = BrushFrom("#F7F7F8"),
-                BorderBrush = BrushFrom("#C8CDD6"),
+                Background = BrushFrom("#FDFDFC"),
+                BorderBrush = BrushFrom("#B1B6B5"),
                 BorderThickness = new Thickness(1)
             };
 
             var rootGrid = new Grid();
-            rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(40) });
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(61) });
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
             UIElement titleBar = BuildTitleBar(out titleLedDot);
             Grid.SetRow(titleBar, 0);
             rootGrid.Children.Add(titleBar);
 
-            var bodyGrid = new Grid();
-            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(184) });
-            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            UIElement rail = BuildLeftRail();
-            Grid.SetColumn(rail, 0);
-            bodyGrid.Children.Add(rail);
-
+            pageHost.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            pageHost.VerticalContentAlignment = VerticalAlignment.Stretch;
             pageHost.Content = overviewPage;
-            Grid.SetColumn(pageHost, 1);
-            bodyGrid.Children.Add(pageHost);
-
-            Grid.SetRow(bodyGrid, 1);
-            rootGrid.Children.Add(bodyGrid);
+            Grid.SetRow(pageHost, 1);
+            rootGrid.Children.Add(pageHost);
 
             outer.Child = rootGrid;
             Content = outer;
@@ -221,59 +253,51 @@ namespace ClaudeGuardNative
         {
             var bar = new Border
             {
-                Background = BrushFrom("#EFEFF2"),
-                BorderBrush = BrushFrom("#E2E4E9"),
+                Background = BrushFrom("#FDFDFC"),
+                BorderBrush = BrushFrom("#D8DCDB"),
                 BorderThickness = new Thickness(0, 0, 0, 1)
             };
 
             var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
             var left = new StackPanel
             {
-                Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(14, 0, 0, 0)
+                Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(28, 0, 20, 0)
             };
 
-            Viewbox mark = AppIcons.CreateBrandMark(18, GuardIconState.Ready, out ledDot);
+            Viewbox mark = AppIcons.CreateBrandMark(22, GuardIconState.Ready, out ledDot);
             mark.Margin = new Thickness(0, 0, 9, 0);
             left.Children.Add(mark);
 
             left.Children.Add(new TextBlock
             {
                 Text = "Claude Guard",
-                FontSize = 12.5,
+                FontSize = 16,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = BrushFrom("#121418"),
+                Foreground = BrushFrom("#171A1A"),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 8, 0)
             });
 
-            left.Children.Add(new TextBlock
-            {
-                Text = GuardEngine.VersionText,
-                FontSize = 11,
-                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
-                Foreground = BrushFrom("#7A8194"),
-                VerticalAlignment = VerticalAlignment.Center
-            });
-
+            left.ToolTip = "Claude Guard " + GuardEngine.VersionText;
             Grid.SetColumn(left, 0);
             grid.Children.Add(left);
 
             var controls = new StackPanel { Orientation = Orientation.Horizontal };
 
-            var minBtn = new Button
+            minBtn = new Button
             {
                 Content = new Line
                 {
                     X1 = 0, Y1 = 0, X2 = 10, Y2 = 0,
-                    Stroke = BrushFrom("#4A505E"),
+                    Stroke = BrushFrom("#343837"),
                     StrokeThickness = 1.2
                 }
             };
+            minBtn.VerticalAlignment = VerticalAlignment.Center;
             minBtn.SetResourceReference(StyleProperty, "TitleBarMinButtonStyle");
             WindowChrome.SetIsHitTestVisibleInChrome(minBtn, true);
             minBtn.Click += delegate { WindowState = WindowState.Minimized; };
@@ -287,83 +311,49 @@ namespace ClaudeGuardNative
             {
                 RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.FindAncestor, typeof(Button), 1)
             });
-            var closeBtn = new Button { Content = closePath };
+            closeBtn = new Button { Content = closePath };
+            closeBtn.VerticalAlignment = VerticalAlignment.Center;
             closeBtn.SetResourceReference(StyleProperty, "TitleBarCloseButtonStyle");
             WindowChrome.SetIsHitTestVisibleInChrome(closeBtn, true);
             closeBtn.Click += delegate { Close(); };
 
             controls.Children.Add(minBtn);
             controls.Children.Add(closeBtn);
-            Grid.SetColumn(controls, 1);
+            var nav = BuildNavigation();
+            Grid.SetColumn(nav, 1);
+            grid.Children.Add(nav);
+            Grid.SetColumn(controls, 2);
             grid.Children.Add(controls);
 
             bar.Child = grid;
             return bar;
         }
 
-        private UIElement BuildLeftRail()
+        private UIElement BuildNavigation()
         {
-            var railBorder = new Border
-            {
-                Background = BrushFrom("#EFEFF2"),
-                BorderBrush = BrushFrom("#E2E4E9"),
-                BorderThickness = new Thickness(0, 0, 1, 0),
-                Padding = new Thickness(10, 14, 10, 12)
-            };
-
             var grid = new Grid();
-            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-            var navStack = new StackPanel();
-            SetupNavButton(navOverviewBtn, "overview", navOverviewText, 0, true);
-            SetupNavButton(navExitBtn, "exit", navExitText, 1, false);
-            SetupNavButton(navHygieneBtn, "hygiene", navHygieneText, 2, false);
-            SetupNavButton(navSystemBtn, "system", navSystemText, 3, false);
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var navStack = new StackPanel { Orientation = Orientation.Horizontal };
+            WindowChrome.SetIsHitTestVisibleInChrome(navStack, true);
+            navStack.HorizontalAlignment = HorizontalAlignment.Left;
+            SetupNavButton(navOverviewBtn, navOverviewText, 0, true);
+            SetupNavButton(navExitBtn, navExitText, 1, false);
+            SetupNavButton(navHygieneBtn, navHygieneText, 2, false);
+            SetupNavButton(navSystemBtn, navSystemText, 3, false);
 
             navStack.Children.Add(navOverviewBtn);
             navStack.Children.Add(navExitBtn);
             navStack.Children.Add(navHygieneBtn);
             navStack.Children.Add(navSystemBtn);
-            Grid.SetRow(navStack, 0);
             grid.Children.Add(navStack);
-
-            // Rail footer: background refresh status + segmented language toggle
-            var foot = new Border
+            var segInner = new StackPanel
             {
-                BorderBrush = BrushFrom("#E2E4E9"),
-                BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(4, 10, 4, 0)
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, 0, 15, 0)
             };
-            var footStack = new StackPanel();
-
-            var refreshRow = new Grid { Margin = new Thickness(2, 0, 2, 8) };
-            refreshRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            refreshRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            railRefreshCaption.FontSize = 11.5;
-            railRefreshCaption.Foreground = BrushFrom("#7A8194");
-            railRefreshValue.FontSize = 11.5;
-            railRefreshValue.FontWeight = FontWeights.SemiBold;
-            Grid.SetColumn(railRefreshCaption, 0);
-            Grid.SetColumn(railRefreshValue, 1);
-            refreshRow.Children.Add(railRefreshCaption);
-            refreshRow.Children.Add(railRefreshValue);
-            footStack.Children.Add(refreshRow);
-
-            var langRow = new Grid { Margin = new Thickness(2, 0, 2, 0) };
-            langRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            langRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            railLangCaption.FontSize = 11.5;
-            railLangCaption.Foreground = BrushFrom("#7A8194");
-            railLangCaption.VerticalAlignment = VerticalAlignment.Center;
-
-            var segOuter = new Border
-            {
-                Background = BrushFrom("#E2E4EB"),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(2)
-            };
-            var segInner = new StackPanel { Orientation = Orientation.Horizontal };
+            WindowChrome.SetIsHitTestVisibleInChrome(segInner, true);
             langZhBtn.GroupName = "UiLang";
             langZhBtn.Content = "中";
             langZhBtn.SetResourceReference(StyleProperty, "SegLangRadioStyle");
@@ -376,36 +366,19 @@ namespace ClaudeGuardNative
 
             segInner.Children.Add(langZhBtn);
             segInner.Children.Add(langEnBtn);
-            segOuter.Child = segInner;
-
-            Grid.SetColumn(railLangCaption, 0);
-            Grid.SetColumn(segOuter, 1);
-            langRow.Children.Add(railLangCaption);
-            langRow.Children.Add(segOuter);
-            footStack.Children.Add(langRow);
-
-            foot.Child = footStack;
-            Grid.SetRow(foot, 1);
-            grid.Children.Add(foot);
-
-            railBorder.Child = grid;
-            return railBorder;
+            Grid.SetColumn(segInner, 1);
+            grid.Children.Add(segInner);
+            return grid;
         }
 
-        private void SetupNavButton(RadioButton btn, string iconKind, TextBlock label, int tabIndex, bool isDefault)
+        private void SetupNavButton(RadioButton btn, TextBlock label, int tabIndex, bool isDefault)
         {
             btn.GroupName = "MainNav";
             btn.IsChecked = isDefault;
             btn.SetResourceReference(StyleProperty, "NavRadioButtonStyle");
 
-            var inner = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            UIElement icon = AppIcons.CreateNavIcon(iconKind);
-            var iconHost = new ContentPresenter { Content = icon, Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center };
             label.VerticalAlignment = VerticalAlignment.Center;
-            inner.Children.Add(iconHost);
-            inner.Children.Add(label);
-            btn.Content = inner;
-
+            btn.Content = label;
             btn.Checked += delegate { ShowPageIndex(tabIndex); };
         }
 
@@ -523,13 +496,22 @@ namespace ClaudeGuardNative
             langEnBtn.IsChecked = !UiStrings.IsChinese;
             suppressLangEvents = false;
 
-            navOverviewText.Text = UiStrings.T("Overview", "总览守卫");
+            navOverviewText.Text = UiStrings.T("Overview", "守卫概览");
             navExitText.Text = UiStrings.T("Exit Policy", "出口策略");
             navHygieneText.Text = UiStrings.T("Desktop Hygiene", "桌面卫生");
             navSystemText.Text = UiStrings.T("System", "系统与维护");
 
+            AutomationProperties.SetName(minBtn, UiStrings.T("Minimize", "最小化"));
+            AutomationProperties.SetName(closeBtn, UiStrings.T("Close window", "关闭窗口"));
+            AutomationProperties.SetName(langZhBtn, "简体中文");
+            AutomationProperties.SetName(langEnBtn, "English");
+            AutomationProperties.SetName(navOverviewBtn, navOverviewText.Text);
+            AutomationProperties.SetName(navExitBtn, navExitText.Text);
+            AutomationProperties.SetName(navHygieneBtn, navHygieneText.Text);
+            AutomationProperties.SetName(navSystemBtn, navSystemText.Text);
+
             railRefreshCaption.Text = UiStrings.T("Auto refresh", "后台自动刷新");
-            railLangCaption.Text = UiStrings.T("Language", "界面语言");
+            langZhBtn.ToolTip = langEnBtn.ToolTip = UiStrings.T("Language", "界面语言");
 
             trayShowItem.Text = UiStrings.T("Show Claude Guard", "显示主窗口");
             trayCheckItem.Text = UiStrings.T("Check protection", "重新检查状态");
@@ -788,22 +770,22 @@ namespace ClaudeGuardNative
             if (taskRunning)
             {
                 railRefreshValue.Text = UiStrings.T("Active", "运行中");
-                railRefreshValue.Foreground = BrushFrom("#15803D");
+                railRefreshValue.Foreground = BrushFrom("#166149");
             }
             else if (taskState != null && taskState.StartsWith("Refresh failed (", StringComparison.Ordinal))
             {
                 railRefreshValue.Text = UiStrings.T("Last run failed", "上次刷新失败");
-                railRefreshValue.Foreground = BrushFrom("#B42318");
+                railRefreshValue.Foreground = BrushFrom("#C92C1A");
             }
             else if (String.Equals(taskState, "Not installed", StringComparison.OrdinalIgnoreCase))
             {
                 railRefreshValue.Text = UiStrings.T("Not set", "未安装");
-                railRefreshValue.Foreground = BrushFrom("#7A8194");
+                railRefreshValue.Foreground = BrushFrom("#5E6363");
             }
             else
             {
                 railRefreshValue.Text = UiStrings.TranslateStatus(taskState ?? "Not checked");
-                railRefreshValue.Foreground = BrushFrom("#7A8194");
+                railRefreshValue.Foreground = BrushFrom("#5E6363");
             }
 
             // Live Option A brand icon state (Title bar + Taskbar + System Tray)

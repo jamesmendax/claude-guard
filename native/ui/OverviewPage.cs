@@ -1,24 +1,200 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Automation;
 using System.Windows.Media;
 using System.Windows.Shapes;
 
 namespace ClaudeGuardNative
 {
+    // Pure presentation. Never run a network check, read preferences, or grant launch
+    // permission from a tile. The window owns observer/CLI/approval decisions.
+    internal enum NodeTone { Ok, Warn, Danger, Idle }
+
+    internal sealed class GuardReading
+    {
+        internal readonly string Label;
+        internal readonly string Value;
+        internal readonly NodeTone Tone;
+
+        internal GuardReading(string label, string value, NodeTone tone)
+        {
+            Label = label;
+            Value = value;
+            Tone = tone;
+        }
+    }
+
+    internal static class OverviewSignals
+    {
+        private static bool Is(string value, string expected)
+        {
+            return String.Equals(value, expected, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static GuardReading Guard(GuardResult r, string mode, bool observer, bool verifiedCli)
+        {
+            string label = UiStrings.T("Guard session", "Guard 会话");
+            if (r.ProcessIdentityFailure)
+                return new GuardReading(label, UiStrings.T("Identity unverified", "身份未核实"), NodeTone.Danger);
+            if (!r.Ok && (r.GuardReason == "capacity" || r.GuardReason == "unavailable"))
+                return new GuardReading(label, UiStrings.T("Launch failed", "启动未成功"), NodeTone.Danger);
+            if ((mode == "Adopt" || mode == "Launch") && r.SessionMonitored)
+                return new GuardReading(label, UiStrings.T("Monitoring", "正在守卫"), NodeTone.Ok);
+            if (observer || verifiedCli)
+                return new GuardReading(label, observer ? UiStrings.T("Desktop guarded", "桌面端受守护")
+                    : UiStrings.T("CLI guarded", "CLI 受守护"), NodeTone.Ok);
+            if (r.RunningClaudeCount > 0 || Is(r.Claude, "Already running") ||
+                r.VerifiedDesktopSession || r.VerifiedStudioOnly || r.SessionMonitored)
+                return new GuardReading(label, UiStrings.T("Not confirmed", "监控未核验"), NodeTone.Warn);
+            return new GuardReading(label, r.Ready ? UiStrings.T("Not started", "尚未启动")
+                : UiStrings.T("Not confirmed", "未确认"), NodeTone.Idle);
+        }
+
+        private static GuardReading Reachability(GuardResult r)
+        {
+            // There is no generic Internet test. A local route or adapter name is
+            // not evidence of connectivity. A failed probe is not proof of an outage.
+            string label = UiStrings.T("Exit connectivity", "联网 · 出口探测");
+            if (Is(r.ExitStatus, "Verified") ||
+                (Is(r.ExitStatus, "Policy mismatch") && !String.IsNullOrWhiteSpace(r.ExitMaskedIp)))
+                return new GuardReading(label, UiStrings.T("Target reached", "目标可达"), NodeTone.Ok);
+            if (Is(r.ExitStatus, "Probe failed"))
+                return new GuardReading(label, UiStrings.T("Probe failed", "探测失败"), NodeTone.Danger);
+            if (Is(r.ExitStatus, "Disabled") || Is(r.ExitStatus, "Not configured"))
+                return new GuardReading(label, UiStrings.T("Not tested", "未探测"), NodeTone.Idle);
+            return new GuardReading(label, UiStrings.T("Unknown", "未确认"), NodeTone.Idle);
+        }
+
+        private static GuardReading Policy(GuardResult r)
+        {
+            string label = UiStrings.T("Exit verification", "出口核验");
+            if (Is(r.ExitStatus, "Policy mismatch"))
+                return new GuardReading(label, UiStrings.T("Mismatch", "策略不匹配"), NodeTone.Danger);
+            if (Is(r.ExitStatus, "Probe failed"))
+                return new GuardReading(label, UiStrings.T("Not verified", "未能核验"), NodeTone.Danger);
+            if (Is(r.ExitStatus, "Not configured"))
+                return new GuardReading(label, UiStrings.T("No saved policy", "未配置策略"), NodeTone.Warn);
+            if (Is(r.ExitStatus, "Disabled"))
+            {
+                bool required = r.TimeZoneStatus == "ExitVerificationRequired" || r.TimeZoneStatus == "ExitPolicyMissing";
+                return new GuardReading(label, UiStrings.T("Disabled", "已关闭"), required ? NodeTone.Warn : NodeTone.Idle);
+            }
+            if (Is(r.ExitStatus, "Verified"))
+                return new GuardReading(label, UiStrings.T("Verified", "核验通过"), NodeTone.Ok);
+            return new GuardReading(label, UiStrings.TranslateStatus(r.ExitStatus), NodeTone.Idle);
+        }
+
+        private static GuardReading Firewall(GuardResult r, bool approval)
+        {
+            string label = UiStrings.T("Firewall", "防火墙");
+            if (approval)
+                return new GuardReading(label, UiStrings.T("Approval needed", "待授权核验"), NodeTone.Warn);
+            if (Is(r.Firewall, "Effective blocks verified"))
+                return new GuardReading(label, UiStrings.T("Verified", "阻断已核验"), NodeTone.Ok);
+            if (Is(r.Firewall, "Repair required"))
+                return new GuardReading(label, UiStrings.T("Repair needed", "待修复"), NodeTone.Warn);
+            if (Is(r.Firewall, "Setup required") || r.CanConfigure)
+                return new GuardReading(label, UiStrings.T("Setup needed", "待配置"), NodeTone.Warn);
+            return new GuardReading(label, UiStrings.TranslateStatus(r.Firewall), NodeTone.Idle);
+        }
+
+        internal static GuardReading[] Resolve(GuardResult r, string mode, bool observer, bool verifiedCli, bool approval)
+        {
+            string tunnel = "VPN / TUN";
+            string proxy = UiStrings.T("System proxy", "系统代理");
+            bool busy = mode != null && (r == null || !r.SessionMonitored);
+            if (r == null || busy)
+            {
+                string value = busy ? UiStrings.T("Checking…", "检查中…") : UiStrings.T("Unchecked", "未检查");
+                return new GuardReading[]
+                {
+                    new GuardReading(UiStrings.T("Guard session", "Guard 会话"), value, NodeTone.Idle),
+                    new GuardReading(UiStrings.T("Exit connectivity", "联网 · 出口探测"), value, NodeTone.Idle),
+                    new GuardReading(UiStrings.T("Exit verification", "出口核验"), value, NodeTone.Idle),
+                    new GuardReading(tunnel, value, NodeTone.Idle),
+                    new GuardReading(proxy, value, NodeTone.Idle),
+                    new GuardReading(UiStrings.T("Firewall", "防火墙"), value, NodeTone.Idle)
+                };
+            }
+
+            bool routeOk = Is(r.Route, "VPN route verified");
+            bool conflict = !String.IsNullOrWhiteSpace(r.ProxyIssue) && !Is(r.ProxyIssue, "None");
+            // Failure() also supplies "None": show no conflict only with a verified route.
+            bool clear = Is(r.ProxyIssue, "None") && routeOk;
+            bool unknown = r.ProcessIdentityFailure || r.GuardReason == "capacity" ||
+                String.IsNullOrWhiteSpace(r.Route) || Is(r.Route, "Not checked") || Is(r.Route, "Unverified");
+            return new GuardReading[]
+            {
+                Guard(r, mode, observer, verifiedCli),
+                Reachability(r),
+                Policy(r),
+                new GuardReading(tunnel, routeOk ? UiStrings.T("Full tunnel verified", "全隧道已核验")
+                    : UiStrings.TranslateStatus(r.Route), routeOk ? NodeTone.Ok : (unknown ? NodeTone.Idle : NodeTone.Danger)),
+                new GuardReading(proxy, conflict ? UiStrings.T("Conflict", "存在冲突") :
+                    (clear ? UiStrings.T("No conflict", "无冲突") : UiStrings.T("Unknown", "未确认")),
+                    conflict ? NodeTone.Danger : clear ? NodeTone.Ok : NodeTone.Idle),
+                Firewall(r, approval)
+            };
+        }
+    }
+
+
+    internal sealed class ReadingCell : Border
+    {
+        private readonly TextBlock label = new TextBlock();
+        private readonly TextBlock value = new TextBlock();
+
+        private readonly TextBlock symbol = new TextBlock();
+
+        internal ReadingCell(int index)
+        {
+            var row = new Grid();
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(43, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(57, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+            row.Children.Add(PageLayout.Number(index));
+            BorderThickness = new Thickness(0, 1, 0, 0);
+            SetResourceReference(BorderBrushProperty, "BorderBrush");
+            MinHeight = 41;
+            Padding = new Thickness(0, 6, 0, 6);
+            label.FontSize = value.FontSize = 13.5;
+            value.FontWeight = FontWeights.SemiBold;
+            value.TextWrapping = label.TextWrapping = TextWrapping.Wrap;
+            value.TextAlignment = symbol.TextAlignment = TextAlignment.Right;
+            symbol.FontFamily = new FontFamily("Segoe UI Symbol, Segoe UI");
+            symbol.FontSize = 16;
+            value.VerticalAlignment = label.VerticalAlignment = symbol.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(label, 1);
+            Grid.SetColumn(value, 2);
+            Grid.SetColumn(symbol, 3);
+            row.Children.Add(label);
+            row.Children.Add(value);
+            row.Children.Add(symbol);
+            Child = row;
+        }
+
+        internal void Present(GuardReading reading)
+        {
+            label.Text = reading.Label;
+            value.Text = reading.Value;
+            AutomationProperties.SetName(value, reading.Label + ": " + reading.Value);
+            string tone = reading.Tone.ToString();
+            symbol.Text = reading.Tone == NodeTone.Danger ? "×" :
+                reading.Tone == NodeTone.Warn ? "!" : reading.Tone == NodeTone.Ok ? "✓" : "–";
+            symbol.SetResourceReference(TextBlock.ForegroundProperty, tone + "Brush");
+            value.SetResourceReference(TextBlock.ForegroundProperty, tone + "Brush");
+        }
+    }
+
+
     internal sealed class OverviewPage : Grid
     {
-        private enum NodeTone { Ok, Warn, Danger, Idle }
-        private enum RailKind { Ok, Warn, Broken, Muted }
-
-        private sealed class SchematicColumn
-        {
-            internal Border Halo;
-            internal Ellipse Led;
-            internal Grid RailHost;
-            internal TextBlock Title;
-            internal TextBlock Sub;
-        }
+        private readonly ReadingCell[] cells = new ReadingCell[6];
+        private readonly TextBlock keyClient = new TextBlock();
+        private readonly TextBlock valClientMain = new TextBlock();
+        private readonly TextBlock valClientSub = new TextBlock();
 
         private readonly TextBlock headline = new TextBlock();
         private readonly TextBlock subtitle = new TextBlock();
@@ -26,7 +202,6 @@ namespace ClaudeGuardNative
         private readonly Ellipse statusChipLed = new Ellipse();
         private readonly TextBlock statusChipText = new TextBlock();
 
-        private readonly SchematicColumn[] nodes = new SchematicColumn[4];
 
         private readonly Border alertStrip = new Border();
         private readonly TextBlock alertText = new TextBlock();
@@ -91,18 +266,37 @@ namespace ClaudeGuardNative
             }
         }
 
+        private readonly StackPanel body;
+        private readonly WrapPanel preferences = new WrapPanel();
+        private readonly WrapPanel leadActions = new WrapPanel();
+        private readonly TextBlock badge = new TextBlock();
+        private readonly TextBlock ledgerTitle = new TextBlock();
+        private readonly Grid spread = new Grid();
+
+        internal void AttachRefreshStatus(TextBlock label, TextBlock value)
+        {
+            label.SetResourceReference(TextBlock.ForegroundProperty, "Ink3Brush");
+            label.Margin = new Thickness(24, 3, 5, 3);
+            value.Margin = new Thickness(0, 3, 0, 3);
+            label.FontSize = value.FontSize = 12;
+            value.FontWeight = FontWeights.SemiBold;
+            value.TextWrapping = TextWrapping.Wrap;
+            preferences.Children.Add(label);
+            preferences.Children.Add(value);
+            preferences.Children.Add(new TextBlock
+            {
+                Text = "v" + GuardEngine.VersionText, FontFamily = new FontFamily("Consolas"),
+                Margin = new Thickness(20, 4, 0, 3), FontSize = 12, Foreground = BrushFrom("#5E6363")
+            });
+        }
+
         internal OverviewPage()
         {
-            Margin = new Thickness(24, 20, 24, 18);
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Header
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 1: Conduit Card
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: Telemetry Table
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 3: Switches
-            RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 4: Air
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 5: Action Dock
+            Margin = new Thickness(32, 24, 30, 18);
+            body = PageLayout.CreateBody(this);
 
             BuildHeader();
-            BuildConduitCard();
+            BuildReadings();
             BuildTelemetryCard();
             BuildSwitchRow();
             BuildActionDock();
@@ -113,244 +307,133 @@ namespace ClaudeGuardNative
 
         private void BuildHeader()
         {
-            var header = new Grid { Margin = new Thickness(0, 0, 0, 14) };
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            spread.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(50, GridUnitType.Star) });
+            spread.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(50, GridUnitType.Star) });
+            spread.Margin = new Thickness(0, 0, 0, 19);
+            var lead = new StackPanel { Margin = new Thickness(0, 4, 36, 0) };
+            var glyph = new Grid { Width = 60, Height = 60, HorizontalAlignment = HorizontalAlignment.Left };
+            glyph.Children.Add(statusChipLed);
+            badge.FontSize = 35;
+            badge.FontFamily = new FontFamily("Segoe UI Symbol, Segoe UI");
+            badge.FontWeight = FontWeights.Bold;
+            badge.Foreground = Brushes.White;
+            badge.HorizontalAlignment = HorizontalAlignment.Center;
+            badge.VerticalAlignment = VerticalAlignment.Center;
+            glyph.Children.Add(badge);
+            lead.Children.Add(glyph);
 
-            var titleStack = new StackPanel();
-            headline.FontSize = 17.5;
+            statusChipText.TextWrapping = TextWrapping.Wrap;
+            statusChipText.FontWeight = FontWeights.Bold;
+            statusChipText.Foreground = BrushFrom("#171A1A");
+            statusChip.Child = statusChipText;
+            statusChip.Margin = new Thickness(0, 12, 0, 7);
+            lead.Children.Add(statusChip);
+
+            headline.FontSize = 15;
             headline.FontWeight = FontWeights.SemiBold;
-            headline.Foreground = BrushFrom("#121418");
-            headline.TextTrimming = TextTrimming.CharacterEllipsis;
-            titleStack.Children.Add(headline);
+            headline.Foreground = BrushFrom("#171A1A");
+            headline.TextWrapping = TextWrapping.Wrap;
+            lead.Children.Add(headline);
+            subtitle.FontSize = 13;
+            subtitle.Foreground = BrushFrom("#5E6363");
+            subtitle.Margin = new Thickness(0, 4, 0, 0);
+            subtitle.TextWrapping = TextWrapping.Wrap;
+            lead.Children.Add(subtitle);
 
-            subtitle.FontSize = 12.5;
-            subtitle.Foreground = BrushFrom("#7A8194");
-            subtitle.Margin = new Thickness(0, 3, 0, 0);
-            subtitle.TextTrimming = TextTrimming.CharacterEllipsis;
-            titleStack.Children.Add(subtitle);
-            Grid.SetColumn(titleStack, 0);
-            header.Children.Add(titleStack);
-
-            statusChip.CornerRadius = new CornerRadius(12);
-            statusChip.BorderThickness = new Thickness(1);
-            statusChip.Padding = new Thickness(10, 4, 10, 4);
-            statusChip.VerticalAlignment = VerticalAlignment.Top;
-            statusChip.Margin = new Thickness(12, 2, 0, 0);
-
-            var chipInner = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            statusChipLed.Width = 7;
-            statusChipLed.Height = 7;
-            statusChipLed.VerticalAlignment = VerticalAlignment.Center;
-            statusChipLed.Margin = new Thickness(0, 0, 6, 0);
-            statusChipText.FontSize = 12;
-            statusChipText.FontWeight = FontWeights.SemiBold;
-            statusChipText.VerticalAlignment = VerticalAlignment.Center;
-            chipInner.Children.Add(statusChipLed);
-            chipInner.Children.Add(statusChipText);
-            statusChip.Child = chipInner;
-            Grid.SetColumn(statusChip, 1);
-            header.Children.Add(statusChip);
-
-            Grid.SetRow(header, 0);
-            Children.Add(header);
+            alertText.FontSize = 13;
+            alertText.TextWrapping = TextWrapping.Wrap;
+            alertText.LineHeight = 19;
+            alertStrip.Margin = new Thickness(0, 5, 0, 0);
+            alertStrip.Visibility = Visibility.Collapsed;
+            alertStrip.Child = alertText;
+            lead.Children.Add(alertStrip);
+            leadActions.Margin = new Thickness(0, 14, 0, 0);
+            alertButton.Margin = new Thickness(0, 0, 8, 4);
+            alertButton.SetBinding(VisibilityProperty, new System.Windows.Data.Binding("Visibility") { Source = alertStrip });
+            leadActions.Children.Add(alertButton);
+            lead.Children.Add(leadActions);
+            spread.Children.Add(lead);
+            body.Children.Add(spread);
         }
 
-        private void BuildConduitCard()
+        private void BuildReadings()
         {
-            var card = new Border
-            {
-                Background = BrushFrom("#FFFFFF"),
-                BorderBrush = BrushFrom("#E2E4E9"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(20, 18, 20, 16),
-                Margin = new Thickness(0, 0, 0, 14)
-            };
-
             var stack = new StackPanel();
-
-            var schematic = new Grid();
-            for (int i = 0; i < 4; i++)
-                schematic.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            for (int i = 0; i < 4; i++)
+            var titleRow = new Grid { Margin = new Thickness(0, 3, 0, 12) };
+            titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            ledgerTitle.FontSize = 15;
+            ledgerTitle.FontWeight = FontWeights.Bold;
+            titleRow.Children.Add(ledgerTitle);
+            lastCheckedText.FontSize = 12;
+            lastCheckedText.TextWrapping = TextWrapping.Wrap;
+            lastCheckedText.TextAlignment = TextAlignment.Right;
+            lastCheckedText.VerticalAlignment = VerticalAlignment.Center;
+            lastCheckedText.Margin = new Thickness(10, 0, 0, 0);
+            lastCheckedText.Foreground = BrushFrom("#5E6363");
+            Grid.SetColumn(lastCheckedText, 1);
+            titleRow.Children.Add(lastCheckedText);
+            stack.Children.Add(titleRow);
+            for (int i = 0; i < cells.Length; i++)
             {
-                var col = new StackPanel();
-
-                var railRow = new Grid { Height = 22, Margin = new Thickness(0, 0, 0, 10) };
-                railRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                railRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-                var halo = new Border
-                {
-                    Width = 18,
-                    Height = 18,
-                    CornerRadius = new CornerRadius(9),
-                    BorderThickness = new Thickness(1),
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                var led = new Ellipse { Width = 7, Height = 7, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-                halo.Child = led;
-                Grid.SetColumn(halo, 0);
-                railRow.Children.Add(halo);
-
-                Grid railHost = null;
-                if (i < 3)
-                {
-                    railHost = new Grid { Margin = new Thickness(8, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center, Height = 18 };
-                    Grid.SetColumn(railHost, 1);
-                    railRow.Children.Add(railHost);
-                }
-
-                col.Children.Add(railRow);
-
-                var title = new TextBlock
-                {
-                    FontSize = 12.5,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = BrushFrom("#121418"),
-                    Margin = new Thickness(0, 0, 8, 0),
-                    TextTrimming = TextTrimming.CharacterEllipsis
-                };
-                var sub = new TextBlock
-                {
-                    FontSize = 11.5,
-                    Foreground = BrushFrom("#7A8194"),
-                    Margin = new Thickness(0, 2, 8, 0),
-                    TextTrimming = TextTrimming.CharacterEllipsis
-                };
-                if (i == 3)
-                    sub.FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI");
-
-                col.Children.Add(title);
-                col.Children.Add(sub);
-
-                Grid.SetColumn(col, i);
-                schematic.Children.Add(col);
-
-                nodes[i] = new SchematicColumn
-                {
-                    Halo = halo,
-                    Led = led,
-                    RailHost = railHost,
-                    Title = title,
-                    Sub = sub
-                };
+                cells[i] = new ReadingCell(i + 1);
+                stack.Children.Add(cells[i]);
             }
-            stack.Children.Add(schematic);
-
-            // Inline recovery alert strip (shown dynamically on block/warning)
-            alertStrip.Margin = new Thickness(0, 14, 0, 0);
-            alertStrip.Padding = new Thickness(14, 10, 14, 10);
-            alertStrip.CornerRadius = new CornerRadius(8);
-            alertStrip.BorderThickness = new Thickness(1);
-            alertStrip.Visibility = Visibility.Collapsed;
-
-            var alertGrid = new Grid();
-            alertGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            alertGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            alertText.FontSize = 12;
-            alertText.TextWrapping = TextWrapping.Wrap;
-            alertText.VerticalAlignment = VerticalAlignment.Center;
-            alertText.LineHeight = 18;
-            Grid.SetColumn(alertText, 0);
-            alertGrid.Children.Add(alertText);
-
-            alertButton.Margin = new Thickness(12, 0, 0, 0);
-            alertButton.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(stack, 1);
+            spread.Children.Add(stack);
             alertButton.Click += delegate
             {
                 if (alertButtonHandler != null)
                     alertButtonHandler();
             };
-            Grid.SetColumn(alertButton, 1);
-            alertGrid.Children.Add(alertButton);
-
-            alertStrip.Child = alertGrid;
-            stack.Children.Add(alertStrip);
-
-            card.Child = stack;
-            Grid.SetRow(card, 1);
-            Children.Add(card);
         }
 
         private void BuildTelemetryCard()
         {
-            var card = new Border
+            var row = new Grid { Margin = new Thickness(0, 17, 0, 18) };
+            AddMetric(row, keyClient, valClientMain, valClientSub, false);
+            AddMetric(row, keyAdapter, valAdapterMain, valAdapterSub, false);
+            AddMetric(row, keyExit, valExitMain, valExitSub, true);
+            AddMetric(row, keyEvent, valEventMain, valEventSub, false);
+            AddMetric(row, keyHygiene, valHygieneMain, valHygieneSub, false);
+            body.Children.Add(new Border
             {
-                Background = BrushFrom("#FFFFFF"),
-                BorderBrush = BrushFrom("#E2E4E9"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
-                Margin = new Thickness(0, 0, 0, 14)
-            };
-
-            var stack = new StackPanel();
-            stack.Children.Add(CreateSpecRow(keyAdapter, valAdapterMain, valAdapterSub, false, false));
-            stack.Children.Add(CreateSpecRow(keyExit, valExitMain, valExitSub, true, false));
-            stack.Children.Add(CreateSpecRow(keyEvent, valEventMain, valEventSub, false, false));
-            stack.Children.Add(CreateSpecRow(keyHygiene, valHygieneMain, valHygieneSub, false, true));
-
-            card.Child = stack;
-            Grid.SetRow(card, 2);
-            Children.Add(card);
+                BorderThickness = new Thickness(0, 1, 0, 1),
+                BorderBrush = BrushFrom("#D8DCDB"), Child = row
+            });
         }
 
-        private static Border CreateSpecRow(TextBlock keyBlock, TextBlock mainVal, TextBlock subVal, bool monoMain, bool isLast)
+        private static void AddMetric(Grid row, TextBlock keyBlock, TextBlock mainVal, TextBlock subVal, bool mono)
         {
-            var border = new Border
-            {
-                Padding = new Thickness(16, 10, 16, 10),
-                BorderBrush = BrushFrom("#EFF1F4"),
-                BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1)
-            };
-
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            keyBlock.FontSize = 12.5;
-            keyBlock.Foreground = BrushFrom("#4B5162");
-            keyBlock.VerticalAlignment = VerticalAlignment.Center;
-            keyBlock.Margin = new Thickness(0, 0, 16, 0);
-            Grid.SetColumn(keyBlock, 0);
-            grid.Children.Add(keyBlock);
-
-            var right = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            mainVal.FontSize = 12.5;
-            mainVal.FontWeight = FontWeights.Medium;
-            mainVal.Foreground = BrushFrom("#121418");
-            if (monoMain)
-                mainVal.FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI");
+            int column = row.ColumnDefinitions.Count;
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var item = new StackPanel();
+            keyBlock.FontSize = 12;
+            keyBlock.Foreground = BrushFrom("#5E6363");
+            keyBlock.TextWrapping = mainVal.TextWrapping = subVal.TextWrapping = TextWrapping.Wrap;
+            mainVal.FontSize = 14;
+            mainVal.FontWeight = FontWeights.SemiBold;
+            mainVal.Margin = new Thickness(0, 5, 0, 2);
+            if (mono) mainVal.FontFamily = new FontFamily("Consolas, Segoe UI");
             subVal.FontSize = 12;
-            subVal.Foreground = BrushFrom("#7A8194");
-            subVal.Margin = new Thickness(7, 0, 0, 0);
-            subVal.TextTrimming = TextTrimming.CharacterEllipsis;
-            subVal.MaxWidth = 340;
-            right.Children.Add(mainVal);
-            right.Children.Add(subVal);
-
-            Grid.SetColumn(right, 1);
-            grid.Children.Add(right);
-
-            border.Child = grid;
-            return border;
+            subVal.Foreground = BrushFrom("#5E6363");
+            item.Children.Add(keyBlock);
+            item.Children.Add(mainVal);
+            item.Children.Add(subVal);
+            var box = new Border
+            {
+                Padding = new Thickness(column == 0 ? 0 : 15, 0, 12, 0),
+                BorderThickness = new Thickness(column == 0 ? 0 : 1, 0, 0, 0),
+                BorderBrush = BrushFrom("#D8DCDB"), Child = item
+            };
+            Grid.SetColumn(box, column);
+            row.Children.Add(box);
         }
 
         private void BuildSwitchRow()
         {
-            var row = new Grid { Margin = new Thickness(2, 0, 2, 0) };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var row = preferences;
+            row.Margin = new Thickness(0, 12, 0, 5);
             autoMinimizeToggle.SetResourceReference(StyleProperty, "HardwareToggleStyle");
             autoMinimizeToggle.IsChecked = UiStrings.AutoMinimizeToTray;
             autoMinimizeToggle.Margin = new Thickness(0, 0, 20, 0);
@@ -375,81 +458,72 @@ namespace ClaudeGuardNative
                 }
             };
 
-            left.Children.Add(autoMinimizeToggle);
-            left.Children.Add(showFullIpToggle);
-            Grid.SetColumn(left, 0);
-            row.Children.Add(left);
-
-            lastCheckedText.FontSize = 12;
-            lastCheckedText.Foreground = BrushFrom("#7A8194");
-            lastCheckedText.VerticalAlignment = VerticalAlignment.Center;
-            Grid.SetColumn(lastCheckedText, 1);
-            row.Children.Add(lastCheckedText);
-
-            Grid.SetRow(row, 3);
-            Children.Add(row);
+            row.Children.Add(autoMinimizeToggle);
+            row.Children.Add(showFullIpToggle);
+            body.Children.Add(row);
         }
 
         private void BuildActionDock()
         {
             var dock = new Border
             {
-                BorderBrush = BrushFrom("#E2E4E9"),
+                BorderBrush = BrushFrom("#D8DCDB"),
                 BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(0, 12, 0, 0)
             };
 
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var leftBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            var dockGrid = new Grid();
+            dockGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            dockGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var grid = new WrapPanel { Orientation = Orientation.Horizontal };
+            var launches = new StackPanel { Orientation = Orientation.Horizontal };
+            Grid.SetColumn(launches, 1);
+            dockGrid.Children.Add(grid);
+            dockGrid.Children.Add(launches);
             checkBtn.SetResourceReference(StyleProperty, "SecondaryButtonStyle");
-            checkBtn.Margin = new Thickness(0, 0, 8, 0);
             checkBtn.Click += delegate { if (CheckRequested != null) CheckRequested(); };
 
             stopClaudeBtn.SetResourceReference(StyleProperty, "DangerOutlineButtonStyle");
             stopClaudeBtn.Click += delegate { if (StopClaudeRequested != null) StopClaudeRequested(); };
 
-            leftBtns.Children.Add(checkBtn);
-            leftBtns.Children.Add(stopClaudeBtn);
-            Grid.SetColumn(leftBtns, 0);
-            grid.Children.Add(leftBtns);
+            checkBtn.Margin = new Thickness(0, 0, 0, 4);
+            leadActions.Children.Add(checkBtn);
+            grid.Children.Add(stopClaudeBtn);
 
-            var rightBtns = new StackPanel { Orientation = Orientation.Horizontal };
             configureBtn.SetResourceReference(StyleProperty, "GhostButtonStyle");
-            configureBtn.Margin = new Thickness(0, 0, 8, 0);
             configureBtn.Click += delegate { if (ConfigureFirewallRequested != null) ConfigureFirewallRequested(); };
 
             openCliBtn.SetResourceReference(StyleProperty, "SecondaryButtonStyle");
-            openCliBtn.Margin = new Thickness(0, 0, 8, 0);
             openCliBtn.Click += delegate { if (LaunchCliRequested != null) LaunchCliRequested(); };
 
             openDesktopBtn.SetResourceReference(StyleProperty, "PrimaryButtonStyle");
             openDesktopBtn.Click += delegate { if (LaunchDesktopRequested != null) LaunchDesktopRequested(); };
 
-            rightBtns.Children.Add(configureBtn);
-            rightBtns.Children.Add(openCliBtn);
-            rightBtns.Children.Add(openDesktopBtn);
-            Grid.SetColumn(rightBtns, 2);
-            grid.Children.Add(rightBtns);
+            grid.Children.Add(configureBtn);
+            launches.Children.Add(openCliBtn);
+            launches.Children.Add(openDesktopBtn);
+            openCliBtn.Margin = new Thickness(0, 3, 9, 3);
+            openDesktopBtn.Margin = new Thickness(0, 3, 0, 3);
+            foreach (Button button in grid.Children)
+                button.Margin = new Thickness(4, 3, 4, 3);
 
             cliHint.FontSize = 12;
-            cliHint.Foreground = BrushFrom("#4B5162");
+            cliHint.Foreground = BrushFrom("#404545");
             cliHint.Margin = new Thickness(0, 6, 0, 0);
             cliHint.TextWrapping = TextWrapping.Wrap;
             var dockContents = new StackPanel();
-            dockContents.Children.Add(grid);
+            dockContents.Children.Add(dockGrid);
             dockContents.Children.Add(cliHint);
             dock.Child = dockContents;
-            Grid.SetRow(dock, 5);
+            Grid.SetRow(dock, 1);
             Children.Add(dock);
         }
 
         internal void ApplyLocalization()
         {
-            keyAdapter.Text = UiStrings.T("Locked VPN adapter", "当前锁定网卡");
+            ledgerTitle.Text = UiStrings.T("Checks", "核验结果");
+            keyClient.Text = UiStrings.T("Claude client", "Claude 客户端");
+            keyAdapter.Text = UiStrings.T("Network details", "网络详情");
             keyExit.Text = UiStrings.T("Public exit allowlist", "出口白名单核验");
             keyEvent.Text = UiStrings.T("Event watcher & timezone", "事件监听与会话时区");
             keyHygiene.Text = UiStrings.T("Desktop hygiene status", "桌面端卫生状态");
@@ -484,11 +558,7 @@ namespace ClaudeGuardNative
             bool monitored = r != null && r.SessionMonitored;
             bool verifiedObserver = GuardMainWindow.HasHealthyDesktopObserverResult(r);
             bool verifiedCliSession = r != null && r.VerifiedStudioOnly && r.Ok && r.Ready;
-            subtitle.TextWrapping = r != null && (r.TimeZoneStatus == "Mismatch" || r.ProcessIdentityFailure ||
-                r.TimeZoneStatus == "ExitVerificationRequired" || r.TimeZoneStatus == "ExitPolicyMissing" ||
-                r.RegionalStatus == "Blocked" || r.RegionalStatus == "Unverified" ||
-                (r.RegionalStatus == "Allowed" && r.WindowsDisplayLanguage != r.WindowsUiResourceLanguage))
-                ? TextWrapping.Wrap : TextWrapping.NoWrap;
+            headline.ToolTip = null;
 
             if (!idle)
             {
@@ -548,6 +618,10 @@ namespace ClaudeGuardNative
             cliHint.Text = cliHelp;
             cliHint.Visibility = cliHelp.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
 
+            GuardReading[] readings = OverviewSignals.Resolve(r, currentActiveMode, verifiedObserver,
+                verifiedCliSession, needsApproval);
+            for (int i = 0; i < cells.Length; i++) cells[i].Present(readings[i]);
+
             // Loading / Guarding state
             if (!idle)
             {
@@ -578,10 +652,6 @@ namespace ClaudeGuardNative
                 }
                 if (!monitored)
                 {
-                    SetNode(0, NodeTone.Idle, "Claude", UiStrings.T("Scanning...", "扫描中..."), RailKind.Muted, false);
-                    SetNode(1, NodeTone.Idle, UiStrings.T("Firewall lock", "防火墙锁"), UiStrings.T("Checking...", "检查中..."), RailKind.Muted, false);
-                    SetNode(2, NodeTone.Idle, "VPN / TUN", UiStrings.T("Checking...", "检查中..."), RailKind.Muted, false);
-                    SetNode(3, NodeTone.Idle, UiStrings.T("Public exit", "独享 VPS 出口"), UiStrings.T("Waiting...", "等待核验"), RailKind.Muted, false);
                     alertStrip.Visibility = Visibility.Collapsed;
                     RenderTelemetryFallback();
                     return;
@@ -593,10 +663,6 @@ namespace ClaudeGuardNative
                 headline.Text = UiStrings.T("Waiting for protection check", "等待执行本地安全核验");
                 subtitle.Text = UiStrings.T("Click Re-check to inspect VPN route, firewall lock, and exit policy.", "点击「重新检查」验证 VPN 路由、防火墙锁定与出口策略");
                 SetChip(NodeTone.Idle, UiStrings.T("Unchecked", "未检查"));
-                SetNode(0, NodeTone.Idle, "Claude", UiStrings.T("Unchecked", "未检查"), RailKind.Muted, false);
-                SetNode(1, NodeTone.Idle, UiStrings.T("Firewall lock", "防火墙锁"), UiStrings.T("Unchecked", "未检查"), RailKind.Muted, false);
-                SetNode(2, NodeTone.Idle, "VPN / TUN", UiStrings.T("Unchecked", "未检查"), RailKind.Muted, false);
-                SetNode(3, NodeTone.Idle, UiStrings.T("Public exit", "独享 VPS 出口"), UiStrings.T("Unchecked", "未检查"), RailKind.Muted, false);
                 alertStrip.Visibility = Visibility.Collapsed;
                 RenderTelemetryFallback();
                 return;
@@ -711,7 +777,7 @@ namespace ClaudeGuardNative
                         subtitle.Text += Environment.NewLine + UiStrings.T(
                             "Windows display: " + r.WindowsDisplayLanguage + " · UI resources: " + r.WindowsUiResourceLanguage + " · Region: " + r.WindowsHomeLocation,
                             "Windows 设置语言：" + r.WindowsDisplayLanguage + " · 界面资源：" + r.WindowsUiResourceLanguage + " · 默认地区：" + r.WindowsHomeLocation);
-                    SetChip(NodeTone.Ok, UiStrings.T("All checks passed", "全部核验通过"));
+                    SetChip(NodeTone.Ok, UiStrings.T("Ready to launch", "启动就绪"));
                 }
                 else if (proxyConflict)
                 {
@@ -751,6 +817,14 @@ namespace ClaudeGuardNative
                         : UiStrings.T("Guard needs a verified exit whose time zone is supported and installed in Windows.",
                             "Guard 需要先核验出口，并确认其对应的时区受支持且已在 Windows 中安装。");
                     SetChip(NodeTone.Danger, UiStrings.T("Time zone unverified", "时区未核验"));
+                }
+                else if (!routeOk && (String.IsNullOrWhiteSpace(r.Route) ||
+                    r.Route == "Not checked" || r.Route == "Unverified" || r.Route == "Unavailable"))
+                {
+                    headline.Text = UiStrings.T("VPN / TUN route could not be verified", "VPN / TUN 路由未能核验");
+                    subtitle.Text = UiStrings.T("Review the check details before trying again.",
+                        "请查看本次核验详情，再重新检查。");
+                    SetChip(NodeTone.Warn, UiStrings.T("Unverified", "未核验"));
                 }
                 else if (!routeOk)
                 {
@@ -811,139 +885,28 @@ namespace ClaudeGuardNative
                 }
             }
 
-            // --- 4-Node Connected-Rail Conduit Schematic ---
+            // Keep app identity and process count separate from live monitoring.
             bool runningUnverified = claudeRunning && !monitored && !verifiedObserver && !verifiedCliSession;
-            NodeTone n0Tone = clientFound ? (runningUnverified ? NodeTone.Warn : NodeTone.Ok) : NodeTone.Idle;
-            string n0Sub = claudeRunning
+            NodeTone clientTone = clientFound ? (runningUnverified ? NodeTone.Warn : NodeTone.Ok) : NodeTone.Idle;
+            string clientDetail = claudeRunning
                 ? UiStrings.T("Running (" + (runningCount > 0 ? runningCount.ToString() : "1") + ")", "运行中 (" + (runningCount > 0 ? runningCount.ToString() : "1") + ")")
                 : (desktopFound
                     ? (r.CliReady ? UiStrings.T("Desktop + CLI signed", "桌面端 + CLI 已签名") : UiStrings.T("Signed Desktop ready", "官方签名已核验"))
                     : (r.CliReady ? UiStrings.T("Signed native CLI", "原生 CLI 签名已核验") : UiStrings.T("No verified app", "未找到通过验证的程序")));
             if (processIdentityFailed)
             {
-                n0Tone = NodeTone.Danger;
-                n0Sub = UiStrings.T("Process identity unverified", "进程身份未核实");
+                clientTone = NodeTone.Danger;
+                clientDetail = UiStrings.T("Process identity unverified", "进程身份未核实");
             }
             else if (sessionBusy && !clientFound)
-                n0Sub = UiStrings.T("Unchecked", "未检查");
+                clientDetail = UiStrings.T("Unchecked", "未检查");
 
-            NodeTone n1Tone;
-            string n1Title;
-            string n1Sub;
-            RailKind r01;
-            if (proxyConflict)
-            {
-                n1Tone = NodeTone.Danger;
-                n1Title = UiStrings.T("System proxy conflict", "系统代理冲突");
-                n1Sub = r.ProxyIssue + UiStrings.T(" active", " 已开启");
-                r01 = RailKind.Broken;
-            }
-            else if (fwOk)
-            {
-                n1Tone = NodeTone.Ok;
-                n1Title = UiStrings.T("Firewall lock", "防火墙锁");
-                n1Sub = UiStrings.T(r.BlockedAdapterCount + " NICs + IPv6 blocked", "已封锁 " + r.BlockedAdapterCount + " 网卡 + IPv6");
-                r01 = clientFound ? RailKind.Ok : RailKind.Muted;
-            }
-            else if (needsApproval)
-            {
-                n1Tone = NodeTone.Warn;
-                n1Title = UiStrings.T("Firewall lock", "防火墙锁");
-                n1Sub = UiStrings.T("Approval needed", "需要授权核验");
-                r01 = RailKind.Warn;
-            }
-            else if (fwNeedsConfiguration || fwRepairable)
-            {
-                n1Tone = NodeTone.Warn;
-                n1Title = UiStrings.T("Firewall lock", "防火墙待配置");
-                n1Sub = fwRepairable ? UiStrings.T("Repair required", "需修复出站规则") : UiStrings.T("Setup required", "需应用出站规则");
-                r01 = RailKind.Warn;
-            }
-            else if (processIdentityFailed || sessionBusy)
-            {
-                n1Tone = NodeTone.Idle;
-                n1Title = UiStrings.T("Firewall lock", "防火墙锁");
-                n1Sub = UiStrings.T("Unchecked", "未检查");
-                r01 = RailKind.Muted;
-            }
-            else if (!clientFound && String.Equals(r.Firewall, "Unverified", StringComparison.OrdinalIgnoreCase))
-            {
-                n1Tone = NodeTone.Idle;
-                n1Title = UiStrings.T("Firewall lock", "防火墙锁");
-                n1Sub = UiStrings.T("Waiting for a Claude app", "等待安装 Claude 程序");
-                r01 = RailKind.Muted;
-            }
-            else
-            {
-                n1Tone = NodeTone.Danger;
-                n1Title = UiStrings.T("Firewall lock", "防火墙锁");
-                n1Sub = UiStrings.TranslateStatus(r.Firewall);
-                r01 = RailKind.Broken;
-            }
-
-            NodeTone n2Tone = routeOk ? NodeTone.Ok : (proxyConflict && !String.IsNullOrWhiteSpace(r.VpnName) ? NodeTone.Ok : NodeTone.Danger);
-            string n2Title = String.IsNullOrWhiteSpace(r.VpnName) ? "VPN / TUN" : r.VpnName + " TUN";
-            string n2Sub = routeOk
-                ? UiStrings.T("Full tunnel verified", "全隧道已核验")
-                : (!String.IsNullOrWhiteSpace(r.VpnName)
-                    ? UiStrings.T("Online (blocked by proxy)", "已在线（被代理阻断）")
-                    : UiStrings.T("Not connected", "未连接全隧道"));
-            if (routeUnchecked)
-            {
-                n2Tone = NodeTone.Idle;
-                n2Sub = UiStrings.T("Unchecked", "未检查");
-            }
-            RailKind r12 = (r01 == RailKind.Ok && routeOk) ? RailKind.Ok : (routeOk || routeUnchecked ? RailKind.Muted : RailKind.Broken);
-
-            NodeTone n3Tone;
-            string n3Sub;
-            RailKind r23;
-            if (!routeOk || proxyConflict)
-            {
-                n3Tone = NodeTone.Idle;
-                n3Sub = UiStrings.T("Waiting for route", "等待前序通过");
-                r23 = RailKind.Muted;
-            }
-            else if (exitOk)
-            {
-                n3Tone = NodeTone.Ok;
-                string geo = String.IsNullOrWhiteSpace(r.ExitCountry)
-                    ? ""
-                    : (" · " + r.ExitCountry + (String.IsNullOrWhiteSpace(r.ExitColo) ? "" : "/" + r.ExitColo));
-                n3Sub = (String.IsNullOrWhiteSpace(shownIp) ? "Verified" : shownIp) + geo;
-                r23 = (r12 == RailKind.Ok) ? RailKind.Ok : RailKind.Muted;
-            }
-            else if (exitFailed)
-            {
-                n3Tone = NodeTone.Danger;
-                n3Sub = String.IsNullOrWhiteSpace(shownIp) ? UiStrings.TranslateStatus(r.ExitStatus) : shownIp + " ×";
-                r23 = RailKind.Broken;
-            }
-            else if (exitMissing)
-            {
-                n3Tone = NodeTone.Warn;
-                n3Sub = UiStrings.T("No saved policy", "未找到已保存策略");
-                r23 = RailKind.Broken;
-            }
-            else if (exitDisabled)
-            {
-                n3Tone = exitRequired ? NodeTone.Warn : NodeTone.Idle;
-                n3Sub = exitRequired ? UiStrings.T("Disabled · required to launch", "未启用 · 新启动必需")
-                    : UiStrings.T("Exit verification disabled", "出口核验已关闭");
-                r23 = exitRequired ? RailKind.Broken : (r12 == RailKind.Ok ? RailKind.Ok : RailKind.Muted);
-            }
-            else
-            {
-                n3Tone = NodeTone.Idle;
-                n3Sub = UiStrings.TranslateStatus(r.ExitStatus);
-                r23 = RailKind.Muted;
-            }
-
-            string clientTitle = r.CliReady && !desktopFound ? "Claude Code" : (desktopFound && !r.CliReady ? "Claude Desktop" : "Claude");
-            SetNode(0, n0Tone, clientTitle, n0Sub, r01, processIdentityFailed);
-            SetNode(1, n1Tone, n1Title, n1Sub, r12, proxyConflict);
-            SetNode(2, n2Tone, n2Title, n2Sub, r23, !routeOk && !proxyConflict && !routeUnchecked);
-            SetNode(3, n3Tone, UiStrings.T("Public exit", "独享 VPS 出口"), n3Sub, RailKind.Muted, exitFailed);
+            valClientMain.Text = r.CliReady && !desktopFound ? "Claude Code"
+                : (desktopFound && !r.CliReady ? "Claude Desktop" : "Claude");
+            valClientMain.SetResourceReference(TextBlock.ForegroundProperty, clientTone + "Brush");
+            valClientSub.Text = clientDetail;
+            valClientSub.SetResourceReference(TextBlock.ForegroundProperty,
+                clientTone == NodeTone.Danger || clientTone == NodeTone.Warn ? clientTone + "Brush" : "Ink2Brush");
 
             // --- Inline Contextual Recovery Alert Strip ---
             if (sessionBusy)
@@ -1068,30 +1031,32 @@ namespace ClaudeGuardNative
                 alertStrip.Visibility = Visibility.Collapsed;
             }
 
-            // --- 4-Row Hairline Telemetry Table ---
+            // Observations from this snapshot only.
             if (proxyConflict)
             {
                 valAdapterMain.Text = r.ProxyIssue;
-                valAdapterMain.Foreground = BrushFrom("#B91C1C");
+                valAdapterMain.Foreground = BrushFrom("#C92C1A");
                 valAdapterSub.Text = UiStrings.T("Windows system proxy conflict", "Windows 系统代理冲突（请关闭）");
             }
             else if (routeOk)
             {
                 valAdapterMain.Text = vpnLabel;
-                valAdapterMain.Foreground = BrushFrom("#121418");
-                valAdapterSub.Text = UiStrings.T("(Full tunnel · No system proxy conflict)", "(全隧道已核验 · 无系统代理冲突)");
+                valAdapterMain.Foreground = BrushFrom("#171A1A");
+                valAdapterSub.Text = fwOk
+                    ? UiStrings.T(r.BlockedAdapterCount + " adapters + IPv6 blocked", "已阻断 " + r.BlockedAdapterCount + " 个网卡及 IPv6")
+                    : UiStrings.T("Full tunnel verified", "全隧道已核验");
             }
             else
             {
                 valAdapterMain.Text = routeUnchecked ? UiStrings.T("Unchecked", "未检查") : UiStrings.TranslateStatus(r.Route);
-                valAdapterMain.Foreground = BrushFrom(routeUnchecked ? "#667085" : "#B91C1C");
+                valAdapterMain.Foreground = BrushFrom(routeUnchecked ? "#667085" : "#C92C1A");
                 valAdapterSub.Text = "";
             }
 
             if (exitOk)
             {
                 valExitMain.Text = String.IsNullOrWhiteSpace(shownIp) ? UiStrings.T("Verified", "已通过") : shownIp;
-                valExitMain.Foreground = BrushFrom("#121418");
+                valExitMain.Foreground = BrushFrom("#171A1A");
                 ExitPolicy p = SafeLoadExitPolicy();
                 string geo = String.IsNullOrWhiteSpace(r.ExitCountry) ? "" : (r.ExitCountry + (String.IsNullOrWhiteSpace(r.ExitColo) ? "" : "/" + r.ExitColo));
                 valExitSub.Text = (String.IsNullOrEmpty(geo) ? "" : geo + " · ") + p.TargetHost +
@@ -1100,7 +1065,7 @@ namespace ClaudeGuardNative
             else if (exitFailed)
             {
                 valExitMain.Text = UiStrings.TranslateStatus(r.ExitStatus);
-                valExitMain.Foreground = BrushFrom("#B91C1C");
+                valExitMain.Foreground = BrushFrom("#C92C1A");
                 valExitSub.Text = String.IsNullOrWhiteSpace(shownIp) ? "" : shownIp;
             }
             else if (exitMissing)
@@ -1112,19 +1077,19 @@ namespace ClaudeGuardNative
             else if (exitDisabled)
             {
                 valExitMain.Text = UiStrings.T("Disabled", "未启用");
-                valExitMain.Foreground = BrushFrom("#4B5162");
+                valExitMain.Foreground = BrushFrom("#404545");
                 valExitSub.Text = exitRequired ? UiStrings.T("Required before a new guarded launch", "新守卫会话启动前必须核验")
                     : UiStrings.T("Public exit verification is off", "公网出口核验已关闭");
             }
             else
             {
                 valExitMain.Text = UiStrings.TranslateStatus(r.ExitStatus);
-                valExitMain.Foreground = BrushFrom("#7A8194");
+                valExitMain.Foreground = BrushFrom("#5E6363");
                 valExitSub.Text = "";
             }
 
-            valEventMain.Text = UiStrings.T("Windows IP Helper active", "Windows IP Helper 实时唤醒");
-            valEventMain.Foreground = BrushFrom("#121418");
+            valEventMain.Text = UiStrings.T("Windows IP Helper", "Windows IP Helper");
+            valEventMain.Foreground = BrushFrom("#171A1A");
             valEventSub.Text = String.IsNullOrEmpty(currentSessionZone)
                 ? UiStrings.T("· Time zone: keep current", "· 时区保持当前")
                 : currentSessionZone == "Auto"
@@ -1140,8 +1105,8 @@ namespace ClaudeGuardNative
             else
             {
                 valHygieneMain.Text = UiStrings.T("Claude Desktop auto-start not detected", "未检测到 Claude Desktop 开机自启");
-                valHygieneMain.Foreground = BrushFrom("#121418");
-                valHygieneSub.Text = UiStrings.T("· MCP config protected", "· MCP 配置受保护");
+                valHygieneMain.Foreground = BrushFrom("#171A1A");
+                valHygieneSub.Text = "";
             }
 
             SyncSubVisibility(valAdapterSub);
@@ -1158,12 +1123,14 @@ namespace ClaudeGuardNative
         private void RenderTelemetryFallback()
         {
             string dash = "—";
-            valAdapterMain.Text = dash; valAdapterMain.Foreground = BrushFrom("#7A8194"); valAdapterSub.Text = "";
-            valExitMain.Text = dash; valExitMain.Foreground = BrushFrom("#7A8194"); valExitSub.Text = "";
-            valEventMain.Text = UiStrings.T("Windows IP Helper ready", "Windows IP Helper 就绪");
-            valEventMain.Foreground = BrushFrom("#121418");
+            valClientMain.Text = dash;
+            valClientSub.Text = "";
+            valAdapterMain.Text = dash; valAdapterMain.Foreground = BrushFrom("#5E6363"); valAdapterSub.Text = "";
+            valExitMain.Text = dash; valExitMain.Foreground = BrushFrom("#5E6363"); valExitSub.Text = "";
+            valEventMain.Text = dash;
+            valEventMain.Foreground = BrushFrom("#171A1A");
             valEventSub.Text = "";
-            valHygieneMain.Text = dash; valHygieneMain.Foreground = BrushFrom("#7A8194"); valHygieneSub.Text = "";
+            valHygieneMain.Text = dash; valHygieneMain.Foreground = BrushFrom("#5E6363"); valHygieneSub.Text = "";
             SyncSubVisibility(valAdapterSub);
             SyncSubVisibility(valExitSub);
             SyncSubVisibility(valEventSub);
@@ -1173,158 +1140,24 @@ namespace ClaudeGuardNative
         private void ShowAlert(bool danger, string text, string btnLabel, Action handler)
         {
             alertStrip.Visibility = Visibility.Visible;
-            alertStrip.Background = BrushFrom(danger ? "#FEF2F2" : "#FFFBEB");
-            alertStrip.BorderBrush = BrushFrom(danger ? "#FECACA" : "#FDE68A");
-            alertText.Foreground = BrushFrom(danger ? "#7F1D1D" : "#92400E");
+            alertText.Foreground = BrushFrom(danger ? "#C92C1A" : "#9C540C");
+            alertText.Visibility = String.Equals(text, subtitle.Text, StringComparison.Ordinal)
+                ? Visibility.Collapsed : Visibility.Visible;
             alertText.Text = text;
             alertButton.Content = btnLabel;
-            alertButton.SetResourceReference(StyleProperty, danger ? "SmallDangerOutlineButtonStyle" : "SmallSecondaryButtonStyle");
+            alertButton.SetResourceReference(StyleProperty, "PrimaryButtonStyle");
             alertButtonHandler = handler;
         }
 
         private void SetChip(NodeTone tone, string text)
         {
             statusChipText.Text = text;
-            switch (tone)
-            {
-                case NodeTone.Ok:
-                    statusChip.Background = BrushFrom("#ECFDF3");
-                    statusChip.BorderBrush = BrushFrom("#BBF7D0");
-                    statusChipLed.Fill = BrushFrom("#16A34A");
-                    statusChipText.Foreground = BrushFrom("#15803D");
-                    break;
-                case NodeTone.Warn:
-                    statusChip.Background = BrushFrom("#FFFBEB");
-                    statusChip.BorderBrush = BrushFrom("#FDE68A");
-                    statusChipLed.Fill = BrushFrom("#D97706");
-                    statusChipText.Foreground = BrushFrom("#B45309");
-                    break;
-                case NodeTone.Danger:
-                    statusChip.Background = BrushFrom("#FEF2F2");
-                    statusChip.BorderBrush = BrushFrom("#FECACA");
-                    statusChipLed.Fill = BrushFrom("#DC2626");
-                    statusChipText.Foreground = BrushFrom("#B91C1C");
-                    break;
-                default:
-                    statusChip.Background = BrushFrom("#F1F5F9");
-                    statusChip.BorderBrush = BrushFrom("#E2E8F0");
-                    statusChipLed.Fill = BrushFrom("#9CA3AF");
-                    statusChipText.Foreground = BrushFrom("#4B5162");
-                    break;
-            }
-        }
-
-        private void SetNode(int index, NodeTone tone, string title, string sub, RailKind rail, bool dangerTitle)
-        {
-            SchematicColumn c = nodes[index];
-            c.Title.Text = title;
-            c.Title.Foreground = BrushFrom(dangerTitle ? "#B91C1C" : "#121418");
-            c.Sub.Text = sub;
-            c.Sub.Foreground = BrushFrom(dangerTitle ? "#B91C1C" : "#7A8194");
-
-            switch (tone)
-            {
-                case NodeTone.Ok:
-                    c.Halo.Background = BrushFrom("#DCFCE7");
-                    c.Halo.BorderBrush = BrushFrom("#86EFAC");
-                    c.Led.Fill = BrushFrom("#16A34A");
-                    break;
-                case NodeTone.Warn:
-                    c.Halo.Background = BrushFrom("#FEF3C7");
-                    c.Halo.BorderBrush = BrushFrom("#FCD34D");
-                    c.Led.Fill = BrushFrom("#D97706");
-                    break;
-                case NodeTone.Danger:
-                    c.Halo.Background = BrushFrom("#FEE2E2");
-                    c.Halo.BorderBrush = BrushFrom("#FCA5A5");
-                    c.Led.Fill = BrushFrom("#DC2626");
-                    break;
-                default:
-                    c.Halo.Background = BrushFrom("#F1F5F9");
-                    c.Halo.BorderBrush = BrushFrom("#CBD5E1");
-                    c.Led.Fill = BrushFrom("#9CA3AF");
-                    break;
-            }
-
-            if (c.RailHost == null)
-                return;
-            c.RailHost.Children.Clear();
-
-            if (rail == RailKind.Ok)
-            {
-                var track = new Border
-                {
-                    Height = 2,
-                    Background = BrushFrom("#22C55E"),
-                    CornerRadius = new CornerRadius(1),
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(0, 0, 2, 0)
-                };
-                var arrow = new Path
-                {
-                    Data = Geometry.Parse("M 0,0 L 4.5,4 L 0,8"),
-                    Stroke = BrushFrom("#16A34A"),
-                    StrokeThickness = 1.8,
-                    StrokeStartLineCap = PenLineCap.Round,
-                    StrokeEndLineCap = PenLineCap.Round,
-                    StrokeLineJoin = PenLineJoin.Round,
-                    HorizontalAlignment = HorizontalAlignment.Right,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                c.RailHost.Children.Add(track);
-                c.RailHost.Children.Add(arrow);
-            }
-            else if (rail == RailKind.Broken)
-            {
-                Line dash = CreateDashedRailLine(c.RailHost, "#DC2626");
-                var badge = new Border
-                {
-                    Width = 18,
-                    Height = 18,
-                    CornerRadius = new CornerRadius(9),
-                    Background = BrushFrom("#FEF2F2"),
-                    BorderBrush = BrushFrom("#DC2626"),
-                    BorderThickness = new Thickness(1.5),
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                badge.Child = new Path
-                {
-                    Data = Geometry.Parse("M 0,0 L 6,6 M 6,0 L 0,6"),
-                    Stroke = BrushFrom("#DC2626"),
-                    StrokeThickness = 1.6,
-                    StrokeStartLineCap = PenLineCap.Round,
-                    StrokeEndLineCap = PenLineCap.Round,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                c.RailHost.Children.Add(dash);
-                c.RailHost.Children.Add(badge);
-            }
-            else if (rail == RailKind.Warn)
-            {
-                c.RailHost.Children.Add(CreateDashedRailLine(c.RailHost, "#D97706"));
-            }
-            else
-            {
-                c.RailHost.Children.Add(CreateDashedRailLine(c.RailHost, "#CBD5E1"));
-            }
-        }
-
-        private static Line CreateDashedRailLine(Grid host, string hex)
-        {
-            var line = new Line
-            {
-                X1 = 0,
-                Y1 = 9,
-                Y2 = 9,
-                Stroke = BrushFrom(hex),
-                StrokeThickness = 1.8,
-                StrokeDashArray = new DoubleCollection { 2.5, 2.2 },
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            line.SetBinding(Line.X2Property, new System.Windows.Data.Binding("ActualWidth") { Source = host });
-            return line;
+            AutomationProperties.SetName(statusChipText, text);
+            string key = tone.ToString();
+            statusChipText.FontSize = text.Length <= 8 ? 44 : text.Length <= 16 ? 34 : 27;
+            statusChipLed.SetResourceReference(Shape.FillProperty, key + "DotBrush");
+            badge.Text = tone == NodeTone.Ok ? "✓" : tone == NodeTone.Warn ? "!" :
+                tone == NodeTone.Idle && currentActiveMode != null ? "↻" : "−";
         }
 
         private static ExitPolicy SafeLoadExitPolicy()

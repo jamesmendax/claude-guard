@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Automation;
 using System.Windows.Media;
 using System.Windows.Shapes;
 
@@ -65,14 +66,12 @@ namespace ClaudeGuardNative
             }
         }
 
+        private readonly StackPanel body;
+
         internal ExitPolicyPage()
         {
-            Margin = new Thickness(24, 20, 24, 18);
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Header
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 1: Form card
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: Live probe box
-            RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 3: Air
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 4: Dock
+            Margin = new Thickness(32, 24, 30, 18);
+            body = PageLayout.CreateBody(this);
 
             BuildHeader();
             BuildFormCard();
@@ -90,11 +89,11 @@ namespace ClaudeGuardNative
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var left = new StackPanel();
-            titleText.FontSize = 17.5;
-            titleText.FontWeight = FontWeights.SemiBold;
-            titleText.Foreground = BrushFrom("#121418");
-            subtitleText.FontSize = 12.5;
-            subtitleText.Foreground = BrushFrom("#7A8194");
+            titleText.FontSize = 28;
+            titleText.FontWeight = FontWeights.Bold;
+            titleText.Foreground = BrushFrom("#171A1A");
+            subtitleText.FontSize = 13.5;
+            subtitleText.Foreground = BrushFrom("#5E6363");
             subtitleText.Margin = new Thickness(0, 3, 0, 0);
             subtitleText.TextWrapping = TextWrapping.Wrap;
             left.Children.Add(titleText);
@@ -104,7 +103,7 @@ namespace ClaudeGuardNative
 
             enabledToggle.SetResourceReference(StyleProperty, "HardwareToggleStyle");
             enabledToggle.FontWeight = FontWeights.SemiBold;
-            enabledToggle.Foreground = BrushFrom("#121418");
+            enabledToggle.Foreground = BrushFrom("#171A1A");
             enabledToggle.VerticalAlignment = VerticalAlignment.Top;
             enabledToggle.Margin = new Thickness(12, 4, 0, 0);
             enabledToggle.Checked += delegate { UpdateEnableLabel(); };
@@ -112,8 +111,7 @@ namespace ClaudeGuardNative
             Grid.SetColumn(enabledToggle, 1);
             header.Children.Add(enabledToggle);
 
-            Grid.SetRow(header, 0);
-            Children.Add(header);
+            body.Children.Add(header);
         }
 
         private void BuildFormCard()
@@ -121,23 +119,29 @@ namespace ClaudeGuardNative
             var card = new Border
             {
                 Background = BrushFrom("#FFFFFF"),
-                BorderBrush = BrushFrom("#E2E4E9"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(16, 14, 16, 14),
+                BorderBrush = BrushFrom("#D8DCDB"),
+                BorderThickness = new Thickness(0, 1, 0, 1),
+                CornerRadius = new CornerRadius(0),
+                Padding = new Thickness(0, 15, 0, 15),
                 Margin = new Thickness(0, 0, 0, 14)
             };
+
+            AutomationProperties.SetLabeledBy(hostBox, hostLabel);
+            AutomationProperties.SetLabeledBy(countriesBox, countriesLabel);
+            AutomationProperties.SetLabeledBy(ipv4Box, ipv4Label);
+            AutomationProperties.SetLabeledBy(intervalBox, intervalPrefix);
+            AutomationProperties.SetLabeledBy(toleranceBox, tolerancePrefix);
 
             var mono = new FontFamily("Cascadia Mono, Consolas, Segoe UI");
             var stack = new StackPanel();
 
             hostBox.SetResourceReference(StyleProperty, "CleanTextBoxStyle");
             hostBox.FontFamily = mono;
-            stack.Children.Add(BuildFieldRow(hostLabel, hostBox, 11));
+            stack.Children.Add(BuildFieldRow(1, hostLabel, hostBox, 11));
 
             countriesBox.SetResourceReference(StyleProperty, "CleanTextBoxStyle");
             countriesBox.FontFamily = mono;
-            stack.Children.Add(BuildFieldRow(countriesLabel, countriesBox, 11));
+            stack.Children.Add(BuildFieldRow(2, countriesLabel, countriesBox, 11));
 
             // IPv4 row with live lock count badge overlaid neatly on the right
             var ipv4Wrap = new Grid();
@@ -165,15 +169,15 @@ namespace ClaudeGuardNative
                     UpdateIpv4CountBadge();
                 }
             };
-            ipv4CountBadge.FontSize = 11.5;
-            ipv4CountBadge.Foreground = BrushFrom("#7A8194");
+            ipv4CountBadge.FontSize = 12;
+            ipv4CountBadge.Foreground = BrushFrom("#5E6363");
             ipv4CountBadge.HorizontalAlignment = HorizontalAlignment.Right;
             ipv4CountBadge.VerticalAlignment = VerticalAlignment.Center;
             ipv4CountBadge.Margin = new Thickness(0, 0, 10, 0);
             ipv4CountBadge.IsHitTestVisible = false;
             ipv4Wrap.Children.Add(ipv4Box);
             ipv4Wrap.Children.Add(ipv4CountBadge);
-            stack.Children.Add(BuildFieldRow(ipv4Label, ipv4Wrap, 11));
+            stack.Children.Add(BuildFieldRow(3, ipv4Label, ipv4Wrap, 11));
 
             // Split timing & retry tolerance row
             var split = new Grid();
@@ -189,23 +193,35 @@ namespace ClaudeGuardNative
             Grid.SetColumn(rightCell, 2);
             split.Children.Add(rightCell);
 
-            stack.Children.Add(BuildFieldRow(timingLabel, split, 0));
+            split.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            split.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            split.SizeChanged += delegate
+            {
+                bool narrow = split.ActualWidth < 442;
+                Grid.SetColumnSpan(leftCell, narrow ? 3 : 1);
+                Grid.SetRow(rightCell, narrow ? 1 : 0);
+                Grid.SetColumn(rightCell, narrow ? 0 : 2);
+                Grid.SetColumnSpan(rightCell, narrow ? 3 : 1);
+                rightCell.Margin = narrow ? new Thickness(0, 6, 0, 0) : new Thickness(0);
+            };
+            stack.Children.Add(BuildFieldRow(4, timingLabel, split, 0));
 
             card.Child = stack;
-            Grid.SetRow(card, 1);
-            Children.Add(card);
+            body.Children.Add(card);
         }
 
-        private static Grid BuildFieldRow(TextBlock label, UIElement input, double bottomMargin)
+        private static Grid BuildFieldRow(int index, TextBlock label, UIElement input, double bottomMargin)
         {
-            var grid = new Grid { Margin = new Thickness(0, 0, 0, bottomMargin) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(154) });
+            var grid = new Grid { Margin = new Thickness(0, 0, 0, bottomMargin * 1.4) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(199) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            label.FontSize = 12.5;
-            label.Foreground = BrushFrom("#4B5162");
+            label.TextWrapping = TextWrapping.Wrap;
+            label.FontSize = 13.5;
+            label.Foreground = BrushFrom("#404545");
             label.VerticalAlignment = VerticalAlignment.Center;
-            label.Margin = new Thickness(0, 0, 10, 0);
+            label.Margin = new Thickness(33, 0, 10, 0);
+            grid.Children.Add(PageLayout.Number(index));
             Grid.SetColumn(label, 0);
             grid.Children.Add(label);
 
@@ -218,11 +234,11 @@ namespace ClaudeGuardNative
         {
             var border = new Border
             {
-                Height = 32,
+                MinHeight = 32,
                 Background = BrushFrom("#FFFFFF"),
-                BorderBrush = BrushFrom("#CFD3DC"),
+                BorderBrush = BrushFrom("#A6AAA9"),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(1),
                 Padding = new Thickness(9, 0, 9, 0)
             };
             var grid = new Grid();
@@ -231,7 +247,7 @@ namespace ClaudeGuardNative
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             prefix.FontSize = 12;
-            prefix.Foreground = BrushFrom("#4B5162");
+            prefix.Foreground = BrushFrom("#404545");
             prefix.VerticalAlignment = VerticalAlignment.Center;
             prefix.Margin = new Thickness(0, 0, 6, 0);
             Grid.SetColumn(prefix, 0);
@@ -239,16 +255,17 @@ namespace ClaudeGuardNative
 
             box.BorderThickness = new Thickness(0);
             box.Background = Brushes.Transparent;
-            box.FontSize = 12.5;
+            box.FontSize = 13.5;
             box.FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI");
             box.FontWeight = FontWeights.SemiBold;
-            box.Foreground = BrushFrom("#121418");
+            box.Foreground = BrushFrom("#171A1A");
             box.VerticalContentAlignment = VerticalAlignment.Center;
             Grid.SetColumn(box, 1);
             grid.Children.Add(box);
 
-            hint.FontSize = 11.5;
-            hint.Foreground = BrushFrom("#7A8194");
+            hint.TextWrapping = TextWrapping.Wrap;
+            hint.FontSize = 12;
+            hint.Foreground = BrushFrom("#5E6363");
             hint.HorizontalAlignment = HorizontalAlignment.Right;
             hint.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(hint, 2);
@@ -262,10 +279,10 @@ namespace ClaudeGuardNative
         {
             var box = new Border
             {
-                Background = BrushFrom("#F8F9FB"),
-                BorderBrush = BrushFrom("#E2E4E9"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
+                Background = BrushFrom("#F5F6F3"),
+                BorderBrush = BrushFrom("#D8DCDB"),
+                BorderThickness = new Thickness(0, 1, 0, 1),
+                CornerRadius = new CornerRadius(0),
                 Padding = new Thickness(14, 11, 14, 11)
             };
 
@@ -274,19 +291,20 @@ namespace ClaudeGuardNative
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            var head = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var head = new DockPanel { VerticalAlignment = VerticalAlignment.Center };
+            probeTitle.TextWrapping = TextWrapping.Wrap;
             probeLed.Width = 7;
             probeLed.Height = 7;
             probeLed.Margin = new Thickness(0, 0, 7, 0);
             probeLed.VerticalAlignment = VerticalAlignment.Center;
-            probeTitle.FontSize = 12.5;
+            probeTitle.FontSize = 13.5;
             probeTitle.FontWeight = FontWeights.SemiBold;
             probeTitle.VerticalAlignment = VerticalAlignment.Center;
             head.Children.Add(probeLed);
             head.Children.Add(probeTitle);
 
-            probeDetail.FontSize = 11.5;
-            probeDetail.Foreground = BrushFrom("#7A8194");
+            probeDetail.FontSize = 12;
+            probeDetail.Foreground = BrushFrom("#5E6363");
             probeDetail.Margin = new Thickness(0, 3, 12, 0);
             probeDetail.TextWrapping = TextWrapping.Wrap;
 
@@ -310,15 +328,14 @@ namespace ClaudeGuardNative
             grid.Children.Add(btns);
 
             box.Child = grid;
-            Grid.SetRow(box, 2);
-            Children.Add(box);
+            body.Children.Add(box);
         }
 
         private void BuildDock()
         {
             var dock = new Border
             {
-                BorderBrush = BrushFrom("#E2E4E9"),
+                BorderBrush = BrushFrom("#D8DCDB"),
                 BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(0, 12, 0, 0)
             };
@@ -365,7 +382,7 @@ namespace ClaudeGuardNative
             grid.Children.Add(right);
 
             dock.Child = grid;
-            Grid.SetRow(dock, 4);
+            Grid.SetRow(dock, 1);
             Children.Add(dock);
         }
 
@@ -399,6 +416,7 @@ namespace ClaudeGuardNative
 
         private void UpdateEnableLabel()
         {
+            AutomationProperties.SetName(enabledToggle, UiStrings.T("Exit verification", "公网出口核验"));
             enabledToggle.Content = enabledToggle.IsChecked == true
                 ? UiStrings.T("Enabled", "已启用")
                 : UiStrings.T("Disabled", "未启用");
@@ -421,11 +439,11 @@ namespace ClaudeGuardNative
                 SyncIpv4Display();
                 UpdateEnableLabel();
                 if (!read.Found)
-                    SetProbeBanner("#D97706", UiStrings.T("No saved exit policy", "未找到已保存的出口策略"),
+                    SetProbeBanner("#B9620E", UiStrings.T("No saved exit policy", "未找到已保存的出口策略"),
                         UiStrings.T("No policy was found for this Windows user. Defaults shown here have not been saved.",
                             "当前 Windows 用户没有可读取的已保存策略。这里展示的是未保存的默认值。"));
                 else if (!policy.Enabled)
-                    SetProbeBanner("#D97706", UiStrings.T("Saved exit verification is off", "已保存的出口核验已关闭"),
+                    SetProbeBanner("#B9620E", UiStrings.T("Saved exit verification is off", "已保存的出口核验已关闭"),
                         UiStrings.T("A saved policy exists, but new guarded launches require an enabled and verified exit.",
                             "已找到策略文件；启动新守卫会话仍需启用出口核验并通过验证。"));
                 else
@@ -433,7 +451,7 @@ namespace ClaudeGuardNative
             }
             catch (Exception error)
             {
-                SetProbeBanner("#DC2626", UiStrings.T("Failed to load policy", "加载策略失败"), error.Message);
+                SetProbeBanner("#E93821", UiStrings.T("Failed to load policy", "加载策略失败"), error.Message);
             }
         }
 
@@ -522,7 +540,7 @@ namespace ClaudeGuardNative
                 rawIpv4Input = String.Join(", ", clean.AllowedIpv4s);
                 SyncIpv4Display();
                 SetProbeBanner(
-                    "#16A34A",
+                    "#166149",
                     UiStrings.T("Policy saved", "出口策略已保存"),
                     UiStrings.T("Main guard status is being re-verified against your updated policy.", "正在按最新策略重新核验主窗口通道状态。"));
                 if (PolicySaved != null)
@@ -542,7 +560,7 @@ namespace ClaudeGuardNative
             try { draft = BuildDraftPolicy(); }
             catch (Exception error)
             {
-                SetProbeBanner("#DC2626", UiStrings.T("Invalid policy input", "策略参数格式有误"), error.Message);
+                SetProbeBanner("#E93821", UiStrings.T("Invalid policy input", "策略参数格式有误"), error.Message);
                 return;
             }
 
@@ -550,7 +568,7 @@ namespace ClaudeGuardNative
             testBtn.IsEnabled = false;
             saveBtn.IsEnabled = false;
             addIpBtn.IsEnabled = false;
-            SetProbeBanner("#D97706", UiStrings.T("Probing IPv4 TLS exit...", "正在通过 IPv4 TLS 直连探测出口..."), "https://" + draft.TargetHost + "/cdn-cgi/trace");
+            SetProbeBanner("#B9620E", UiStrings.T("Probing IPv4 TLS exit...", "正在通过 IPv4 TLS 直连探测出口..."), "https://" + draft.TargetHost + "/cdn-cgi/trace");
 
             Task.Factory.StartNew(delegate
             {
@@ -567,7 +585,7 @@ namespace ClaudeGuardNative
                     if (error != null)
                     {
                         lastProbe = null;
-                        SetProbeBanner("#DC2626", UiStrings.T("Probe failed", "出口探测失败"), error.Message);
+                        SetProbeBanner("#E93821", UiStrings.T("Probe failed", "出口探测失败"), error.Message);
                     }
                     else
                     {
@@ -584,14 +602,14 @@ namespace ClaudeGuardNative
             if (lastProbe == null)
             {
                 SetProbeBanner(
-                    "#9CA3AF",
+                    "#787F7E",
                     UiStrings.T("Ready for live IPv4 TLS probe", "就绪 · 点击「立即探测」实测当前出口"),
                     UiStrings.T("Read-only request directly over IPv4 TLS (no system proxy).", "直接经由 TUN 发起只读 IPv4 TLS 探测，不走系统代理，不发送账号信息。"));
                 return;
             }
             if (!lastProbe.Ok)
             {
-                SetProbeBanner("#DC2626", UiStrings.T("Probe failed", "出口探测失败"), lastProbe.Message);
+                SetProbeBanner("#E93821", UiStrings.T("Probe failed", "出口探测失败"), lastProbe.Message);
                 return;
             }
 
@@ -601,7 +619,7 @@ namespace ClaudeGuardNative
                 : (" (" + lastProbe.Country + (String.IsNullOrEmpty(lastProbe.Colo) ? ")" : " / " + lastProbe.Colo + ")"));
             string head = (lastProbe.PolicyAllowed ? UiStrings.T("Passed · ", "实测通过 · ") : UiStrings.T("Blocked · ", "策略拦截 · ")) + ipText + geo;
             string detail = UiStrings.T("TLS 1.2 verified · ", "TLS 1.2 证书校验通过 · ") + lastProbe.LatencyMs + " ms · " + lastProbe.Message;
-            SetProbeBanner(lastProbe.PolicyAllowed ? "#16A34A" : "#DC2626", head, detail);
+            SetProbeBanner(lastProbe.PolicyAllowed ? "#166149" : "#E93821", head, detail);
         }
 
         private void AddObservedIp()
@@ -627,7 +645,7 @@ namespace ClaudeGuardNative
         {
             probeLed.Fill = BrushFrom(dotHex);
             probeTitle.Text = title;
-            probeTitle.Foreground = dotHex == "#16A34A" ? BrushFrom("#15803D") : (dotHex == "#DC2626" ? BrushFrom("#B91C1C") : BrushFrom("#121418"));
+            probeTitle.Foreground = dotHex == "#166149" ? BrushFrom("#166149") : (dotHex == "#E93821" ? BrushFrom("#C92C1A") : BrushFrom("#171A1A"));
             probeDetail.Text = detail;
         }
 

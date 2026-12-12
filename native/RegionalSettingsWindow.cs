@@ -15,12 +15,53 @@ using System.Windows.Forms;
 
 namespace ClaudeGuardNative
 {
+    // Shared with the encrypted DNS dialog. Keep native Tab, mnemonic and focus behavior.
+    internal static class SwissDialog
+    {
+        internal static readonly Color Ink = Color.FromArgb(23, 26, 26);
+        internal static readonly Color Paper = Color.FromArgb(253, 253, 252);
+        internal static readonly Color Rule = Color.FromArgb(166, 170, 169);
+
+        internal static void Style(Form form, int height)
+        {
+            form.BackColor = Paper;
+            form.ForeColor = Ink;
+            form.Font = new Font("Segoe UI", 10F, FontStyle.Regular, GraphicsUnit.Point);
+            form.ClientSize = new Size(666, height);
+        }
+
+        internal static void StyleButton(Button button, bool primary)
+        {
+            button.AutoSize = true;
+            button.MinimumSize = new Size(0, 34);
+            button.Padding = new Padding(9, 2, 9, 2);
+            button.FlatStyle = FlatStyle.Flat;
+            button.UseVisualStyleBackColor = false;
+            button.FlatAppearance.BorderColor = primary ? Ink : Rule;
+            button.FlatAppearance.BorderSize = 1;
+            button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(51, 57, 57) : Color.FromArgb(236, 238, 234);
+            button.FlatAppearance.MouseDownBackColor = primary ? Color.Black : Color.FromArgb(219, 223, 221);
+            button.ForeColor = primary ? Color.White : Ink;
+            button.BackColor = primary ? Ink : Paper;
+        }
+
+        internal static Label Section(string text, Control parent)
+        {
+            return new Label
+            {
+                AutoSize = true, Text = text,
+                Font = new Font(parent.Font.FontFamily, 14F, FontStyle.Bold),
+                ForeColor = Ink, Margin = new Padding(3, 1, 3, 15)
+            };
+        }
+    }
+
     internal sealed class RegionalSettingsWindow : Form
     {
         private const uint GetDefaultInputLanguage = 0x0059;
         private readonly TextBox overview = new TextBox
         {
-            AccessibleName = "Current Windows regional settings",
+            AccessibleName = UiStrings.T("Current Windows regional settings", "当前 Windows 区域设置"),
             Dock = DockStyle.Fill,
             Multiline = true,
             ReadOnly = true,
@@ -28,15 +69,15 @@ namespace ClaudeGuardNative
         };
         private readonly ComboBox keyboards = new ComboBox
         {
-            AccessibleName = "Default input method",
+            AccessibleName = UiStrings.T("Default input method", "默认输入法"),
             Dock = DockStyle.Fill,
             DropDownStyle = ComboBoxStyle.DropDownList
         };
-        private readonly Button apply = MakeButton("&Apply default input");
-        private readonly Button refresh = MakeButton("&Refresh");
+        private readonly Button apply = MakeButton(UiStrings.T("&Apply default input", "应用默认输入法(&A)"));
+        private readonly Button refresh = MakeButton(UiStrings.T("&Refresh", "刷新(&R)"));
         private readonly Label message = new Label
         {
-            AccessibleName = "Regional settings status",
+            AccessibleName = UiStrings.T("Regional settings status", "区域设置状态"),
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft
         };
@@ -45,11 +86,11 @@ namespace ClaudeGuardNative
 
         public RegionalSettingsWindow()
         {
-            Text = "Windows regional settings";
-            Font = SystemFonts.MessageBoxFont;
+            Text = UiStrings.T("Windows regional settings", "Windows 区域设置");
+            SwissDialog.Style(this, 480);
+            SwissDialog.StyleButton(apply, true);
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(574, 350);
-            MinimumSize = SizeFromClientSize(new Size(520, 320));
+            MinimumSize = SizeFromClientSize(new Size(560, 390));
             StartPosition = FormStartPosition.CenterParent;
             ShowInTaskbar = false;
             MaximizeBox = false;
@@ -57,32 +98,38 @@ namespace ClaudeGuardNative
 
             var content = new TableLayoutPanel
             {
-                Padding = new Padding(16),
+                Padding = new Padding(24),
                 Dock = DockStyle.Fill,
                 ColumnCount = 2,
-                RowCount = 5
+                RowCount = 6
             };
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             content.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 62));
             content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            AddFullRow(content, overview, 0);
-            AddFullRow(content, new Label { AutoSize = true, Text = "Default input method", Margin = new Padding(3, 12, 0, 4) }, 1);
-            content.Controls.Add(keyboards, 0, 2);
-            content.Controls.Add(apply, 1, 2);
-            AddFullRow(content, message, 3);
+            AddFullRow(content, SwissDialog.Section(UiStrings.T("Region and language", "区域与语言"), this), 0);
+            overview.BackColor = Color.FromArgb(245, 246, 243);
+            overview.ForeColor = SwissDialog.Ink;
+            overview.BorderStyle = BorderStyle.FixedSingle;
+            keyboards.Margin = new Padding(3, 7, 10, 3);
+            AddFullRow(content, overview, 1);
+            AddFullRow(content, new Label { AutoSize = true, Text = UiStrings.T("Default input method", "默认输入法"), Margin = new Padding(3, 12, 0, 5) }, 2);
+            content.Controls.Add(keyboards, 0, 3);
+            content.Controls.Add(apply, 1, 3);
+            AddFullRow(content, message, 4);
 
             var links = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
             links.Controls.Add(refresh);
-            links.Controls.Add(MakeLink("Region and &language", delegate { OpenSettings("ms-settings:regionlanguage"); }));
-            links.Controls.Add(MakeLink("Date and &time", delegate { OpenSettings("ms-settings:dateandtime"); }));
+            links.Controls.Add(MakeLink(UiStrings.T("Region and &language", "区域和语言(&L)"), delegate { OpenSettings("ms-settings:regionlanguage"); }));
+            links.Controls.Add(MakeLink(UiStrings.T("Date and &time", "日期和时间(&T)"), delegate { OpenSettings("ms-settings:dateandtime"); }));
             string edge = FindEdge();
             if (edge != null)
-                links.Controls.Add(MakeLink("&Edge languages", delegate { OpenSettings(edge, "edge://settings/languages"); }));
-            AddFullRow(content, links, 4);
+                links.Controls.Add(MakeLink(UiStrings.T("&Edge languages", "Edge 语言(&E)"), delegate { OpenSettings(edge, "edge://settings/languages"); }));
+            AddFullRow(content, links, 5);
             Controls.Add(content);
 
             refresh.Click += async delegate { await UpdateSettings(null, false); };
@@ -117,7 +164,9 @@ namespace ClaudeGuardNative
 
         private static Button MakeButton(string caption)
         {
-            return new Button { Text = caption, AutoSize = true, MinimumSize = new Size(0, 29) };
+            var button = new Button { Text = caption };
+            SwissDialog.StyleButton(button, false);
+            return button;
         }
 
         private static Button MakeLink(string caption, EventHandler click)
@@ -137,7 +186,7 @@ namespace ClaudeGuardNative
             }
             catch (Win32Exception)
             {
-                message.Text = "Could not open the settings page.";
+                message.Text = UiStrings.T("Could not open the settings page.", "无法打开设置页面。");
             }
         }
 
@@ -156,7 +205,7 @@ namespace ClaudeGuardNative
                 return;
             busy = true;
             UpdateButtons();
-            message.Text = changeDefault ? "Saving and checking the default input method." : "Reading the current Windows settings.";
+            message.Text = changeDefault ? UiStrings.T("Saving and checking the default input method.", "正在保存并核对默认输入法。") : UiStrings.T("Reading the current Windows settings.", "正在读取当前 Windows 设置。");
             try
             {
                 RegionalSnapshot snapshot = await Task.Run(() => ReadSettings(requestedTip, changeDefault));
@@ -180,7 +229,7 @@ namespace ClaudeGuardNative
                     currentOverride = null;
                     overview.Clear();
                     keyboards.Items.Clear();
-                    message.Text = "Windows settings could not be verified. Use Refresh or open Windows Settings.";
+                    message.Text = UiStrings.T("Windows settings could not be verified. Use Refresh or open Windows Settings.", "无法核验 Windows 设置。请刷新，或打开 Windows 设置。");
                 }
             }
             finally
@@ -210,7 +259,7 @@ namespace ClaudeGuardNative
                     if (snapshot.Keyboards.Find(choice => String.Equals(choice.Tip, requestedTip,
                         StringComparison.OrdinalIgnoreCase)) == null)
                     {
-                        snapshot.Message = "That keyboard is no longer available. Select a current keyboard and try again.";
+                        snapshot.Message = UiStrings.T("That keyboard is no longer available. Select a current keyboard and try again.", "该键盘已不可用。请重新选择可用的键盘。");
                         return snapshot;
                     }
 
@@ -231,8 +280,8 @@ namespace ClaudeGuardNative
 
                     snapshot = ReadSnapshot(shell);
                     snapshot.Message = !writeFailed && String.Equals(snapshot.Override, requestedTip, StringComparison.OrdinalIgnoreCase)
-                        ? "Windows saved the default. If an open app still uses the prior keyboard, switch input there or reopen it."
-                        : "Windows did not confirm the requested default. The current settings are shown above.";
+                        ? UiStrings.T("Windows saved the default. If an open app still uses the prior keyboard, switch input there or reopen it.", "Windows 已保存默认输入法。如果已打开的应用仍使用原键盘，请在应用内切换输入法，或重新打开应用。")
+                        : UiStrings.T("Windows did not confirm the requested default. The current settings are shown above.", "Windows 未确认所选默认输入法。上方显示当前设置。");
                     return snapshot;
                 }
             }
@@ -281,19 +330,19 @@ namespace ClaudeGuardNative
                 StringComparison.OrdinalIgnoreCase));
             snapshot.Summary = String.Join(Environment.NewLine, new[]
             {
-                "Country or region (GeoID)   " + (region.Length == 0 ? "Unavailable" : region),
-                "Configured Windows display language   " + (startupRegion.WindowsDisplayLanguage.Length == 0 ? "Unavailable" : startupRegion.WindowsDisplayLanguage),
-                "Windows UI resource language (fallback possible)   " + (startupRegion.WindowsUiResourceLanguage.Length == 0 ? "Unavailable" : startupRegion.WindowsUiResourceLanguage),
-                "Windows country or region   " + (startupRegion.WindowsHomeLocation.Length == 0 ? "Unavailable" : startupRegion.WindowsHomeLocation),
-                "Regional format   " + (format == null ? "Unavailable" : format.DisplayName + "  (" + format.Name + ")"),
-                "Date and time pattern   " + (format == null ? "Unavailable" :
+                UiStrings.T("Country or region (GeoID)   ", "国家或地区 (GeoID)   ") + (region.Length == 0 ? UiStrings.T("Unavailable", "不可用") : region),
+                UiStrings.T("Configured Windows display language   ", "Windows 显示语言设置   ") + (startupRegion.WindowsDisplayLanguage.Length == 0 ? UiStrings.T("Unavailable", "不可用") : startupRegion.WindowsDisplayLanguage),
+                UiStrings.T("Windows UI resource language (fallback possible)   ", "Windows 界面资源语言（可能为回退语言）   ") + (startupRegion.WindowsUiResourceLanguage.Length == 0 ? UiStrings.T("Unavailable", "不可用") : startupRegion.WindowsUiResourceLanguage),
+                UiStrings.T("Windows country or region   ", "Windows 国家或地区   ") + (startupRegion.WindowsHomeLocation.Length == 0 ? UiStrings.T("Unavailable", "不可用") : startupRegion.WindowsHomeLocation),
+                UiStrings.T("Regional format   ", "区域格式   ") + (format == null ? UiStrings.T("Unavailable", "不可用") : format.DisplayName + "  (" + format.Name + ")"),
+                UiStrings.T("Date and time pattern   ", "日期和时间格式   ") + (format == null ? UiStrings.T("Unavailable", "不可用") :
                     format.DateTimeFormat.ShortDatePattern + "  " + format.DateTimeFormat.ShortTimePattern),
-                "Time zone   " + TimeZoneInfo.Local.DisplayName,
-                "Preferred languages   " + (languages.Count == 0 ? "Unavailable" : String.Join(", ", languages)),
-                "Default input override   " + (selected == null ? snapshot.Override : selected.Caption),
-                "Windows default keyboard language   " + ReadDefaultKeyboardLanguage()
+                UiStrings.T("Time zone   ", "时区   ") + TimeZoneInfo.Local.DisplayName,
+                UiStrings.T("Preferred languages   ", "首选语言   ") + (languages.Count == 0 ? UiStrings.T("Unavailable", "不可用") : String.Join(", ", languages)),
+                UiStrings.T("Default input override   ", "默认输入法覆盖   ") + (selected == null ? snapshot.Override : selected.Caption),
+                UiStrings.T("Windows default keyboard language   ", "Windows 默认键盘语言   ") + ReadDefaultKeyboardLanguage()
             });
-            snapshot.Message = "Change language order in Windows Settings. Applying an input choice keeps the existing languages and keyboards.";
+            snapshot.Message = UiStrings.T("Change language order in Windows Settings. Applying an input choice keeps the existing languages and keyboards.", "请在 Windows 设置中更改语言顺序。应用输入法选项会保留现有语言和键盘。");
             return snapshot;
         }
 

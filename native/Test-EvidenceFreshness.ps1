@@ -3,7 +3,7 @@
 param([string]$ConsoleExe)
 
 $ErrorActionPreference = 'Stop'
-if (-not $ConsoleExe) { $ConsoleExe = Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.1-x64.exe' }
+if (-not $ConsoleExe) { $ConsoleExe = Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.2-x64.exe' }
 if ($PSVersionTable.PSEdition -ne 'Desktop') {
     $windowsPowerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
     & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $PSCommandPath -ConsoleExe $ConsoleExe

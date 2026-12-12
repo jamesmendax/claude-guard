@@ -1,5 +1,7 @@
 # Claude Guard
 
+**Version 2.1.2** reorganizes the four native pages under one navigation bar. The overview separates Guard session status, exit connectivity and verification, VPN / TUN, system proxy and firewall. A reachable exit or launch-ready state does not imply active monitoring. The region and DNS dialogs keep the existing Windows approval flows.
+
 **Version 2.1.1** keeps workspace selection working after Claude Desktop replaces its bundled Claude Code. Guard still verifies the firewall blocks for each active interface and for IPv6.
 
 **Version 2.1.0** lets you open several guarded Claude Code terminals while using Claude Desktop. Start another CLI from the Overview or tray. Use New chat inside Desktop to open another conversation. With Studio 0.8.1, Guard runs each Claude conversation in its own Windows job. A live test verified four Studio conversations running concurrently and closing independently.
@@ -30,10 +32,6 @@ If Windows denies a stop request while a guarded process is exiting, Guard waits
 
 > **Important scope note**: Claude Guard is a local Windows routing, firewall, and settings hygiene tool. It does **not** change Anthropic's [Supported Regions policy](https://www.anthropic.com/legal/supported-regions) and does **not** guarantee against account restrictions. Read [Known Limitations](native/LIMITATIONS.md) before use.
 
-<p align="center">
-  <img src="docs/preview-overview.png" alt="Claude Guard Native 2.0.0 WPF Interface" width="760" />
-</p>
-
 ## Major Release: Native Guard 2.0.0
 
 - **Redesigned Native WPF Desktop UI (~313 KB, Zero External SDK)**: Built directly with Windows inbox `.NET Framework` WPF (`PresentationFramework.dll` + `WindowChrome`), featuring a custom frameless rounded window, a slim 4-tab navigation rail (**Overview / Exit Policy / Desktop Hygiene / System**), a live **4-node Conduit Schematic** that pinpoints exact route or proxy breaks, modular XAML styling (`native/ui/Theme.xaml`), and a custom multi-resolution **Aperture Gate** `.ico` + 3-state system tray LED (Ready / Warning / Blocked).
@@ -43,9 +41,9 @@ If Windows denies a stop request while a guarded process is exiting, Guard waits
 - **Granular Proxy / WPAD Diagnostics**: Distinguishes process proxy environment variables, Windows manual proxy, PAC scripts, Windows WPAD (`Automatically detect settings`), and WinHTTP proxy, with an inline repair prompt and one-click link to Windows Proxy Settings.
 - **Bilingual UI (English / 简体中文) & Full Console Companion**: Live segmented `中 | EN` language switcher, Windows region/input tool (`--region`), session time-zone rollback, encrypted DNS (DoH) controls, SHA-256 package verification (`--verify-package`), and masked diagnostic report export.
 
-👉 **[Native Guard 2.1.1 documentation, CLI reference, build & verification steps](native/README.md)** · **[Known limitations](native/LIMITATIONS.md)** · **[Releases](https://github.com/jamesmendax/claude-guard/releases)**
+👉 **[Native Guard 2.1.2 documentation, CLI reference, build & verification steps](native/README.md)** · **[Known limitations](native/LIMITATIONS.md)** · **[Releases](https://github.com/jamesmendax/claude-guard/releases)**
 
-Native Guard 2.1.1 records where exit verification failed and whether Windows confirmed the guarded processes exited. Guarded startup checks the Windows system time zone against the verified exit. The current mapping covers JP, SG, KR, TW, HK, GB, DE and FR when their Windows time zones are installed.
+Native Guard 2.1.2 records where exit verification failed and whether Windows confirmed the guarded processes exited. Guarded startup checks the Windows system time zone against the verified exit. The current mapping covers JP, SG, KR, TW, HK, GB, DE and FR when their Windows time zones are installed.
 
 ### Quick build and offline verification (Windows x64)
 
@@ -73,12 +71,12 @@ For read-only live host diagnostics and the manual live-acceptance checklist:
 
 The directories `package/`, `release/`, `runtime/`, `tests/`, and `tools/` preserve the original public source components and test fixtures for the earlier **Claude Guard 1.0.4** Bettbox/WFP/AppContainer architecture.
 
-- Because the complete 1.0.4 installer depended on eight inherited scripts from `gruskry/claude-vpn-guard` (whose pinned revision lacks a published redistribution license), those omitted scripts and the full 1.0.4 installer remain private. Building the full 1.0.4 installer from this public checkout is **not** supported; use **Native Guard 2.1.1** in [`native/`](native/) for a complete, self-contained public build.
+- Because the complete 1.0.4 installer depended on eight inherited scripts from `gruskry/claude-vpn-guard` (whose pinned revision lacks a published redistribution license), those omitted scripts and the full 1.0.4 installer remain private. Building the full 1.0.4 installer from this public checkout is **not** supported; use **Native Guard 2.1.2** in [`native/`](native/) for a complete, self-contained public build.
 - See [Third-party notices](NOTICE.md), [1.0.4 checksums](checksums/ClaudeGuardSetup-1.0.4-SHA256.txt), and [legacy test instructions](tests/README.md).
 
 ## Repository layout
 
-- `native/` — **Active mainline**: complete source (`ui/`, `assets/`, `ExitProbe.cs`, `NetworkMonitor.cs`, `DesktopHygiene.cs`), offline tests covering the firewall, routing and Desktop Code worker inventory, live verification helper, Inno Setup script, and limitations doc for **Native Guard 2.1.1**.
+- `native/` — **Active mainline**: complete source (`ui/`, `assets/`, `ExitProbe.cs`, `NetworkMonitor.cs`, `DesktopHygiene.cs`), offline tests covering the firewall, routing and Desktop Code worker inventory, live verification helper, Inno Setup script, and limitations doc for **Native Guard 2.1.2**.
 - `.github/workflows/native-guard-ci.yml` — Automated Windows CI building and testing Native Guard under both Windows PowerShell 5.1 and PowerShell 7.
 - `package/`, `release/`, `runtime/`, `tests/`, `tools/` — Historical 1.0.4 Bettbox/WFP public source snapshot and fixtures.
 

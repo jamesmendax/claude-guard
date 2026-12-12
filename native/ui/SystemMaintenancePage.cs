@@ -1,6 +1,7 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Automation;
 using System.Windows.Media;
 
 namespace ClaudeGuardNative
@@ -77,7 +78,7 @@ namespace ClaudeGuardNative
 
         internal SystemMaintenancePage()
         {
-            Margin = new Thickness(24, 20, 24, 18);
+            Margin = new Thickness(35, 27, 36, 18);
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Header
             RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 1: Spec Card
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: Dock
@@ -93,11 +94,12 @@ namespace ClaudeGuardNative
         private void BuildHeader()
         {
             var stack = new StackPanel { Margin = new Thickness(0, 0, 0, 14) };
-            titleText.FontSize = 17.5;
-            titleText.FontWeight = FontWeights.SemiBold;
-            titleText.Foreground = BrushFrom("#121418");
-            subtitleText.FontSize = 12.5;
-            subtitleText.Foreground = BrushFrom("#7A8194");
+            titleText.FontSize = 28;
+            titleText.FontWeight = FontWeights.Bold;
+            titleText.Foreground = BrushFrom("#171A1A");
+            subtitleText.TextWrapping = TextWrapping.Wrap;
+            subtitleText.FontSize = 13.5;
+            subtitleText.Foreground = BrushFrom("#5E6363");
             subtitleText.Margin = new Thickness(0, 3, 0, 0);
             stack.Children.Add(titleText);
             stack.Children.Add(subtitleText);
@@ -110,9 +112,9 @@ namespace ClaudeGuardNative
             var card = new Border
             {
                 Background = BrushFrom("#FFFFFF"),
-                BorderBrush = BrushFrom("#E2E4E9"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
+                BorderBrush = BrushFrom("#D8DCDB"),
+                BorderThickness = new Thickness(0, 1, 0, 1),
+                CornerRadius = new CornerRadius(0),
                 VerticalAlignment = VerticalAlignment.Top
             };
 
@@ -127,12 +129,12 @@ namespace ClaudeGuardNative
             fwRemoveBtn.Click += delegate { if (RemoveFirewallRulesRequested != null) RemoveFirewallRulesRequested(); };
             fwBtns.Children.Add(fwRefreshBtn);
             fwBtns.Children.Add(fwRemoveBtn);
-            stack.Children.Add(BuildActionRow(fwTitle, fwSub, fwBtns, false));
+            stack.Children.Add(BuildActionRow(1, fwTitle, fwSub, fwBtns, false));
 
             // Row 2: Guarded Desktop shortcut
             shortcutBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
             shortcutBtn.Click += delegate { if (CreateShortcutRequested != null) CreateShortcutRequested(); };
-            stack.Children.Add(BuildActionRow(shortcutTitle, shortcutSub, shortcutBtn, false));
+            stack.Children.Add(BuildActionRow(2, shortcutTitle, shortcutSub, shortcutBtn, false));
 
             // Row 3: Scheduled refresh task
             var taskBtns = new StackPanel { Orientation = Orientation.Horizontal };
@@ -143,12 +145,13 @@ namespace ClaudeGuardNative
             taskDisableBtn.Click += delegate { if (DisableRefreshTaskRequested != null) DisableRefreshTaskRequested(); };
             taskBtns.Children.Add(taskInstallBtn);
             taskBtns.Children.Add(taskDisableBtn);
-            stack.Children.Add(BuildActionRow(taskTitle, taskSub, taskBtns, false));
+            stack.Children.Add(BuildActionRow(3, taskTitle, taskSub, taskBtns, false));
 
             // Row 4: Session timezone + Region + Encrypted DNS
-            var netControls = new StackPanel { Orientation = Orientation.Horizontal };
+            var netControls = new WrapPanel { Orientation = Orientation.Horizontal, MaxWidth = 396 };
             zoneCombo.SetResourceReference(StyleProperty, "CleanComboBoxStyle");
-            zoneCombo.Width = 152;
+            AutomationProperties.SetLabeledBy(zoneCombo, netTitle);
+            zoneCombo.Width = 172;
             zoneCombo.Margin = new Thickness(0, 0, 8, 0);
             zoneCombo.SelectionChanged += delegate
             {
@@ -167,10 +170,10 @@ namespace ClaudeGuardNative
             netControls.Children.Add(zoneCombo);
             netControls.Children.Add(regionBtn);
             netControls.Children.Add(dnsBtn);
-            stack.Children.Add(BuildActionRow(netTitle, netSub, netControls, false));
+            stack.Children.Add(BuildActionRow(4, netTitle, netSub, netControls, false));
 
             // Row 5: Diagnostics & Package verification
-            var diagBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            var diagBtns = new WrapPanel { Orientation = Orientation.Horizontal, MaxWidth = 396 };
             verifyPkgBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
             verifyPkgBtn.Margin = new Thickness(0, 0, 8, 0);
             verifyPkgBtn.Click += delegate { if (VerifyPackageRequested != null) VerifyPackageRequested(); };
@@ -182,7 +185,7 @@ namespace ClaudeGuardNative
             diagBtns.Children.Add(verifyPkgBtn);
             diagBtns.Children.Add(openLogsBtn);
             diagBtns.Children.Add(exportDiagBtn);
-            stack.Children.Add(BuildActionRow(diagTitle, diagSub, diagBtns, true));
+            stack.Children.Add(BuildActionRow(5, diagTitle, diagSub, diagBtns, true));
 
             card.Child = stack;
 
@@ -196,26 +199,28 @@ namespace ClaudeGuardNative
             Children.Add(scroller);
         }
 
-        private static Border BuildActionRow(TextBlock title, TextBlock sub, UIElement rightActions, bool isLast)
+        private static Border BuildActionRow(int index, TextBlock title, TextBlock sub, UIElement rightActions, bool isLast)
         {
             var border = new Border
             {
-                Padding = new Thickness(16, 10, 16, 10),
-                BorderBrush = BrushFrom("#EFF1F4"),
+                Padding = new Thickness(0, 14, 0, 14),
+                BorderBrush = BrushFrom("#D8DCDB"),
                 BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1)
             };
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
-            title.FontSize = 12.5;
-            title.FontWeight = FontWeights.Medium;
-            title.Foreground = BrushFrom("#121418");
-            sub.FontSize = 11.5;
-            sub.Foreground = BrushFrom("#7A8194");
+            grid.Children.Add(PageLayout.Number(index));
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(33, 0, 14, 0) };
+            title.FontSize = 14.5;
+            title.TextWrapping = TextWrapping.Wrap;
+            title.FontWeight = FontWeights.SemiBold;
+            title.Foreground = BrushFrom("#171A1A");
+            sub.FontSize = 12;
+            sub.Foreground = BrushFrom("#5E6363");
             sub.Margin = new Thickness(0, 2, 0, 0);
-            sub.TextTrimming = TextTrimming.CharacterEllipsis;
+            title.TextWrapping = sub.TextWrapping = TextWrapping.Wrap;
             left.Children.Add(title);
             left.Children.Add(sub);
             Grid.SetColumn(left, 0);
@@ -233,7 +238,7 @@ namespace ClaudeGuardNative
         {
             var dock = new Border
             {
-                BorderBrush = BrushFrom("#E2E4E9"),
+                BorderBrush = BrushFrom("#D8DCDB"),
                 BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(0, 12, 0, 0)
             };
@@ -241,8 +246,9 @@ namespace ClaudeGuardNative
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            footerMeta.FontSize = 11.5;
-            footerMeta.Foreground = BrushFrom("#7A8194");
+            footerMeta.TextWrapping = TextWrapping.Wrap;
+            footerMeta.FontSize = 12;
+            footerMeta.Foreground = BrushFrom("#5E6363");
             footerMeta.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(footerMeta, 0);
             grid.Children.Add(footerMeta);

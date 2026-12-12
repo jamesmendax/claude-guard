@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Automation;
 using System.Windows.Media;
 
 namespace ClaudeGuardNative
@@ -39,14 +40,12 @@ namespace ClaudeGuardNative
 
         internal event Action HygieneChanged;
 
+        private readonly StackPanel body;
+
         internal DesktopHygienePage()
         {
-            Margin = new Thickness(24, 20, 24, 18);
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Header
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 1: Spec card
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: OAuth tip
-            RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 3: Air
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 4: Dock
+            Margin = new Thickness(32, 24, 30, 18);
+            body = PageLayout.CreateBody(this);
 
             BuildHeader();
             BuildSpecCard();
@@ -64,11 +63,11 @@ namespace ClaudeGuardNative
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var left = new StackPanel();
-            titleText.FontSize = 17.5;
-            titleText.FontWeight = FontWeights.SemiBold;
-            titleText.Foreground = BrushFrom("#121418");
-            subtitleText.FontSize = 12.5;
-            subtitleText.Foreground = BrushFrom("#7A8194");
+            titleText.FontSize = 28;
+            titleText.FontWeight = FontWeights.Bold;
+            titleText.Foreground = BrushFrom("#171A1A");
+            subtitleText.FontSize = 13.5;
+            subtitleText.Foreground = BrushFrom("#5E6363");
             subtitleText.Margin = new Thickness(0, 3, 0, 0);
             subtitleText.TextWrapping = TextWrapping.Wrap;
             left.Children.Add(titleText);
@@ -86,15 +85,14 @@ namespace ClaudeGuardNative
                 VerticalAlignment = VerticalAlignment.Top,
                 Margin = new Thickness(12, 2, 0, 0)
             };
-            mcpBadgeText.FontSize = 11.5;
+            mcpBadgeText.FontSize = 12;
             mcpBadgeText.FontWeight = FontWeights.SemiBold;
-            mcpBadgeText.Foreground = BrushFrom("#15803D");
+            mcpBadgeText.Foreground = BrushFrom("#166149");
             badge.Child = mcpBadgeText;
             Grid.SetColumn(badge, 1);
             header.Children.Add(badge);
 
-            Grid.SetRow(header, 0);
-            Children.Add(header);
+            body.Children.Add(header);
         }
 
         private void BuildSpecCard()
@@ -102,44 +100,47 @@ namespace ClaudeGuardNative
             var card = new Border
             {
                 Background = BrushFrom("#FFFFFF"),
-                BorderBrush = BrushFrom("#E2E4E9"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
+                BorderBrush = BrushFrom("#D8DCDB"),
+                BorderThickness = new Thickness(0, 1, 0, 1),
+                CornerRadius = new CornerRadius(0),
                 Margin = new Thickness(0, 0, 0, 14)
             };
 
             var stack = new StackPanel();
 
             // Row 1: Data directories
-            var r1Val = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
-            valDataDirMain.FontSize = 12.5;
+            var r1Val = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            valDataDirMain.TextWrapping = valDataDirSub.TextWrapping = TextWrapping.Wrap;
+            valMcp.TextWrapping = valStartup.TextWrapping = TextWrapping.Wrap;
+            valDataDirMain.FontSize = 13.5;
             valDataDirMain.FontWeight = FontWeights.Medium;
-            valDataDirMain.Foreground = BrushFrom("#121418");
+            valDataDirMain.Foreground = BrushFrom("#171A1A");
             valDataDirSub.FontSize = 12;
-            valDataDirSub.Foreground = BrushFrom("#7A8194");
+            valDataDirSub.Foreground = BrushFrom("#5E6363");
             valDataDirSub.Margin = new Thickness(7, 0, 0, 0);
             r1Val.Children.Add(valDataDirMain);
             r1Val.Children.Add(valDataDirSub);
-            stack.Children.Add(WrapRow(keyDataDir, r1Val, false));
+            stack.Children.Add(WrapRow(1, keyDataDir, r1Val, false));
 
             // Row 2: MCP config
-            valMcp.FontSize = 12.5;
+            valMcp.FontSize = 13.5;
             valMcp.FontWeight = FontWeights.Medium;
             valMcp.HorizontalAlignment = HorizontalAlignment.Right;
             valMcp.VerticalAlignment = VerticalAlignment.Center;
-            stack.Children.Add(WrapRow(keyMcp, valMcp, false));
+            stack.Children.Add(WrapRow(2, keyMcp, valMcp, false));
 
             // Row 3: Startup check
-            valStartup.FontSize = 12.5;
+            valStartup.FontSize = 13.5;
             valStartup.FontWeight = FontWeights.Medium;
             valStartup.HorizontalAlignment = HorizontalAlignment.Right;
             valStartup.VerticalAlignment = VerticalAlignment.Center;
-            stack.Children.Add(WrapRow(keyStartup, valStartup, false));
+            stack.Children.Add(WrapRow(3, keyStartup, valStartup, false));
 
             // Row 4: Restorable backup picker + Restore button
-            var backupRight = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            var backupRight = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
             backupCombo.SetResourceReference(StyleProperty, "CleanComboBoxStyle");
-            backupCombo.Width = 220;
+            AutomationProperties.SetLabeledBy(backupCombo, keyBackup);
+            backupCombo.Width = 264;
             backupCombo.FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI");
             backupCombo.Margin = new Thickness(0, 0, 8, 0);
 
@@ -148,29 +149,31 @@ namespace ClaudeGuardNative
 
             backupRight.Children.Add(backupCombo);
             backupRight.Children.Add(restoreBtn);
-            stack.Children.Add(WrapRow(keyBackup, backupRight, true));
+            stack.Children.Add(WrapRow(4, keyBackup, backupRight, true));
 
             card.Child = stack;
-            Grid.SetRow(card, 1);
-            Children.Add(card);
+            body.Children.Add(card);
         }
 
-        private static Border WrapRow(TextBlock keyBlock, UIElement rightElement, bool isLast)
+        private static Border WrapRow(int index, TextBlock keyBlock, UIElement rightElement, bool isLast)
         {
             var border = new Border
             {
-                Padding = new Thickness(16, 10, 16, 10),
-                BorderBrush = BrushFrom("#EFF1F4"),
+                Padding = new Thickness(0, 14, 0, 14),
+                BorderBrush = BrushFrom("#D8DCDB"),
                 BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1)
             };
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            keyBlock.FontSize = 12.5;
-            keyBlock.Foreground = BrushFrom("#4B5162");
+            keyBlock.FontSize = 13.5;
+            keyBlock.Foreground = BrushFrom("#404545");
             keyBlock.VerticalAlignment = VerticalAlignment.Center;
-            keyBlock.Margin = new Thickness(0, 0, 14, 0);
+            keyBlock.Margin = new Thickness(33, 0, 14, 0);
+            keyBlock.TextWrapping = TextWrapping.Wrap;
+            keyBlock.MaxWidth = 180;
+            grid.Children.Add(PageLayout.Number(index));
             Grid.SetColumn(keyBlock, 0);
             grid.Children.Add(keyBlock);
 
@@ -185,18 +188,18 @@ namespace ClaudeGuardNative
         {
             var box = new Border
             {
-                Background = BrushFrom("#F8F9FB"),
-                BorderBrush = BrushFrom("#E2E4E9"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
+                Background = BrushFrom("#F5F6F3"),
+                BorderBrush = BrushFrom("#D8DCDB"),
+                BorderThickness = new Thickness(0, 1, 0, 1),
+                CornerRadius = new CornerRadius(0),
                 Padding = new Thickness(14, 11, 14, 11)
             };
             var stack = new StackPanel();
             oauthTipTitle.FontSize = 12;
             oauthTipTitle.FontWeight = FontWeights.SemiBold;
-            oauthTipTitle.Foreground = BrushFrom("#121418");
+            oauthTipTitle.Foreground = BrushFrom("#171A1A");
             oauthTipBody.FontSize = 12;
-            oauthTipBody.Foreground = BrushFrom("#4B5162");
+            oauthTipBody.Foreground = BrushFrom("#404545");
             oauthTipBody.TextWrapping = TextWrapping.Wrap;
             oauthTipBody.LineHeight = 18;
             oauthTipBody.Margin = new Thickness(0, 3, 0, 0);
@@ -204,25 +207,24 @@ namespace ClaudeGuardNative
             stack.Children.Add(oauthTipBody);
             box.Child = stack;
 
-            Grid.SetRow(box, 2);
-            Children.Add(box);
+            body.Children.Add(box);
         }
 
         private void BuildDock()
         {
             var dock = new Border
             {
-                BorderBrush = BrushFrom("#E2E4E9"),
+                BorderBrush = BrushFrom("#D8DCDB"),
                 BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(0, 12, 0, 0)
             };
 
             var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var left = new StackPanel { Orientation = Orientation.Horizontal };
+            var left = new WrapPanel { Orientation = Orientation.Horizontal };
             refreshBtn.SetResourceReference(StyleProperty, "SecondaryButtonStyle");
             refreshBtn.Margin = new Thickness(0, 0, 8, 0);
             refreshBtn.Click += delegate { RefreshScan(); };
@@ -246,7 +248,7 @@ namespace ClaudeGuardNative
             grid.Children.Add(quarantineBtn);
 
             dock.Child = grid;
-            Grid.SetRow(dock, 4);
+            Grid.SetRow(dock, 1);
             Children.Add(dock);
         }
 
@@ -288,7 +290,7 @@ namespace ClaudeGuardNative
             {
                 currentReport = null;
                 valDataDirMain.Text = error.Message;
-                valDataDirMain.Foreground = BrushFrom("#B91C1C");
+                valDataDirMain.Foreground = BrushFrom("#C92C1A");
                 valDataDirSub.Text = "";
                 quarantineBtn.IsEnabled = false;
                 restoreBtn.IsEnabled = false;
@@ -319,31 +321,31 @@ namespace ClaudeGuardNative
             if (existingDirs == 0)
             {
                 valDataDirMain.Text = UiStrings.T("Not detected", "未检测到安装目录");
-                valDataDirMain.Foreground = BrushFrom("#7A8194");
+                valDataDirMain.Foreground = BrushFrom("#5E6363");
                 valDataDirSub.Text = UiStrings.T("(Classic & Store MSIX checked)", "(已扫描 Classic 与 Store MSIX)");
             }
             else if (cleanableCount == 0)
             {
                 valDataDirMain.Text = UiStrings.T("Clean (0 items)", "已洁净（0 项残留）");
-                valDataDirMain.Foreground = BrushFrom("#15803D");
+                valDataDirMain.Foreground = BrushFrom("#166149");
                 valDataDirSub.Text = "(" + dirKinds + ")";
             }
             else
             {
                 valDataDirMain.Text = UiStrings.T(cleanableCount + " cleanable items", cleanableCount + " 项可清理");
-                valDataDirMain.Foreground = BrushFrom("#121418");
+                valDataDirMain.Foreground = BrushFrom("#171A1A");
                 valDataDirSub.Text = "(" + DesktopHygiene.FormatBytes(currentReport.TotalCleanableBytes) + " · " + dirKinds + ")";
             }
 
             if (anyMcp)
             {
                 valMcp.Text = UiStrings.T("Detected · strictly preserved", "已检测到 · 强制保留不移动");
-                valMcp.Foreground = BrushFrom("#15803D");
+                valMcp.Foreground = BrushFrom("#166149");
             }
             else
             {
                 valMcp.Text = UiStrings.T("Not present (always protected if created)", "未检测到（始终强制跳过保护）");
-                valMcp.Foreground = BrushFrom("#7A8194");
+                valMcp.Foreground = BrushFrom("#5E6363");
             }
 
             if (currentReport.HasAutoStartEnabled)
@@ -354,7 +356,7 @@ namespace ClaudeGuardNative
             else
             {
                 valStartup.Text = UiStrings.T("Disabled (won't race ahead of TUN)", "未启用（不会在 Bettbox 前抢跑）");
-                valStartup.Foreground = BrushFrom("#15803D");
+                valStartup.Foreground = BrushFrom("#166149");
             }
 
             backupCombo.Items.Clear();
