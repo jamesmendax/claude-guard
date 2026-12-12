@@ -821,7 +821,7 @@ namespace ClaudeGuardNative
                 else if (!routeOk && (String.IsNullOrWhiteSpace(r.Route) ||
                     r.Route == "Not checked" || r.Route == "Unverified" || r.Route == "Unavailable"))
                 {
-                    headline.Text = UiStrings.T("VPN / TUN route could not be verified", "VPN / TUN 路由未能核验");
+                    headline.Text = UiStrings.T("Launch blocked - VPN / TUN route could not be verified", "已阻止启动：VPN / TUN 路由未能核验");
                     subtitle.Text = UiStrings.T("Review the check details before trying again.",
                         "请查看本次核验详情，再重新检查。");
                     SetChip(NodeTone.Warn, UiStrings.T("Unverified", "未核验"));
