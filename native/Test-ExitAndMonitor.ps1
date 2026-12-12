@@ -891,8 +891,7 @@ try {
     $identityFailure = $makeResult.Invoke($null, [object[]]@('Windows could not verify the path of a running Claude process.'))
     $identityFailure.ProcessIdentityFailure = $true
     $identityFailure.ShutdownStatus = 'Unconfirmed'
-    $nodes = $pageType.GetField('nodes', $instanceNonPublic).GetValue($overview)
-    $routeLabel = $nodes[2].GetType().GetField('Sub', $instanceNonPublic).GetValue($nodes[2])
+    $routeLabel = $pageType.GetField('valAdapterMain', $instanceNonPublic).GetValue($overview)
     $null = $update.Invoke($overview, [object[]]@($identityFailure, $null, $null, $true, $null, $null, $false))
     Assert-Case ($headline.Text -ceq 'Claude process identity could not be verified' -and
         $subtitle.Text -like '*whether every Claude process stopped*' -and $routeLabel.Text -ceq 'Unchecked' -and
