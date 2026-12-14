@@ -63,13 +63,8 @@ namespace ClaudeGuardNative
             string resource = ReadUiResourceLanguage();
             string uiOverride;
             bool overrideRead = ReadUiOverride(out uiOverride);
-            string configured = ResolveConfiguredDisplay(resource, overrideRead, uiOverride, HasPendingUiChange(),
-                GetProfileLanguages(), GetInstalledMuiLanguages(), GetMuiCompatibility);
-            WindowsStartupRegionResult result = Evaluate(configured, ReadHomeLocation());
-            result.WindowsUiResourceLanguage = resource;
-            result.EnglishMessage += " Active Windows UI resource (may be a fallback): " + (resource.Length == 0 ? "unavailable" : resource) + ".";
-            result.ChineseMessage += "Windows 界面资源语言（可能是回退）：" + (resource.Length == 0 ? "无法核验" : resource) + "。";
-            return result;
+            return EvaluateConfiguration(resource, overrideRead, uiOverride, HasPendingUiChange(),
+                GetProfileLanguages(), GetInstalledMuiLanguages(), GetMuiCompatibility, ReadHomeLocation());
         }
 
         private static bool ReadUiOverride(out string configured)
@@ -268,6 +263,53 @@ namespace ClaudeGuardNative
         {
             return tag.Equals("zh-CN", StringComparison.OrdinalIgnoreCase) ||
                    tag.Equals("zh-Hans-CN", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsSingaporeSimplifiedChinese(string tag)
+        {
+            return SameTag(tag, "zh-SG") || SameTag(tag, "zh-Hans-SG");
+        }
+
+        private static bool IsMainlandChinesePreference(string tag)
+        {
+            string[] parts = tag.Split('-');
+            return parts.Length > 1 && SameTag(parts[0], "zh") && parts.Skip(1).Any(part => SameTag(part, "CN"));
+        }
+
+        public static WindowsStartupRegionResult EvaluateConfiguration(string resource, bool overrideRead, string uiOverride,
+            bool pending, string[] preferences, string[] installed, Func<string, string[]> compatible, string homeLocation)
+        {
+            string configured = ResolveConfiguredDisplay(resource, overrideRead, uiOverride, pending,
+                preferences, installed, compatible);
+            WindowsStartupRegionResult result = Evaluate(configured, homeLocation);
+
+            // Windows may use the mainland Chinese UI resource alongside a user's Singapore
+            // language preference. Preserve the actual override in the result; only this
+            // checked combination receives the compatibility exception.
+            if (IsMainlandSimplifiedChinese(configured) && SameTag(configured, uiOverride) && SameTag(resource, "zh-CN") &&
+                preferences != null && preferences.Length > 0 && preferences.Length <= 128 &&
+                preferences.All(IsKnownLanguageTag) && !preferences.Any(IsMainlandChinesePreference) &&
+                Evaluate("en-US", homeLocation).Status == "Allowed")
+            {
+                string singapore = preferences.FirstOrDefault(IsSingaporeSimplifiedChinese);
+                if (singapore != null && SameTag(singapore, ResolveConfiguredDisplay(resource, overrideRead, singapore,
+                    pending, preferences, installed, compatible)))
+                {
+                    result.Status = "Allowed";
+                    result.EnglishMessage = "Windows display language override is " + configured + ". " +
+                        "The language list contains Simplified Chinese (Singapore), which is compatible with the active UI resource. " +
+                        "Applications may still read the " + configured + " override. Windows region is " + result.WindowsHomeLocation + ".";
+                    result.ChineseMessage = "Windows 显示语言覆盖为 " + configured + "。语言列表包含与当前界面资源兼容的新加坡简体中文。" +
+                        "应用仍可能读取到 " + configured + "。Windows 默认地区为 " + result.WindowsHomeLocation + "。";
+                }
+            }
+
+            result.WindowsUiResourceLanguage = resource ?? "";
+            result.EnglishMessage += " Active Windows UI resource (may be a fallback): " +
+                (String.IsNullOrEmpty(resource) ? "unavailable" : resource) + ".";
+            result.ChineseMessage += "Windows 界面资源语言（可能是回退）：" +
+                (String.IsNullOrEmpty(resource) ? "无法核验" : resource) + "。";
+            return result;
         }
 
         public static WindowsStartupRegionResult Evaluate(string displayLanguage, string homeLocation)

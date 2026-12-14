@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 
 namespace ClaudeGuardNative
@@ -49,6 +50,13 @@ namespace ClaudeGuardNative
         internal static string T(string english, string chinese)
         {
             return IsChinese ? chinese : english;
+        }
+
+        private static readonly Regex Ipv4InText = new Regex(@"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9]|\.[0-9])");
+
+        internal static string MaskAddresses(string text)
+        {
+            return Ipv4InText.Replace(text ?? "", delegate(Match ip) { return ExitPolicyStore.MaskIpv4(ip.Value); });
         }
 
         internal static void SetPreference(string value)

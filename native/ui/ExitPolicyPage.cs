@@ -11,6 +11,19 @@ namespace ClaudeGuardNative
 {
     internal sealed class ExitPolicyPage : Grid
     {
+        private enum ProbeNotice
+        {
+            None,
+            PolicyMissing,
+            PolicyDisabled,
+            PolicyLoadFailed,
+            PolicySaved,
+            DraftChanged,
+            InvalidDraft,
+            Checking,
+            CheckFailed
+        }
+
         private readonly TextBlock titleText = new TextBlock();
         private readonly TextBlock subtitleText = new TextBlock();
         private readonly CheckBox enabledToggle = new CheckBox();
@@ -44,11 +57,19 @@ namespace ClaudeGuardNative
         private readonly Button resetBtn = new Button();
         private readonly Button saveBtn = new Button();
 
+        private readonly Func<ExitPolicyReadResult> readPolicy;
+        private readonly Func<ExitPolicy, ExitProbeResult> probeExit;
+        private readonly Action<ExitPolicy> savePolicy;
         private string rawIpv4Input = "";
         private bool ipv4FieldFocused;
         private bool suppressEvents;
+        private bool draftEdited;
+        private ExitPolicy savedPolicy;
         private bool testing;
+        private bool editedDuringProbe;
         private ExitProbeResult lastProbe;
+        private ProbeNotice probeNotice;
+        private string probeNoticeDetail;
 
         internal event Action PolicySaved;
         internal event Action<bool> ShowFullIpChanged;
@@ -69,7 +90,15 @@ namespace ClaudeGuardNative
         private readonly StackPanel body;
 
         internal ExitPolicyPage()
+            : this(ExitPolicyStore.ReadWithPresence, GuardEngine.CheckExit, ExitPolicyStore.Save)
         {
+        }
+
+        internal ExitPolicyPage(Func<ExitPolicyReadResult> readPolicy, Func<ExitPolicy, ExitProbeResult> probeExit, Action<ExitPolicy> savePolicy)
+        {
+            this.readPolicy = readPolicy;
+            this.probeExit = probeExit;
+            this.savePolicy = savePolicy;
             Margin = new Thickness(32, 24, 30, 18);
             body = PageLayout.CreateBody(this);
 
@@ -78,6 +107,10 @@ namespace ClaudeGuardNative
             BuildProbeCard();
             BuildDock();
 
+            hostBox.TextChanged += delegate { TrackDraftEdit(); };
+            countriesBox.TextChanged += delegate { TrackDraftEdit(); };
+            intervalBox.TextChanged += delegate { TrackDraftEdit(); };
+            toleranceBox.TextChanged += delegate { TrackDraftEdit(); };
             LoadCurrentPolicy();
             ApplyLocalization();
         }
@@ -92,6 +125,7 @@ namespace ClaudeGuardNative
             titleText.FontSize = 28;
             titleText.FontWeight = FontWeights.Bold;
             titleText.Foreground = BrushFrom("#171A1A");
+            titleText.TextWrapping = TextWrapping.Wrap;
             subtitleText.FontSize = 13.5;
             subtitleText.Foreground = BrushFrom("#5E6363");
             subtitleText.Margin = new Thickness(0, 3, 0, 0);
@@ -106,8 +140,8 @@ namespace ClaudeGuardNative
             enabledToggle.Foreground = BrushFrom("#171A1A");
             enabledToggle.VerticalAlignment = VerticalAlignment.Top;
             enabledToggle.Margin = new Thickness(12, 4, 0, 0);
-            enabledToggle.Checked += delegate { UpdateEnableLabel(); };
-            enabledToggle.Unchecked += delegate { UpdateEnableLabel(); };
+            enabledToggle.Checked += delegate { TrackDraftEdit(); UpdateEnableLabel(); };
+            enabledToggle.Unchecked += delegate { TrackDraftEdit(); UpdateEnableLabel(); };
             Grid.SetColumn(enabledToggle, 1);
             header.Children.Add(enabledToggle);
 
@@ -143,22 +177,19 @@ namespace ClaudeGuardNative
             countriesBox.FontFamily = mono;
             stack.Children.Add(BuildFieldRow(2, countriesLabel, countriesBox, 11));
 
-            // IPv4 row with live lock count badge overlaid neatly on the right
             var ipv4Wrap = new Grid();
+            ipv4Wrap.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            ipv4Wrap.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             ipv4Box.SetResourceReference(StyleProperty, "CleanTextBoxStyle");
             ipv4Box.FontFamily = mono;
-            ipv4Box.Padding = new Thickness(9, 0, 108, 0);
             ipv4Box.GotKeyboardFocus += delegate
             {
                 ipv4FieldFocused = true;
-                suppressEvents = true;
-                ipv4Box.Text = rawIpv4Input;
-                suppressEvents = false;
+                SyncIpv4Display();
             };
             ipv4Box.LostKeyboardFocus += delegate
             {
                 ipv4FieldFocused = false;
-                rawIpv4Input = ipv4Box.Text;
                 SyncIpv4Display();
             };
             ipv4Box.TextChanged += delegate
@@ -166,6 +197,7 @@ namespace ClaudeGuardNative
                 if (!suppressEvents && (ipv4FieldFocused || ShowFullIp))
                 {
                     rawIpv4Input = ipv4Box.Text;
+                    TrackDraftEdit();
                     UpdateIpv4CountBadge();
                 }
             };
@@ -173,9 +205,10 @@ namespace ClaudeGuardNative
             ipv4CountBadge.Foreground = BrushFrom("#5E6363");
             ipv4CountBadge.HorizontalAlignment = HorizontalAlignment.Right;
             ipv4CountBadge.VerticalAlignment = VerticalAlignment.Center;
-            ipv4CountBadge.Margin = new Thickness(0, 0, 10, 0);
+            ipv4CountBadge.Margin = new Thickness(10, 0, 0, 0);
             ipv4CountBadge.IsHitTestVisible = false;
             ipv4Wrap.Children.Add(ipv4Box);
+            Grid.SetColumn(ipv4CountBadge, 1);
             ipv4Wrap.Children.Add(ipv4CountBadge);
             stack.Children.Add(BuildFieldRow(3, ipv4Label, ipv4Wrap, 11));
 
@@ -253,13 +286,12 @@ namespace ClaudeGuardNative
             Grid.SetColumn(prefix, 0);
             grid.Children.Add(prefix);
 
-            box.BorderThickness = new Thickness(0);
-            box.Background = Brushes.Transparent;
-            box.FontSize = 13.5;
+            box.SetResourceReference(StyleProperty, "CleanTextBoxStyle");
+            box.SetResourceReference(FocusVisualStyleProperty, "GuardFocus");
+            box.Height = 26;
+            box.Margin = new Thickness(0, 2, 5, 2);
             box.FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI");
             box.FontWeight = FontWeights.SemiBold;
-            box.Foreground = BrushFrom("#171A1A");
-            box.VerticalContentAlignment = VerticalAlignment.Center;
             Grid.SetColumn(box, 1);
             grid.Children.Add(box);
 
@@ -347,24 +379,8 @@ namespace ClaudeGuardNative
 
             showFullIpToggle.SetResourceReference(StyleProperty, "HardwareToggleStyle");
             showFullIpToggle.VerticalAlignment = VerticalAlignment.Center;
-            showFullIpToggle.Checked += delegate
-            {
-                if (!suppressEvents)
-                {
-                    SyncIpv4Display();
-                    RenderProbeBox();
-                    if (ShowFullIpChanged != null) ShowFullIpChanged(true);
-                }
-            };
-            showFullIpToggle.Unchecked += delegate
-            {
-                if (!suppressEvents)
-                {
-                    SyncIpv4Display();
-                    RenderProbeBox();
-                    if (ShowFullIpChanged != null) ShowFullIpChanged(false);
-                }
-            };
+            showFullIpToggle.Checked += delegate { PublishIpPreference(); };
+            showFullIpToggle.Unchecked += delegate { PublishIpPreference(); };
             Grid.SetColumn(showFullIpToggle, 0);
             grid.Children.Add(showFullIpToggle);
 
@@ -390,8 +406,8 @@ namespace ClaudeGuardNative
         {
             titleText.Text = UiStrings.T("Public exit verification policy", "公网出口核验策略");
             subtitleText.Text = UiStrings.T(
-                "Direct IPv4 TLS probe to claude.ai (bypasses system proxy) to detect TUN split-routing drift.",
-                "直连 IPv4 TLS 探测 claude.ai，防止 Bettbox 内部分流漂移或误切节点");
+                "Check the public exit against your country and IPv4 rules. The direct TLS probe bypasses the system proxy.",
+                "按国家和 IPv4 规则核对公网出口。TLS 探测会直连目标域名，绕过系统代理。");
             UpdateEnableLabel();
 
             hostLabel.Text = UiStrings.T("Probe target host", "探测目标域名");
@@ -402,7 +418,9 @@ namespace ClaudeGuardNative
             intervalPrefix.Text = UiStrings.T("Every", "间隔");
             intervalHint.Text = UiStrings.T("sec (15-300)", "秒 · 15-300");
             tolerancePrefix.Text = UiStrings.T("Retry", "丢包重试");
-            toleranceHint.Text = UiStrings.T("0x on mismatch", "次 · 越界 0 容忍");
+            toleranceHint.Text = UiStrings.T("times (1–5). No retry on mismatch.", "次 · 1–5，策略不符时不重试");
+            AutomationProperties.SetName(intervalBox, UiStrings.T("Recheck interval in seconds", "复核间隔（秒）"));
+            AutomationProperties.SetName(toleranceBox, UiStrings.T("Transient failure retries", "短暂故障重试次数"));
 
             addIpBtn.Content = UiStrings.T("Add current IPv4", "加入当前 IPv4");
             testBtn.Content = UiStrings.T("Probe now", "立即探测");
@@ -424,53 +442,102 @@ namespace ClaudeGuardNative
 
         internal void LoadCurrentPolicy()
         {
+            if (draftEdited || testing)
+                return;
+
             try
             {
-                ExitPolicyReadResult read = ExitPolicyStore.ReadWithPresence();
+                ExitPolicyReadResult read = readPolicy();
                 ExitPolicy policy = read.Policy;
-                suppressEvents = true;
+                if (!ShowsPolicy(policy) || !read.Found)
+                {
+                    lastProbe = null;
+                    probeNotice = ProbeNotice.None;
+                }
+                savedPolicy = read.Found ? policy : null;
+                PresentPolicy(policy);
+                if (!read.Found)
+                    ShowProbeNotice(ProbeNotice.PolicyMissing);
+                else if (!policy.Enabled)
+                    ShowProbeNotice(ProbeNotice.PolicyDisabled);
+                else if (probeNotice == ProbeNotice.PolicyMissing || probeNotice == ProbeNotice.PolicyDisabled || probeNotice == ProbeNotice.PolicyLoadFailed)
+                    ShowProbeNotice(ProbeNotice.None);
+                else
+                    RenderProbeBox();
+            }
+            catch (Exception error)
+            {
+                suppressEvents = false;
+                lastProbe = null;
+                ShowProbeNotice(ProbeNotice.PolicyLoadFailed, error.Message);
+            }
+        }
+
+        private bool ShowsPolicy(ExitPolicy policy)
+        {
+            return policy != null && enabledToggle.IsChecked == policy.Enabled && hostBox.Text == policy.TargetHost &&
+                countriesBox.Text == String.Join(", ", policy.AllowedCountries) &&
+                rawIpv4Input == String.Join(", ", policy.AllowedIpv4s) &&
+                intervalBox.Text == policy.MonitorIntervalSeconds.ToString() &&
+                toleranceBox.Text == policy.TransientFailureTolerance.ToString();
+        }
+
+        private void PresentPolicy(ExitPolicy policy)
+        {
+            suppressEvents = true;
+            try
+            {
                 enabledToggle.IsChecked = policy.Enabled;
                 hostBox.Text = policy.TargetHost;
                 countriesBox.Text = String.Join(", ", policy.AllowedCountries);
                 rawIpv4Input = String.Join(", ", policy.AllowedIpv4s);
                 intervalBox.Text = policy.MonitorIntervalSeconds.ToString();
                 toleranceBox.Text = policy.TransientFailureTolerance.ToString();
-                suppressEvents = false;
-                SyncIpv4Display();
-                UpdateEnableLabel();
-                if (!read.Found)
-                    SetProbeBanner("#B9620E", UiStrings.T("No saved exit policy", "未找到已保存的出口策略"),
-                        UiStrings.T("No policy was found for this Windows user. Defaults shown here have not been saved.",
-                            "当前 Windows 用户没有可读取的已保存策略。这里展示的是未保存的默认值。"));
-                else if (!policy.Enabled)
-                    SetProbeBanner("#B9620E", UiStrings.T("Saved exit verification is off", "已保存的出口核验已关闭"),
-                        UiStrings.T("A saved policy exists, but new guarded launches require an enabled and verified exit.",
-                            "已找到策略文件；启动新守卫会话仍需启用出口核验并通过验证。"));
-                else
-                    RenderProbeBox();
             }
-            catch (Exception error)
-            {
-                SetProbeBanner("#E93821", UiStrings.T("Failed to load policy", "加载策略失败"), error.Message);
-            }
+            finally { suppressEvents = false; }
+            SyncIpv4Display();
+            UpdateEnableLabel();
+        }
+
+        private void TrackDraftEdit()
+        {
+            if (suppressEvents)
+                return;
+            draftEdited = !ShowsPolicy(savedPolicy);
+            lastProbe = null;
+            if (testing) editedDuringProbe = true;
+            ShowProbeNotice(draftEdited ? ProbeNotice.DraftChanged
+                : savedPolicy.Enabled ? ProbeNotice.None : ProbeNotice.PolicyDisabled);
+        }
+
+        private void PublishIpPreference()
+        {
+            if (suppressEvents)
+                return;
+
+            SyncIpv4Display();
+            RenderProbeBox();
+            if (ShowFullIpChanged != null) ShowFullIpChanged(ShowFullIp);
         }
 
         private void SyncIpv4Display()
         {
-            suppressEvents = true;
-            if (ipv4FieldFocused || ShowFullIp)
-            {
-                ipv4Box.Text = rawIpv4Input;
-            }
-            else
+            string display = rawIpv4Input;
+            if (!ipv4FieldFocused && !ShowFullIp)
             {
                 string[] tokens = ExitPolicyStore.ParseCsvTokens(rawIpv4Input);
                 var masked = new List<string>();
                 foreach (string token in tokens)
                     masked.Add(ExitPolicyStore.MaskIpv4(token));
-                ipv4Box.Text = String.Join(", ", masked.ToArray());
+                display = String.Join(", ", masked.ToArray());
             }
-            suppressEvents = false;
+
+            if (!String.Equals(ipv4Box.Text, display, StringComparison.Ordinal))
+            {
+                suppressEvents = true;
+                ipv4Box.Text = display;
+                suppressEvents = false;
+            }
             UpdateIpv4CountBadge();
         }
 
@@ -491,14 +558,13 @@ namespace ClaudeGuardNative
             if (!Int32.TryParse((toleranceBox.Text ?? "").Trim(), out tol))
                 throw new InvalidOperationException(UiStrings.T("Retry tolerance must be a number between 1 and 5.", "丢包重试次数必须是 1 到 5 之间的整数。"));
 
-            string ipSource = (ipv4FieldFocused || ShowFullIp) ? ipv4Box.Text : rawIpv4Input;
             var draft = new ExitPolicy
             {
                 Version = 1,
                 Enabled = enabledToggle.IsChecked == true,
                 TargetHost = hostBox.Text,
                 AllowedCountries = ExitPolicyStore.ParseCsvTokens(countriesBox.Text),
-                AllowedIpv4s = ExitPolicyStore.ParseCsvTokens(ipSource),
+                AllowedIpv4s = ExitPolicyStore.ParseCsvTokens(rawIpv4Input),
                 MonitorIntervalSeconds = interval,
                 TransientFailureTolerance = tol
             };
@@ -507,17 +573,8 @@ namespace ClaudeGuardNative
 
         private void ResetToDefaults()
         {
-            ExitPolicy def = ExitPolicy.CreateDefault();
-            suppressEvents = true;
-            enabledToggle.IsChecked = def.Enabled;
-            hostBox.Text = def.TargetHost;
-            countriesBox.Text = "";
-            rawIpv4Input = "";
-            intervalBox.Text = def.MonitorIntervalSeconds.ToString();
-            toleranceBox.Text = def.TransientFailureTolerance.ToString();
-            suppressEvents = false;
-            SyncIpv4Display();
-            UpdateEnableLabel();
+            PresentPolicy(ExitPolicy.CreateDefault());
+            TrackDraftEdit();
         }
 
         private void SavePolicy()
@@ -536,19 +593,18 @@ namespace ClaudeGuardNative
                         MessageBoxImage.Warning);
                     return;
                 }
-                ExitPolicyStore.Save(clean);
-                rawIpv4Input = String.Join(", ", clean.AllowedIpv4s);
-                SyncIpv4Display();
-                SetProbeBanner(
-                    "#166149",
-                    UiStrings.T("Policy saved", "出口策略已保存"),
-                    UiStrings.T("Main guard status is being re-verified against your updated policy.", "正在按最新策略重新核验主窗口通道状态。"));
+                savePolicy(clean);
+                savedPolicy = clean;
+                draftEdited = false;
+                lastProbe = null;
+                PresentPolicy(clean);
+                ShowProbeNotice(ProbeNotice.PolicySaved);
                 if (PolicySaved != null)
                     PolicySaved();
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(FormatProbeText(error.Message), "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
@@ -560,21 +616,23 @@ namespace ClaudeGuardNative
             try { draft = BuildDraftPolicy(); }
             catch (Exception error)
             {
-                SetProbeBanner("#E93821", UiStrings.T("Invalid policy input", "策略参数格式有误"), error.Message);
+                ShowProbeNotice(ProbeNotice.InvalidDraft, error.Message);
                 return;
             }
 
             testing = true;
+            editedDuringProbe = false;
+            lastProbe = null;
             testBtn.IsEnabled = false;
             saveBtn.IsEnabled = false;
             addIpBtn.IsEnabled = false;
-            SetProbeBanner("#B9620E", UiStrings.T("Probing IPv4 TLS exit...", "正在通过 IPv4 TLS 直连探测出口..."), "https://" + draft.TargetHost + "/cdn-cgi/trace");
+            ShowProbeNotice(ProbeNotice.Checking, "https://" + draft.TargetHost + "/cdn-cgi/trace");
 
             Task.Factory.StartNew(delegate
             {
                 ExitProbeResult probe = null;
                 Exception error = null;
-                try { probe = GuardEngine.CheckExit(draft); }
+                try { probe = probeExit(draft); }
                 catch (Exception ex) { error = ex; }
 
                 Dispatcher.BeginInvoke(new Action(delegate
@@ -582,23 +640,66 @@ namespace ClaudeGuardNative
                     testing = false;
                     testBtn.IsEnabled = true;
                     saveBtn.IsEnabled = true;
-                    if (error != null)
+                    // The user can keep editing while the worker checks the earlier draft.
+                    if (editedDuringProbe)
+                        RenderProbeBox();
+                    else if (error != null)
                     {
                         lastProbe = null;
-                        SetProbeBanner("#E93821", UiStrings.T("Probe failed", "出口探测失败"), error.Message);
+                        ShowProbeNotice(ProbeNotice.CheckFailed, error.Message);
                     }
                     else
                     {
                         lastProbe = probe;
-                        RenderProbeBox();
+                        ShowProbeNotice(ProbeNotice.None);
                     }
                 }));
             });
         }
 
+        private void ShowProbeNotice(ProbeNotice notice, string detail = null)
+        {
+            probeNotice = notice;
+            probeNoticeDetail = detail;
+            RenderProbeBox();
+        }
+
         private void RenderProbeBox()
         {
             addIpBtn.IsEnabled = !testing && lastProbe != null && lastProbe.Ok && !String.IsNullOrEmpty(lastProbe.Ip);
+            switch (probeNotice)
+            {
+                case ProbeNotice.PolicyMissing:
+                    SetProbeBanner("#B9620E", UiStrings.T("No saved exit policy", "未找到已保存的出口策略"),
+                        UiStrings.T("The form shows unsaved defaults for this Windows user.", "表单显示当前 Windows 用户尚未保存的默认值。"));
+                    return;
+                case ProbeNotice.PolicyDisabled:
+                    SetProbeBanner("#B9620E", UiStrings.T("Saved exit verification is off", "已保存的出口核验已关闭"),
+                        UiStrings.T("New guarded launches require an enabled and verified exit.", "启动新的守卫会话前，需要启用出口核验并通过检查。"));
+                    return;
+                case ProbeNotice.PolicyLoadFailed:
+                    SetProbeBanner("#E93821", UiStrings.T("Failed to load policy", "加载策略失败"), probeNoticeDetail);
+                    return;
+                case ProbeNotice.PolicySaved:
+                    SetProbeBanner("#166149", UiStrings.T("Policy saved", "出口策略已保存"),
+                        UiStrings.T("Check the overview for the latest exit verification.", "请在概览中查看最新的出口核验结果。"));
+                    return;
+                case ProbeNotice.DraftChanged:
+                    SetProbeBanner("#787F7E", UiStrings.T("Unsaved changes", "更改尚未保存"),
+                        UiStrings.T("Probe this draft before saving to see whether the current exit matches.",
+                            "可先点击「立即探测」，检查当前出口是否符合修改后的策略。"));
+                    return;
+                case ProbeNotice.InvalidDraft:
+                    SetProbeBanner("#E93821", UiStrings.T("Invalid policy input", "策略参数格式有误"), probeNoticeDetail);
+                    return;
+                case ProbeNotice.Checking:
+                    SetProbeBanner("#B9620E", UiStrings.T("Probing IPv4 TLS exit…", "正在通过 IPv4 TLS 直连探测出口…"), probeNoticeDetail);
+                    return;
+                case ProbeNotice.CheckFailed:
+                    SetProbeBanner("#E93821", UiStrings.T("Probe failed", "出口探测失败"), probeNoticeDetail);
+                    return;
+            }
+
             if (lastProbe == null)
             {
                 SetProbeBanner(
@@ -613,7 +714,7 @@ namespace ClaudeGuardNative
                 return;
             }
 
-            string ipText = ShowFullIp ? lastProbe.Ip : lastProbe.MaskedIp;
+            string ipText = String.IsNullOrEmpty(lastProbe.Ip) ? lastProbe.MaskedIp : lastProbe.Ip;
             string geo = String.IsNullOrEmpty(lastProbe.Country)
                 ? ""
                 : (" (" + lastProbe.Country + (String.IsNullOrEmpty(lastProbe.Colo) ? ")" : " / " + lastProbe.Colo + ")"));
@@ -629,24 +730,30 @@ namespace ClaudeGuardNative
             try
             {
                 var list = new List<string>(ExitPolicyStore.NormalizeIpv4s(ExitPolicyStore.ParseCsvTokens(rawIpv4Input)));
-                if (!list.Contains(lastProbe.Ip))
-                    list.Add(lastProbe.Ip);
+                if (list.Contains(lastProbe.Ip)) return;
+                list.Add(lastProbe.Ip);
                 list.Sort(StringComparer.Ordinal);
                 rawIpv4Input = String.Join(", ", list.ToArray());
+                TrackDraftEdit();
                 SyncIpv4Display();
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(FormatProbeText(error.Message), "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
         private void SetProbeBanner(string dotHex, string title, string detail)
         {
             probeLed.Fill = BrushFrom(dotHex);
-            probeTitle.Text = title;
+            probeTitle.Text = FormatProbeText(title);
             probeTitle.Foreground = dotHex == "#166149" ? BrushFrom("#166149") : (dotHex == "#E93821" ? BrushFrom("#C92C1A") : BrushFrom("#171A1A"));
-            probeDetail.Text = detail;
+            probeDetail.Text = FormatProbeText(detail);
+        }
+
+        private string FormatProbeText(string value)
+        {
+            return ShowFullIp ? value : UiStrings.MaskAddresses(value);
         }
 
         private static SolidColorBrush BrushFrom(string hex)

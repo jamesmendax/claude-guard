@@ -48,7 +48,7 @@
 
   <SolidColorBrush x:Key="DisabledBgBrush" Color="#EFF0EE"/>
   <SolidColorBrush x:Key="DisabledBorderBrush" Color="#D8DCDB"/>
-  <SolidColorBrush x:Key="DisabledFgBrush" Color="#717675"/>
+  <SolidColorBrush x:Key="DisabledFgBrush" Color="#5E6363"/>
 
   <SolidColorBrush x:Key="IdleBrush" Color="#5E6363"/>
   <SolidColorBrush x:Key="IdleSoftBrush" Color="#F3F4F2"/>
@@ -65,6 +65,22 @@
         </ControlTemplate>
       </Setter.Value>
     </Setter>
+  </Style>
+
+  <Style x:Key="OverviewHeadlineStyle" TargetType="TextBlock">
+    <Setter Property="FontSize" Value="30"/>
+    <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="Foreground" Value="{StaticResource InkBrush}"/>
+    <Setter Property="TextWrapping" Value="Wrap"/>
+  </Style>
+  <Style x:Key="DiagnosticTextStyle" TargetType="TextBlock">
+    <Setter Property="Foreground" Value="{StaticResource Ink2Brush}"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="TextWrapping" Value="Wrap"/>
+    <Setter Property="LineHeight" Value="20"/>
+    <Setter Property="Margin" Value="0,6,0,9"/>
+    <Setter Property="Padding" Value="12,9"/>
+    <Setter Property="Background" Value="{StaticResource SubtleSurfaceBrush}"/>
   </Style>
 
   <!-- ==================== CARD CONTAINER ==================== -->
@@ -397,6 +413,7 @@
 
   <!-- ==================== CLEAN TEXTBOX ==================== -->
   <Style x:Key="CleanTextBoxStyle" TargetType="TextBox">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource GuardFocus}"/>
     <Setter Property="Height" Value="32"/>
     <Setter Property="FontSize" Value="13.5"/>
     <Setter Property="Foreground" Value="{StaticResource InkBrush}"/>
@@ -426,7 +443,7 @@
             </Trigger>
             <Trigger Property="IsEnabled" Value="False">
               <Setter TargetName="Border" Property="Background" Value="#F3F4F6"/>
-              <Setter Property="Foreground" Value="#717675"/>
+                <Setter Property="Foreground" Value="{StaticResource DisabledFgBrush}"/>
             </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>

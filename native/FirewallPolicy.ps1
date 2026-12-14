@@ -137,24 +137,35 @@ function Get-GuardFirewallRequirements($Specifications) {
     $required
 }
 
-function Add-GuardRecordedWorkerRequirements($Required, $Specifications, $Rules, $Filters) {
-    # Only a current version in the same Desktop Code tree can supply the expected scopes.
+function Test-GuardRecordedProgramExists([string]$Program) {
+    try {
+        return -not ([IO.File]::GetAttributes($Program) -band [IO.FileAttributes]::Directory)
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        return $false
+    }
+}
+
+function Add-GuardRecordedProgramRequirements($Required, $Specifications, $Rules, $Filters) {
+    # A deleted Desktop Code worker still belongs to a known tree during replacement.
     $workerPath = '\A(?<root>[a-z]:\\(?:[^\\/:*?"<>|\x00-\x1f]+\\)*claude-code)\\[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9a-z.-]+)?\\[0-9a-f]{12,64}\\claude\.exe\z'
-    $templates = @{}
+    $workerRoots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $known = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($spec in $Specifications) {
         $program = [string]$spec.Program
-        if ($program -notmatch $workerPath) { continue }
         $null = $known.Add($program)
-        $root = $Matches.root
-        if (!$templates.ContainsKey($root)) { $templates[$root] = [Collections.Generic.List[object]]::new() }
-        $template = $templates[$root]
-        if (!$template.Count -or $template[0].Program -ieq $program) { $template.Add($spec) }
+        if ($program -match $workerPath) { $null = $workerRoots.Add($Matches.root) }
     }
+    # Get-GuardSpecifications supplies the same interface and IPv6 scopes for each target.
+    $first = @($Specifications)[0]
+    $template = @($Specifications | Where-Object { $_.Program -ieq $first.Program -and $_.Package -ieq $first.Package })
     foreach ($rule in $Rules) {
         $program = [string]$Filters.Application[[string]$rule.Name].Program
-        if ($program -notmatch $workerPath -or !$templates.ContainsKey($Matches.root) -or !$known.Add($program)) { continue }
-        foreach ($spec in $templates[$Matches.root]) {
+        if ($program -notmatch '^[a-z]:\\[^*?]+\.exe$' -or !$known.Add($program)) { continue }
+        $retiredWorker = $program -match $workerPath -and $workerRoots.Contains($Matches.root)
+        # A separate process may have a different PATH. Still require all blocks for an
+        # existing recorded program. This adds verification scopes, not launch candidates.
+        if (!$retiredWorker -and !(Test-GuardRecordedProgramExists $program)) { continue }
+        foreach ($spec in $template) {
             $remote = if ($spec.RemoteAddress) { [string]$spec.RemoteAddress } else { 'Any' }
             $key = Get-GuardFirewallKey $spec.Alias $program '' $remote
             $Required[$key] = $spec.RequireEnforced -ne $false
@@ -283,8 +294,9 @@ function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$Du
         throw 'Windows is missing a recorded firewall rule.'
     }
     $filters = Get-GuardFirewallFilters $rules -MonitorStopRequested $MonitorStopRequested
-    if (!$DuringRefresh -and $names.Count -gt $required.Count) {
-        Add-GuardRecordedWorkerRequirements $required $Specifications $rules $filters
+    if (!$DuringRefresh) {
+        # A replacement can leave the number of required scopes unchanged.
+        Add-GuardRecordedProgramRequirements $required $Specifications $rules $filters
     }
     $remaining = $required.Clone()
     $recorded = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -305,7 +317,25 @@ function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$Du
         }
     }
     if ($remaining.Count -or $recorded.Count) {
-        throw 'The recorded Windows Firewall rules no longer cover every required application and interface.'
+        $failure = [InvalidOperationException]::new('The recorded Windows Firewall rules no longer cover every required application and interface.')
+        if (!$DuringRefresh -and !$recorded.Count) {
+            # Trigger automatic repair only for entirely new program paths. Never treat a
+            # damaged rule, a partial rule set for an already recorded path, or a missing
+            # package scope as a program update.
+            $knownPrograms = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($rule in $rules) {
+                $null = $knownPrograms.Add([string]$filters.Application[[string]$rule.Name].Program)
+            }
+            $newScopes = 0
+            foreach ($spec in $Specifications) {
+                if (!$spec.Program -or $knownPrograms.Contains([string]$spec.Program)) { continue }
+                $remote = if ($spec.RemoteAddress) { [string]$spec.RemoteAddress } else { 'Any' }
+                $key = Get-GuardFirewallKey $spec.Alias $spec.Program $spec.Package $remote
+                if ($remaining.ContainsKey($key)) { $newScopes++ }
+            }
+            if ($newScopes -eq $remaining.Count) { $failure.Data['NewProgramCoverageMissing'] = $true }
+        }
+        throw $failure
     }
     if ($IncludeEvidence) { return $evidence }
 }

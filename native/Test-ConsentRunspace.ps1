@@ -16,6 +16,7 @@ public sealed class ConsentRunspaceFixture
 {
     public string Proof { get; set; }
     public bool Denied { get; set; }
+    public bool NewProgram { get; set; }
     public int Reads { get; set; }
 
     private static readonly ConsentRunspaceFixture Fixture = new ConsentRunspaceFixture();
@@ -45,6 +46,7 @@ $fixture.Reads++
 [pscustomobject]@{
     Ok = -not $fixture.Denied
     FirewallProof = $fixture.Proof
+    NewProgramCoverageMissing = $fixture.NewProgram
     Message = 'Fixture policy failure.'
 }";
     }
@@ -60,7 +62,13 @@ $fixture.Reads++
     {
         public bool Ok;
         public string FirewallProof;
+        public bool NewProgramCoverageMissing;
         public string Message;
+    }
+
+    private static class FirewallVerification
+    {
+        internal const string NewProgramNeedsCoverage = "new-program-needs-coverage";
     }
 
     private static GuardResult ReadResult(PSObject value)
@@ -69,6 +77,7 @@ $fixture.Reads++
         {
             Ok = (bool)value.Properties["Ok"].Value,
             FirewallProof = (string)value.Properties["FirewallProof"].Value,
+            NewProgramCoverageMissing = (bool)value.Properties["NewProgramCoverageMissing"].Value,
             Message = (string)value.Properties["Message"].Value
         };
     }
@@ -94,7 +103,10 @@ $fixture.Reads++
             {
                 Require(error.Message == "Fixture policy failure.", "The failed request returned the wrong error.");
             }
-            Require(opens == 1 && Fixture.Reads == 3, "The reader did not run every check in its one runspace.");
+            Fixture.NewProgram = true;
+            Require(reader.Read() == FirewallVerification.NewProgramNeedsCoverage,
+                "The reader did not return a negative result for a missing new program.");
+            Require(opens == 1 && Fixture.Reads == 4, "The reader did not run every check in its one runspace.");
             reader.Dispose();
             Require(runspace.RunspaceStateInfo.State == RunspaceState.Closed, "Disposing left the fixture runspace open.");
             try
@@ -103,7 +115,7 @@ $fixture.Reads++
                 throw new Exception("The disposed reader accepted a new request.");
             }
             catch (ObjectDisposedException) { }
-            Require(opens == 1 && Fixture.Reads == 3, "A disposed reader performed more work.");
+            Require(opens == 1 && Fixture.Reads == 4, "A disposed reader performed more work.");
         }
     }
 
@@ -116,4 +128,4 @@ $fixture.Reads++
 $source = $source.Replace('// ApprovedFirewallChecks', $reader)
 Add-Type -TypeDefinition $source -ReferencedAssemblies ([System.Management.Automation.PowerShell].Assembly.Location)
 [ConsentRunspaceFixture]::Run()
-'PASS: One runspace handled three freshly executed checks and rejected a read after disposal.'
+'PASS: One runspace handled four fresh requests, reported missing new coverage, and rejected a read after disposal.'

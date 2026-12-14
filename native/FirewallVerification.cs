@@ -46,6 +46,7 @@ namespace ClaudeGuardNative
         private const int QueryRegistryValue = 1;
         private const int SetRegistryValue = 2;
         private const string InvalidPolicy = "rejected";
+        internal const string NewProgramNeedsCoverage = "new-program-needs-coverage";
         private static readonly IntPtr HkeyUsers = new IntPtr(unchecked((int)0x80000003));
         private static readonly SecurityIdentifier Administrators =
             new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -240,6 +241,12 @@ namespace ClaudeGuardNative
                         throw new InvalidDataException("The protected firewall proof is invalid.");
                     if (parts[0] == lease.Instance && pid == lease.Pid && parts[2] == commitment)
                     {
+                        if (parts[3] == NewProgramNeedsCoverage)
+                        {
+                            var missing = new InvalidOperationException("The approved firewall reader found a new Claude program without required rules.");
+                            missing.Data["NewProgramCoverageMissing"] = true;
+                            throw missing;
+                        }
                         if (parts[3] == InvalidPolicy)
                             throw new InvalidOperationException("The approved firewall reader could not verify the current Windows firewall.");
                         ProofBody actual;
@@ -319,7 +326,7 @@ namespace ClaudeGuardNative
             {
                 finished = check.Wait(verifyMilliseconds);
                 ProofBody actual;
-                if (finished && ProofBody.TryParse(check.Result, out actual))
+                if (finished && (check.Result == NewProgramNeedsCoverage || ProofBody.TryParse(check.Result, out actual)))
                     proof = check.Result;
             }
             catch (AggregateException) { }

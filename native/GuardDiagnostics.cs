@@ -90,6 +90,8 @@ namespace ClaudeGuardNative
                 fields.Append(" exitTiming=").Append(result.ExitAttemptTiming);
             if (result.ProcessIdentityFailure)
                 fields.Append(" failureStage=ProcessIdentity");
+            else if (result.GuardReason == "firewall-coverage")
+                fields.Append(" failureStage=FirewallCoverage");
             switch (result.ShutdownStatus)
             {
                 case "Confirmed":

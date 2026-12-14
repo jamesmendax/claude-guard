@@ -28,6 +28,9 @@ namespace ClaudeGuardNative
         public bool Ready;
         public bool CanConfigure;
         public bool CanRepair;
+        public string FirewallSetupReason;
+        internal bool NewProgramCoverageMissing;
+        internal bool RetryAfterRepair;
         public string Route;
         public string Firewall;
         public string Claude;
@@ -66,6 +69,7 @@ namespace ClaudeGuardNative
         public string ExitCheckedUtc;
         public string RefreshTaskState;
         public bool DesktopAutoStart;
+        public bool DesktopAutoStartChecked;
         public int RunningClaudeCount;
         public bool VerifiedStudioOnly;
         public bool VerifiedDesktopSession;
@@ -77,7 +81,7 @@ namespace ClaudeGuardNative
         {
             return new GuardResult
             {
-                Route = "Unverified",
+                Route = "Not checked",
                 Firewall = "Unverified",
                 Claude = "Not checked",
                 Message = message,
@@ -218,28 +222,65 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             }
             GuardResult result = RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate, studioStopRequested);
             bool launching = mode == "Launch" || mode == "LaunchCli";
-            if (launching && NeedsFirewallApproval(result))
+            bool approvedReader = false;
+            bool attemptedRepair = false;
+            while (launching && !result.Ok)
             {
-                if (studioStopRequested != null && studioStopRequested())
+                if (studioStopRequested != null && studioStopRequested() && result.ShutdownStatus != "Unconfirmed")
                 {
-                    result = new GuardResult { Ok = true, ExitCode = 130, ShutdownStatus = "NotAttempted",
-                        Message = "The managed Claude Code request was cancelled before launch." };
+                    result.Ok = true;
+                    result.ExitCode = 130;
+                    if (String.IsNullOrEmpty(result.ShutdownStatus)) result.ShutdownStatus = "NotAttempted";
+                    result.Message = "The managed Claude Code request was cancelled.";
+                    break;
+                }
+                bool needsReader = !approvedReader && NeedsFirewallApproval(result);
+                bool needsRepair = !attemptedRepair && result.CanRepair && result.ShutdownStatus != "Unconfirmed" &&
+                    (studioStopRequested == null || result.NewProgramCoverageMissing);
+                if (!needsReader && !needsRepair) break;
+                if (needsReader)
+                {
+                    approvedReader = true;
+                    GuardResult approval = RequestFirewallVerification();
+                    if (studioStopRequested != null && studioStopRequested()) continue;
+                    if (!approval.Ok)
+                    {
+                        result.Message = approval.Message;
+                        if (studioStopRequested != null) result.ShutdownStatus = "NotAttempted";
+                        break;
+                    }
                 }
                 else
                 {
-                    GuardResult approval = RequestFirewallVerification();
-                    result = approval.Ok
-                        ? RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate, studioStopRequested)
-                        : approval;
-                    if (!approval.Ok && studioStopRequested != null)
-                        result.ShutdownStatus = "NotAttempted";
+                    attemptedRepair = true;
+                    GuardResult repair = result.NewProgramCoverageMissing
+                        ? RunWindowsChecks("RequestRefresh", null, null, null, studioStopRequested)
+                        : null;
+                    if (studioStopRequested != null && studioStopRequested()) continue;
+                    if ((repair == null || !repair.Ok) && studioStopRequested == null)
+                        repair = RequestConfiguration(repair: true);
+                    if (repair == null || !repair.Ok)
+                    {
+                        if (repair != null) result.Message += " " + repair.Message;
+                        break;
+                    }
+                    if (result.ShutdownStatus == "Confirmed" && !result.RetryAfterRepair)
+                    {
+                        // The user may have been working in the closed session. Update
+                        // coverage immediately, but require an explicit launch for a new session.
+                        GuardResult status = RunWindowsChecks(mode == "LaunchCli" ? "StatusCli" : "StatusOverview",
+                            null, null, null, null);
+                        if (status.Ready && status.Firewall == "Effective blocks verified" && status.Route == "VPN route verified")
+                        {
+                            result.CanRepair = false;
+                            result.Firewall = status.Firewall;
+                            result.Message += " Windows verified the repaired rules. Start Claude again from Guard.";
+                        }
+                        break;
+                    }
                 }
-            }
-            else if (result.CanRepair && studioStopRequested == null && launching)
-            {
-                GuardResult repair = RequestConfiguration(repair: true);
-                result = repair.Ok ? RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate, studioStopRequested) : repair;
-                if (!repair.Ok && studioStopRequested != null) result.ShutdownStatus = "NotAttempted";
+                // Every retry uses a new admission, including the exit and firewall checks.
+                result = RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate, studioStopRequested);
             }
             GuardDiagnostics.Record(mode, result);
             return result;
@@ -314,6 +355,8 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                             if (values.Count != 1)
                                 throw new InvalidOperationException("Windows did not return one firewall verification result.");
                             GuardResult check = ReadResult(values[0]);
+                            if (!check.Ok && check.NewProgramCoverageMissing)
+                                return FirewallVerification.NewProgramNeedsCoverage;
                             if (!check.Ok || String.IsNullOrEmpty(check.FirewallProof))
                                 throw new InvalidOperationException(check.Message);
                             return check.FirewallProof;
@@ -438,6 +481,8 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                     {
                         shell.Runspace = session;
                         shell.AddScript(ReadResource("NativeGuard.ps1"), false).AddParameter("Mode", mode);
+                        if (mode == "RequestRefresh")
+                            shell.AddParameter("RefreshConsolePath", GetCurrentRefreshConsole());
                         if (launching) shell.AddParameter("AdmissionClock", admissionClock);
                         if (!String.IsNullOrEmpty(timeZone))
                             shell.AddParameter("TimeZoneId", timeZone);
@@ -490,6 +535,9 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 Ready = ReadProperty<bool>(result, "Ready"),
                 CanConfigure = ReadProperty<bool>(result, "CanConfigure"),
                 CanRepair = ReadProperty<bool>(result, "CanRepair"),
+                FirewallSetupReason = ReadOptionalProperty<string>(result, "FirewallSetupReason", ""),
+                NewProgramCoverageMissing = ReadOptionalProperty<bool>(result, "NewProgramCoverageMissing", false),
+                RetryAfterRepair = ReadOptionalProperty<bool>(result, "RetryAfterRepair", false),
                 Route = ReadProperty<string>(result, "Route"),
                 Firewall = ReadProperty<string>(result, "Firewall"),
                 Claude = ReadProperty<string>(result, "Claude"),
@@ -525,6 +573,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 ExitCheckedUtc = ReadOptionalProperty<string>(result, "ExitCheckedUtc", ""),
                 RefreshTaskState = ReadOptionalProperty<string>(result, "RefreshTaskState", "Not checked"),
                 DesktopAutoStart = ReadOptionalProperty<bool>(result, "DesktopAutoStart", false),
+                DesktopAutoStartChecked = ReadOptionalProperty<bool>(result, "DesktopAutoStartChecked", false),
                 VerifiedStudioOnly = ReadOptionalProperty<bool>(result,"VerifiedStudioOnly",false),
                 VerifiedDesktopSession = ReadOptionalProperty<bool>(result,"VerifiedDesktopSession",false),
                 DesktopWindowPaths = ReadOptionalProperty<string[]>(result, "DesktopWindowPaths", null),
@@ -539,6 +588,20 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             string installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
                 "Claude Guard Native", VersionText, "ClaudeGuardNativeConsole.exe");
             return String.Equals(Application.ExecutablePath, installed, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string GetCurrentRefreshConsole()
+        {
+            string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Claude Guard Native");
+            string directory = Path.Combine(root, VersionText);
+            string console = Path.Combine(directory, "ClaudeGuardNativeConsole.exe");
+            string gui = Path.Combine(directory, "ClaudeGuardNative.exe");
+            if (!IsInstalledConsole() && !String.Equals(Application.ExecutablePath, gui, StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (!File.Exists(console)) return null;
+            foreach (string path in new[] { root, directory, console })
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
+            return console;
         }
 
         internal static string FindSiblingConsole()
@@ -911,7 +974,8 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                     GuardResult result = GuardEngine.Run(launchMode, zone, childArguments,
                         studioStopRequested: stopRequested);
                     int exitCode = Report(result);
-                    if (studioRun != null && !studioRun.TryPublishReason(result.Ok, result.ShutdownStatus, exitCode, result.GuardReason))
+                    string studioReason = result.GuardReason == "firewall-coverage" ? "policy" : result.GuardReason;
+                    if (studioRun != null && !studioRun.TryPublishReason(result.Ok, result.ShutdownStatus, exitCode, studioReason))
                         Console.Error.WriteLine("Guard could not publish the Studio run outcome.");
                     return exitCode;
                 }

@@ -266,7 +266,7 @@ Assert-FirewallRejection 'A refresh must select rules for the current inventory 
 Reset-DesktopCodeFirewallFixture
 $missing = @(Get-DesktopCodeFixtureRuleNames $script:CurrentCodePrograms @('Test Ethernet','Test Wi-Fi','Any'))
 $script:RuleNames = @($script:RuleNames | Where-Object { $_ -notin $missing })
-Assert-DesktopCodeFirewallRejection 'Retired rules cannot replace coverage for every current executable path.' 'not enforcing'
+Assert-DesktopCodeFirewallRejection 'Retired rules cannot replace coverage for every current executable path.' 'no longer cover'
 
 Reset-DesktopCodeFirewallFixture
 $missing = @(Get-DesktopCodeFixtureRuleNames $script:CurrentCodePrograms[0] @('Test Ethernet','Test Wi-Fi','Any'))
@@ -330,4 +330,62 @@ $missing = Get-DesktopCodeFixtureRuleNames $script:OldCodePrograms[0] 'Test Wi-F
 $script:RuleNames = @($script:RuleNames | Where-Object { $_ -ne $missing })
 Assert-DesktopCodeFirewallRejection 'A reappearing executable must satisfy every current scope.' 'no longer cover'
 
-'38 offline firewall policy checks passed.'
+function Assert-NewProgramCoverageSignal([bool]$Expected) {
+    try { Assert-GuardCoverage $script:Specs $script:RuleNames }
+    catch {
+        if ([bool]$_.Exception.Data['NewProgramCoverageMissing'] -ne $Expected) { throw }
+        return
+    }
+    throw 'The firewall accepted an incomplete set of recorded rules.'
+}
+
+Reset-FirewallFixture $script:OldCodePrograms
+$script:Specs = @(Get-FirewallFixtureSpecifications ($script:OldCodePrograms + $script:CurrentCodePrograms))
+Assert-NewProgramCoverageSignal $true
+'PASS: Complete old blocks plus missing blocks for new executables trigger automatic repair.'
+
+Reset-FirewallFixture $script:OldCodePrograms
+$script:Specs = @(Get-FirewallFixtureSpecifications $script:CurrentCodePrograms)
+Assert-NewProgramCoverageSignal $true
+'PASS: Replacing an old worker at the same rule count still triggers automatic repair.'
+
+Reset-FirewallFixture ($script:OldCodePrograms + $script:CurrentCodePrograms)
+$missing = Get-DesktopCodeFixtureRuleNames $script:CurrentCodePrograms[0] 'Any'
+$script:RuleNames = @($script:RuleNames | Where-Object { $_ -ne $missing })
+Assert-NewProgramCoverageSignal $false
+'PASS: Partial coverage for an already recorded program stays a hard failure.'
+
+Reset-FirewallFixture $script:OldCodePrograms
+$script:Specs = @(Get-FirewallFixtureSpecifications ($script:OldCodePrograms + $script:CurrentCodePrograms))
+$broken = Get-DesktopCodeFixtureRuleNames $script:OldCodePrograms[0] 'Test Ethernet'
+$script:Rules[$broken].Enabled = 'False'
+Assert-NewProgramCoverageSignal $false
+'PASS: A disabled existing block cannot be classified as a new-program update.'
+
+if (!(Test-GuardRecordedProgramExists $PSCommandPath) -or
+    (Test-GuardRecordedProgramExists (Join-Path $PSScriptRoot ([guid]::NewGuid().ToString() + '\Missing.exe')))) {
+    throw 'An existing or absent recorded path was misclassified.'
+}
+'PASS: Recorded paths are tested without assuming that a missing parent directory exists.'
+
+& {
+    $cli = 'C:\Fixture\Cli\claude.exe'
+    function Test-GuardRecordedProgramExists([string]$Program) { $Program -ieq $cli }
+    $other = 'C:\Fixture\Desktop\Claude.exe'
+    Reset-FirewallFixture @($cli, $other)
+    $script:Specs = @(Get-FirewallFixtureSpecifications $other)
+    $evidence = Assert-GuardCoverage $script:Specs $script:RuleNames -IncludeEvidence
+    $ipv6 = (Get-GuardFirewallKey 'Any' $cli '' $script:GuardIpv6RemoteRange).ToUpperInvariant()
+    $disconnected = (Get-GuardFirewallKey 'Test Wi-Fi' $cli '' 'Any').ToUpperInvariant()
+    if ($evidence[$ipv6] -ne $true -or !$evidence.ContainsKey($disconnected) -or $evidence[$disconnected] -ne $false) {
+        throw 'The approved reader did not report the existing CLI scopes hidden from its PATH.'
+    }
+    'PASS: Coverage evidence includes a recorded installed CLI despite a different PATH.'
+
+    $missing = Get-DesktopCodeFixtureRuleNames $cli 'Any'
+    $script:RuleNames = @($script:RuleNames | Where-Object { $_ -ne $missing })
+    Assert-NewProgramCoverageSignal $false
+    'PASS: A missing IPv6 block for that recorded CLI is a hard failure.'
+}
+
+'45 offline firewall policy checks passed.'

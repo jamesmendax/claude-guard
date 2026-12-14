@@ -40,6 +40,14 @@ jobs:
           .\native\Test-CliProcessTree.ps1
           .\native\Test-EvidenceFreshness.ps1
 
+      - name: Check the native Swiss interface with simulated results
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = (Resolve-Path .\native\.build).Path
+          & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File .\native\Test-SwissFrontend.ps1 -BuildDirectory $build
+          if ($LASTEXITCODE -ne 0) { throw "Swiss interface tests failed with exit code $LASTEXITCODE." }
+
       - name: Run offline test suites (PowerShell 7)
         shell: pwsh
         run: |

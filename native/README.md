@@ -86,13 +86,21 @@ Version 2.0.1 prevents tray exit from interrupting an active guard, preserves ne
 - **Claude Desktop hygiene, MCP-safe quarantine & daily guardian UX**: Scans Classic and Microsoft Store MSIX Claude Desktop data directories and Windows auto-start entries (`HKCU\...\Run` and Store `StartupTask`), quarantines cache/cookies/session/logs to a 1-click restorable backup while strictly protecting `claude_desktop_config.json` (MCP config), adds auto-minimize-to-tray guarding with balloon alerts, one-click safe Claude process-tree stop (`--stop-claude`), and guarded Desktop shortcut creation (`--launch-desktop`).
 - **Live acceptance helper & optional Inno Setup script**: Adds `Verify-LiveGuard.ps1` (read-only host diagnostics + manual live-test checklist) and `installer/ClaudeGuardNative.iss`.
 
-## Unified 4-tab desktop interface
+## Native desktop interface
+
+Press Ctrl+1 through Ctrl+4 to open a page. Ctrl+Tab and Ctrl+Shift+Tab cycle through the pages. Changing the Guard language keeps the current check, draft exit policy and IPv4 visibility choice. Expand the check details to see the diagnostic message with addresses masked by default.
+
+The overview separates a verified route, a reachable exit, a matching exit policy, permission to start a client and monitoring of an existing session. A verified Desktop owner enables **Show Claude Desktop**. A request to launch a new client still goes through Guard's checks.
+
+If the active VPN adapter ID differs from the saved one, Guard requests confirmation when configuration is permitted. A matching name is insufficient. A newly discovered program on the saved VPN uses the normal repair and verification flow. After a confirmed shutdown and successful coverage repair, Guard checks status again. Starting a new session requires a fresh request.
+
+Windows can use `zh-CN` resources for the `zh-Hans-SG` preference. Guard checks the configured display language, preference order, installed resources, Windows fallback mapping, pending changes and home region. The overview keeps the display and resource names visible when this combination is accepted.
 
 | Tab | Capabilities |
 | --- | --- |
-| **Overview (`总览守卫`)** | Live 4-node Conduit Schematic (`Claude Desktop → Firewall Lock → VPN/TUN → Public Exit`), inline failure recovery guidance, hairline telemetry table, auto-minimize & IP reveal switches, one-click **Launch Claude Desktop**, **Launch CLI**, **Stop Claude**, and **Configure firewall**. |
+| **Overview (`守卫概览`)** | See session protection, exit connectivity, exit verification, VPN/TUN, proxy and firewall results. Review a failure, check again, configure the firewall, show a verified Desktop window, launch a client or stop Claude. |
 | **Exit Policy (`出口策略`)** | Enable/disable fail-closed IPv4 TLS exit checks (`claude.ai`, ISO country allowlist, dedicated VPS IPv4 allowlist with automatic masking, recheck interval, weak-network retry tolerance) plus live **Probe now** & **Add current IPv4**. |
-| **Desktop Hygiene (`桌面卫生`)** | Scan Classic & Store MSIX Claude Desktop folders, inspect Windows auto-start race risks, archive old cache/cookies/logs with strict `claude_desktop_config.json` (MCP) protection, 1-click restore from timestamped backups, and fingerprint-browser OAuth login tip. |
+| **Desktop Cleanup (`桌面端清理`)** | Scan Classic and Store installations, check Desktop startup separately from Guard tray startup, archive cache, cookies and logs, or restore a selected backup after confirmation. The MCP file `claude_desktop_config.json` stays in place. |
 | **System (`系统与维护`)** | Apply/refresh or remove Windows Firewall rules, create a guarded Desktop shortcut (`--launch-desktop`), install/disable the 5-minute background refresh task, configure optional temporary session time zone, open Windows Region/Input (`--region`) and Encrypted DNS (DoH) tools, verify SHA-256 checksums, open logs, export masked diagnostics, or uninstall. |
 
 The standalone region and input window also launches directly with `ClaudeGuardNative-2.1.2-x64.exe --region`, and guarded Desktop auto-launch works via `ClaudeGuardNative-2.1.2-x64.exe --launch-desktop`.
@@ -160,6 +168,20 @@ powershell.exe -NoProfile -File .\native\Test-DesktopCodeInventory.ps1
 .\native\Test-CliProcessTree.ps1
 .\native\Test-EvidenceFreshness.ps1
 ```
+
+### Isolated interface checks
+
+Use a fresh Windows PowerShell 5.1 STA process for the interface tests. Point the scripts at the same build folder. Set the process temporary directories to the test workspace before building. The interface fixture loads the GUI assembly without invoking its entry point. It supplies simulated results and in-memory settings, and renders the four WPF pages and both native dialog interiors in English and Chinese. Omit `-ScreenshotDirectory` for assertions only.
+
+```powershell
+$build = (Resolve-Path .\native\.build).Path
+$console = Join-Path $build 'ClaudeGuardNativeConsole-2.1.2-x64.exe'
+powershell.exe -NoProfile -NonInteractive -STA -File .\native\Test-SwissFrontend.ps1 -BuildDirectory $build -ScreenshotDirectory (Join-Path $build 'Screenshots')
+powershell.exe -NoProfile -NonInteractive -STA -File .\native\Test-ExitAndMonitor.ps1 -ConsoleExe $console -Isolated
+powershell.exe -NoProfile -NonInteractive -STA -File .\native\Test-LaunchWindow.ps1
+```
+
+Isolated mode omits binding to a host IPv4 interface and creating Windows shortcuts. The offscreen checks do not validate real launches, input focus in a displayed window, system tray behavior on a desktop, or live network and Windows changes.
 
 For live host read-only diagnostics and the manual live-acceptance checklist:
 

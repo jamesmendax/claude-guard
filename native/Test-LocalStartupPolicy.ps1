@@ -9,7 +9,8 @@ function Assert-LocalPolicy([bool]$Condition, [string]$Message) {
 $null = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $ConsolePath).Path)
 $compatibility = [Func[string,string[]]]{
     param($language)
-    if ($language -eq 'zh-Hans-SG') { return ,([string[]]@('zh-Hans-SG', 'zh-CN')) }
+    if ($language -in @('zh-Hans-SG', 'zh-SG')) { return ,([string[]]@($language, 'zh-CN')) }
+    if ($language -eq 'zh-Hans-CN') { return ,([string[]]@('zh-CN')) }
     return ,([string[]]@($language))
 }
 $configured = [ClaudeGuardNative.WindowsStartupRegion]::ResolveConfiguredDisplay('zh-CN', $true, '',
@@ -19,6 +20,59 @@ Assert-LocalPolicy ([ClaudeGuardNative.WindowsStartupRegion]::Evaluate($configur
 Assert-LocalPolicy ([ClaudeGuardNative.WindowsStartupRegion]::Evaluate('zh-Hans-CN', 'JP').Status -ceq 'Blocked') 'An actual mainland display choice must block.'
 Assert-LocalPolicy ([ClaudeGuardNative.WindowsStartupRegion]::Evaluate('en-US', 'CN').Status -ceq 'Blocked') 'Mainland Home Location must block independently.'
 Assert-LocalPolicy ([ClaudeGuardNative.WindowsStartupRegion]::Evaluate('', 'JP').Status -ceq 'Unverified') 'Unknown display choice must remain unverified.'
+
+$singaporePreferences = [string[]]@('ja', 'zh-Hans-SG', 'en-US')
+$chineseResources = [string[]]@('zh-CN', 'en-US')
+$conflict = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $true, 'zh-CN', $false,
+    $singaporePreferences, $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($conflict.Status -ceq 'Allowed' -and $conflict.WindowsDisplayLanguage -ceq 'zh-CN' -and
+    $conflict.WindowsUiResourceLanguage -ceq 'zh-CN' -and $conflict.WindowsHomeLocation -ceq 'JP' -and
+    $conflict.EnglishMessage -like '*Applications may still read the zh-CN override*') `
+    'A compatible Singapore preference may proceed while reporting the actual Chinese override and resource.'
+
+$equivalentConflict = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $true, 'zh-Hans-CN', $false,
+    $singaporePreferences, $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($equivalentConflict.Status -ceq 'Allowed' -and $equivalentConflict.WindowsDisplayLanguage -ceq 'zh-Hans-CN') `
+    'The explicit Chinese override spelling remains visible in the Singapore compatibility case.'
+
+$blockedMainland = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $true, 'zh-CN', $false,
+    $singaporePreferences, $chineseResources, $compatibility, 'CN')
+Assert-LocalPolicy ($blockedMainland.Status -ceq 'Blocked') 'Singapore compatibility cannot override a mainland Home Location.'
+$unknownRegion = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $true, 'zh-CN', $false,
+    $singaporePreferences, $chineseResources, $compatibility, '')
+Assert-LocalPolicy ($unknownRegion.Status -ne 'Allowed') 'Singapore compatibility requires a known Home Location.'
+$mainlandPreference = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $true, 'zh-CN', $false,
+    @('zh-Hans-SG', 'zh-CN', 'en-US'), $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($mainlandPreference.Status -ceq 'Blocked') 'An explicit mainland language preference retains the block.'
+$mainlandExtended = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $true, 'zh-CN', $false,
+    @('zh-Hans-SG', 'zh-Hans-CN-u-ca-gregory', 'en-US'), $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($mainlandExtended.Status -ceq 'Blocked') 'A mainland language preference with an extension retains the block.'
+$singaporeAlias = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $true, 'zh-CN', $false,
+    @('ja', 'zh-SG', 'en-US'), $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($singaporeAlias.Status -ceq 'Allowed') 'The Windows zh-SG alias is recognized as a Singapore preference.'
+$noSingapore = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $true, 'zh-CN', $false,
+    @('ja', 'en-US'), $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($noSingapore.Status -ceq 'Blocked') 'A Chinese display override without a Singapore preference remains blocked.'
+$unknownPreference = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $true, 'zh-CN', $false,
+    @('zh-Hans-SG', 'und'), $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($unknownPreference.Status -ceq 'Blocked') 'A partially unknown language list cannot claim Singapore compatibility.'
+$pending = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $true, 'zh-CN', $true,
+    $singaporePreferences, $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($pending.Status -ceq 'Unverified') 'A pending Windows language change remains unverified.'
+$unreadable = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $false, 'zh-CN', $false,
+    $singaporePreferences, $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($unreadable.Status -ceq 'Unverified') 'An unreadable Windows override remains unverified.'
+$wrongResource = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('en-US', $true, 'zh-CN', $false,
+    $singaporePreferences, $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($wrongResource.Status -ceq 'Unverified') 'A different active Windows resource cannot establish compatibility.'
+$incompatible = [Func[string,string[]]]{
+    param($language)
+    if ($language -in @('zh-Hans-SG', 'zh-SG')) { return ,([string[]]@('en-US')) }
+    return ,([string[]]@($language))
+}
+$incompatibleSingapore = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('zh-CN', $true, 'zh-CN', $false,
+    $singaporePreferences, $chineseResources, $incompatible, 'JP')
+Assert-LocalPolicy ($incompatibleSingapore.Status -ceq 'Blocked') 'A Singapore preference with a different resource keeps the block.'
 
 $tokens = $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'NativeGuard.ps1'), [ref]$tokens, [ref]$parseErrors)

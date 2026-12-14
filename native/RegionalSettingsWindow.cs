@@ -20,19 +20,28 @@ namespace ClaudeGuardNative
     {
         internal static readonly Color Ink = Color.FromArgb(23, 26, 26);
         internal static readonly Color Paper = Color.FromArgb(253, 253, 252);
+        internal static readonly Color Muted = Color.FromArgb(94, 99, 99);
+        internal static readonly Color SubtleSurface = Color.FromArgb(245, 246, 243);
         internal static readonly Color Rule = Color.FromArgb(166, 170, 169);
+        private static readonly Color Divider = Color.FromArgb(216, 220, 219);
 
         internal static void Style(Form form, int height)
         {
+            // These dialogs are authored in 96-DPI units. Scale the completed layout once,
+            // including the initial client area and footer, before the first display.
+            form.SuspendLayout();
             form.BackColor = Paper;
             form.ForeColor = Ink;
             form.Font = new Font("Segoe UI", 10F, FontStyle.Regular, GraphicsUnit.Point);
+            form.AutoScaleDimensions = new SizeF(96F, 96F);
+            form.AutoScaleMode = AutoScaleMode.Dpi;
             form.ClientSize = new Size(666, height);
         }
 
         internal static void StyleButton(Button button, bool primary)
         {
             button.AutoSize = true;
+            button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
             button.MinimumSize = new Size(0, 34);
             button.Padding = new Padding(9, 2, 9, 2);
             button.FlatStyle = FlatStyle.Flat;
@@ -43,6 +52,36 @@ namespace ClaudeGuardNative
             button.FlatAppearance.MouseDownBackColor = primary ? Color.Black : Color.FromArgb(219, 223, 221);
             button.ForeColor = primary ? Color.White : Ink;
             button.BackColor = primary ? Ink : Paper;
+            if (primary)
+            {
+                button.EnabledChanged += delegate
+                {
+                    button.BackColor = button.Enabled ? Ink : SubtleSurface;
+                    button.FlatAppearance.BorderColor = button.Enabled ? Ink : Divider;
+                };
+            }
+        }
+
+        internal static void StyleChoice(ComboBox selector)
+        {
+            selector.DrawMode = DrawMode.OwnerDrawFixed;
+            selector.BackColor = Paper;
+            selector.ForeColor = Ink;
+            selector.DrawItem += delegate(object sender, DrawItemEventArgs e)
+            {
+                e.DrawBackground();
+                if (e.Index >= 0 && e.Index < selector.Items.Count)
+                {
+                    var area = Rectangle.Inflate(e.Bounds, -3, 0);
+                    TextRenderer.DrawText(e.Graphics, selector.GetItemText(selector.Items[e.Index]),
+                        e.Font, area, e.ForeColor, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                        TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                }
+                e.DrawFocusRectangle();
+            };
+            EventHandler updateHeight = delegate { selector.ItemHeight = selector.Font.Height + 4; };
+            selector.FontChanged += updateHeight;
+            selector.HandleCreated += updateHeight;
         }
 
         internal static Label Section(string text, Control parent)
@@ -53,6 +92,33 @@ namespace ClaudeGuardNative
                 Font = new Font(parent.Font.FontFamily, 14F, FontStyle.Bold),
                 ForeColor = Ink, Margin = new Padding(3, 1, 3, 15)
             };
+        }
+
+        internal static Control FooterRule()
+        {
+            return new Panel
+            {
+                Height = 1,
+                Anchor = AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = Divider,
+                Margin = new Padding(3, 5, 3, 8)
+            };
+        }
+
+        internal static void WrapText(Label label, Control container)
+        {
+            label.AutoSize = true;
+            label.UseMnemonic = false;
+            label.Dock = DockStyle.Top;
+            EventHandler updateWidth = delegate
+            {
+                int width = container.ClientSize.Width - container.Padding.Horizontal - label.Margin.Horizontal;
+                var maximum = new Size(Math.Max(1, width), 0);
+                if (label.MaximumSize != maximum)
+                    label.MaximumSize = maximum;
+            };
+            container.ClientSizeChanged += updateWidth;
+            updateWidth(container, EventArgs.Empty);
         }
     }
 
@@ -78,18 +144,22 @@ namespace ClaudeGuardNative
         private readonly Label message = new Label
         {
             AccessibleName = UiStrings.T("Regional settings status", "区域设置状态"),
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft
+            ForeColor = SwissDialog.Muted,
+            Margin = new Padding(3, 9, 3, 5)
         };
         private string currentOverride;
         private bool busy;
 
-        public RegionalSettingsWindow()
+        public RegionalSettingsWindow() : this(FindEdge())
+        {
+        }
+
+        internal RegionalSettingsWindow(string edgePath)
         {
             Text = UiStrings.T("Windows regional settings", "Windows 区域设置");
             SwissDialog.Style(this, 480);
+            SwissDialog.StyleChoice(keyboards);
             SwissDialog.StyleButton(apply, true);
-            AutoScaleMode = AutoScaleMode.Font;
             MinimumSize = SizeFromClientSize(new Size(560, 390));
             StartPosition = FormStartPosition.CenterParent;
             ShowInTaskbar = false;
@@ -101,7 +171,7 @@ namespace ClaudeGuardNative
                 Padding = new Padding(24),
                 Dock = DockStyle.Fill,
                 ColumnCount = 2,
-                RowCount = 6
+                RowCount = 7
             };
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             content.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -109,27 +179,31 @@ namespace ClaudeGuardNative
             content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 62));
+            content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             AddFullRow(content, SwissDialog.Section(UiStrings.T("Region and language", "区域与语言"), this), 0);
-            overview.BackColor = Color.FromArgb(245, 246, 243);
+            overview.BackColor = SwissDialog.SubtleSurface;
             overview.ForeColor = SwissDialog.Ink;
             overview.BorderStyle = BorderStyle.FixedSingle;
+            // Let the percentage row shrink. The native text box scrolls its contents.
+            overview.AutoSize = false;
             keyboards.Margin = new Padding(3, 7, 10, 3);
             AddFullRow(content, overview, 1);
-            AddFullRow(content, new Label { AutoSize = true, Text = UiStrings.T("Default input method", "默认输入法"), Margin = new Padding(3, 12, 0, 5) }, 2);
+            AddFullRow(content, new Label { AutoSize = true, Text = UiStrings.T("Default &input method", "默认输入法(&I)"), Margin = new Padding(3, 12, 0, 5) }, 2);
             content.Controls.Add(keyboards, 0, 3);
             content.Controls.Add(apply, 1, 3);
+            SwissDialog.WrapText(message, content);
             AddFullRow(content, message, 4);
+            AddFullRow(content, SwissDialog.FooterRule(), 5);
 
-            var links = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var links = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty, WrapContents = true };
             links.Controls.Add(refresh);
             links.Controls.Add(MakeLink(UiStrings.T("Region and &language", "区域和语言(&L)"), delegate { OpenSettings("ms-settings:regionlanguage"); }));
             links.Controls.Add(MakeLink(UiStrings.T("Date and &time", "日期和时间(&T)"), delegate { OpenSettings("ms-settings:dateandtime"); }));
-            string edge = FindEdge();
-            if (edge != null)
-                links.Controls.Add(MakeLink(UiStrings.T("&Edge languages", "Edge 语言(&E)"), delegate { OpenSettings(edge, "edge://settings/languages"); }));
-            AddFullRow(content, links, 5);
+            if (edgePath != null)
+                links.Controls.Add(MakeLink(UiStrings.T("&Edge languages", "Edge 语言(&E)"), delegate { OpenSettings(edgePath, "edge://settings/languages"); }));
+            AddFullRow(content, links, 6);
             Controls.Add(content);
 
             refresh.Click += async delegate { await UpdateSettings(null, false); };
@@ -140,6 +214,8 @@ namespace ClaudeGuardNative
                 if (choice != null && apply.Enabled)
                     await UpdateSettings(choice.Tip, true);
             };
+            ResumeLayout(false);
+            PerformLayout();
             UpdateButtons();
         }
 
@@ -211,16 +287,7 @@ namespace ClaudeGuardNative
                 RegionalSnapshot snapshot = await Task.Run(() => ReadSettings(requestedTip, changeDefault));
                 if (IsDisposed)
                     return;
-                currentOverride = snapshot.Override;
-                overview.Text = snapshot.Summary;
-                keyboards.Items.Clear();
-                foreach (KeyboardChoice choice in snapshot.Keyboards)
-                {
-                    int index = keyboards.Items.Add(choice);
-                    if (String.Equals(choice.Tip, currentOverride, StringComparison.OrdinalIgnoreCase))
-                        keyboards.SelectedIndex = index;
-                }
-                message.Text = snapshot.Message;
+                PresentSnapshot(snapshot);
             }
             catch (Exception)
             {
@@ -238,6 +305,21 @@ namespace ClaudeGuardNative
                 if (!IsDisposed)
                     UpdateButtons();
             }
+        }
+
+        internal void PresentSnapshot(RegionalSnapshot snapshot)
+        {
+            currentOverride = snapshot.Override;
+            overview.Text = snapshot.Summary;
+            keyboards.Items.Clear();
+            foreach (KeyboardChoice choice in snapshot.Keyboards)
+            {
+                int index = keyboards.Items.Add(choice);
+                if (String.Equals(choice.Tip, currentOverride, StringComparison.OrdinalIgnoreCase))
+                    keyboards.SelectedIndex = index;
+            }
+            message.Text = snapshot.Message;
+            UpdateButtons();
         }
 
         private static RegionalSnapshot ReadSettings(string requestedTip, bool changeDefault)
@@ -290,7 +372,7 @@ namespace ClaudeGuardNative
         private static RegionalSnapshot ReadSnapshot(PowerShell shell)
         {
             var snapshot = new RegionalSnapshot();
-            snapshot.Keyboards.Add(new KeyboardChoice("", "Let Windows choose from the language list"));
+            snapshot.Keyboards.Add(new KeyboardChoice("", UiStrings.T("Let Windows choose from the language list", "让 Windows 从语言列表中选择")));
             var languages = new List<string>();
             var tips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (PSObject result in Read(shell, "Get-WinUserLanguageList"))
@@ -373,10 +455,10 @@ namespace ClaudeGuardNative
         {
             IntPtr layout = IntPtr.Zero;
             if (!SystemParametersInfo(GetDefaultInputLanguage, 0, ref layout, 0) || layout == IntPtr.Zero)
-                return "Unavailable";
+                return UiStrings.T("Unavailable", "不可用");
             int languageId = (int)(layout.ToInt64() & 0xffff);
             try { return CultureInfo.GetCultureInfo(languageId).DisplayName; }
-            catch (CultureNotFoundException) { return "Windows keyboard language " + languageId.ToString("X4"); }
+            catch (CultureNotFoundException) { return UiStrings.T("Windows keyboard language ", "Windows 键盘语言 ") + languageId.ToString("X4"); }
         }
 
         private static CultureInfo ReadRegionalFormat()
@@ -408,7 +490,7 @@ namespace ClaudeGuardNative
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetUserDefaultLocaleName(StringBuilder localeName, int size);
 
-        private sealed class KeyboardChoice
+        internal sealed class KeyboardChoice
         {
             internal readonly string Tip;
             internal readonly string Caption;
@@ -425,7 +507,7 @@ namespace ClaudeGuardNative
             }
         }
 
-        private sealed class RegionalSnapshot
+        internal sealed class RegionalSnapshot
         {
             internal readonly List<KeyboardChoice> Keyboards = new List<KeyboardChoice>();
             internal string Override;
