@@ -12,7 +12,6 @@ namespace ClaudeGuardNative
     {
         private readonly TextBlock titleText = new TextBlock();
         private readonly TextBlock subtitleText = new TextBlock();
-        private readonly TextBlock mcpBadgeText = new TextBlock();
 
         private readonly TextBlock keyDataDir = new TextBlock();
         private readonly TextBlock valDataDirMain = new TextBlock();
@@ -28,22 +27,30 @@ namespace ClaudeGuardNative
         private readonly ComboBox backupCombo = new ComboBox();
         private readonly Button restoreBtn = new Button();
 
-        private readonly TextBlock oauthTipTitle = new TextBlock();
-        private readonly TextBlock oauthTipBody = new TextBlock();
+        private readonly TextBlock startupTipTitle = new TextBlock();
+        private readonly TextBlock startupTipBody = new TextBlock();
 
         private readonly Button refreshBtn = new Button();
         private readonly Button startupBtn = new Button();
         private readonly Button openFolderBtn = new Button();
         private readonly Button quarantineBtn = new Button();
 
+        private readonly Func<DesktopHygieneReport> scanReport;
         private DesktopHygieneReport currentReport;
+        private string scanError;
 
         internal event Action HygieneChanged;
 
         private readonly StackPanel body;
 
         internal DesktopHygienePage()
+            : this(DesktopHygiene.Scan)
         {
+        }
+
+        internal DesktopHygienePage(Func<DesktopHygieneReport> scanReport)
+        {
+            this.scanReport = scanReport;
             Margin = new Thickness(32, 24, 30, 18);
             body = PageLayout.CreateBody(this);
 
@@ -58,40 +65,17 @@ namespace ClaudeGuardNative
 
         private void BuildHeader()
         {
-            var header = new Grid { Margin = new Thickness(0, 0, 0, 14) };
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var left = new StackPanel();
+            var header = new StackPanel { Margin = new Thickness(0, 0, 0, 14) };
             titleText.FontSize = 28;
             titleText.FontWeight = FontWeights.Bold;
             titleText.Foreground = BrushFrom("#171A1A");
+            titleText.TextWrapping = TextWrapping.Wrap;
             subtitleText.FontSize = 13.5;
             subtitleText.Foreground = BrushFrom("#5E6363");
             subtitleText.Margin = new Thickness(0, 3, 0, 0);
             subtitleText.TextWrapping = TextWrapping.Wrap;
-            left.Children.Add(titleText);
-            left.Children.Add(subtitleText);
-            Grid.SetColumn(left, 0);
-            header.Children.Add(left);
-
-            var badge = new Border
-            {
-                Background = BrushFrom("#ECFDF3"),
-                BorderBrush = BrushFrom("#BBF7D0"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(12),
-                Padding = new Thickness(10, 3, 10, 3),
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(12, 2, 0, 0)
-            };
-            mcpBadgeText.FontSize = 12;
-            mcpBadgeText.FontWeight = FontWeights.SemiBold;
-            mcpBadgeText.Foreground = BrushFrom("#166149");
-            badge.Child = mcpBadgeText;
-            Grid.SetColumn(badge, 1);
-            header.Children.Add(badge);
-
+            header.Children.Add(titleText);
+            header.Children.Add(subtitleText);
             body.Children.Add(header);
         }
 
@@ -109,15 +93,16 @@ namespace ClaudeGuardNative
             var stack = new StackPanel();
 
             // Row 1: Data directories
-            var r1Val = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            var r1Val = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             valDataDirMain.TextWrapping = valDataDirSub.TextWrapping = TextWrapping.Wrap;
+            valDataDirMain.TextAlignment = valDataDirSub.TextAlignment = TextAlignment.Right;
             valMcp.TextWrapping = valStartup.TextWrapping = TextWrapping.Wrap;
             valDataDirMain.FontSize = 13.5;
             valDataDirMain.FontWeight = FontWeights.Medium;
             valDataDirMain.Foreground = BrushFrom("#171A1A");
             valDataDirSub.FontSize = 12;
             valDataDirSub.Foreground = BrushFrom("#5E6363");
-            valDataDirSub.Margin = new Thickness(7, 0, 0, 0);
+            valDataDirSub.Margin = new Thickness(0, 2, 0, 0);
             r1Val.Children.Add(valDataDirMain);
             r1Val.Children.Add(valDataDirSub);
             stack.Children.Add(WrapRow(1, keyDataDir, r1Val, false));
@@ -125,6 +110,7 @@ namespace ClaudeGuardNative
             // Row 2: MCP config
             valMcp.FontSize = 13.5;
             valMcp.FontWeight = FontWeights.Medium;
+            valMcp.TextAlignment = TextAlignment.Right;
             valMcp.HorizontalAlignment = HorizontalAlignment.Right;
             valMcp.VerticalAlignment = VerticalAlignment.Center;
             stack.Children.Add(WrapRow(2, keyMcp, valMcp, false));
@@ -132,6 +118,7 @@ namespace ClaudeGuardNative
             // Row 3: Startup check
             valStartup.FontSize = 13.5;
             valStartup.FontWeight = FontWeights.Medium;
+            valStartup.TextAlignment = TextAlignment.Right;
             valStartup.HorizontalAlignment = HorizontalAlignment.Right;
             valStartup.VerticalAlignment = VerticalAlignment.Center;
             stack.Children.Add(WrapRow(3, keyStartup, valStartup, false));
@@ -143,6 +130,11 @@ namespace ClaudeGuardNative
             backupCombo.Width = 264;
             backupCombo.FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI");
             backupCombo.Margin = new Thickness(0, 0, 8, 0);
+            backupCombo.SelectionChanged += delegate
+            {
+                var selection = backupCombo.SelectedItem as BackupDisplayItem;
+                backupCombo.ToolTip = selection == null ? null : selection.FullPath;
+            };
 
             restoreBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
             restoreBtn.Click += delegate { RestoreSelected(); };
@@ -164,7 +156,7 @@ namespace ClaudeGuardNative
                 BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1)
             };
             var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(274) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             keyBlock.FontSize = 13.5;
@@ -172,7 +164,6 @@ namespace ClaudeGuardNative
             keyBlock.VerticalAlignment = VerticalAlignment.Center;
             keyBlock.Margin = new Thickness(33, 0, 14, 0);
             keyBlock.TextWrapping = TextWrapping.Wrap;
-            keyBlock.MaxWidth = 180;
             grid.Children.Add(PageLayout.Number(index));
             Grid.SetColumn(keyBlock, 0);
             grid.Children.Add(keyBlock);
@@ -195,16 +186,17 @@ namespace ClaudeGuardNative
                 Padding = new Thickness(14, 11, 14, 11)
             };
             var stack = new StackPanel();
-            oauthTipTitle.FontSize = 12;
-            oauthTipTitle.FontWeight = FontWeights.SemiBold;
-            oauthTipTitle.Foreground = BrushFrom("#171A1A");
-            oauthTipBody.FontSize = 12;
-            oauthTipBody.Foreground = BrushFrom("#404545");
-            oauthTipBody.TextWrapping = TextWrapping.Wrap;
-            oauthTipBody.LineHeight = 18;
-            oauthTipBody.Margin = new Thickness(0, 3, 0, 0);
-            stack.Children.Add(oauthTipTitle);
-            stack.Children.Add(oauthTipBody);
+            startupTipTitle.FontSize = 12;
+            startupTipTitle.FontWeight = FontWeights.SemiBold;
+            startupTipTitle.Foreground = BrushFrom("#171A1A");
+            startupTipTitle.TextWrapping = TextWrapping.Wrap;
+            startupTipBody.FontSize = 12;
+            startupTipBody.Foreground = BrushFrom("#404545");
+            startupTipBody.TextWrapping = TextWrapping.Wrap;
+            startupTipBody.LineHeight = 18;
+            startupTipBody.Margin = new Thickness(0, 3, 0, 0);
+            stack.Children.Add(startupTipTitle);
+            stack.Children.Add(startupTipBody);
             box.Child = stack;
 
             body.Children.Add(box);
@@ -254,27 +246,26 @@ namespace ClaudeGuardNative
 
         internal void ApplyLocalization()
         {
-            titleText.Text = UiStrings.T("Claude Desktop hygiene & restorable quarantine", "Claude Desktop 卫生与可恢复清理");
+            titleText.Text = UiStrings.T("Claude Desktop cleanup", "Claude Desktop 清理");
             subtitleText.Text = UiStrings.T(
-                "Archive old cache, cookies, and session logs; MCP configuration is strictly preserved with 1-click restore.",
-                "归档旧缓存、Cookie 与会话日志；强制跳过并保护 MCP 配置，随时可一键还原");
-            mcpBadgeText.Text = UiStrings.T("MCP config locked & safe", "MCP 配置已锁定保护");
+                "Archive cookies, cache and session logs for later restore. Guard leaves the MCP configuration file in place.",
+                "归档 Cookie、缓存和会话日志，之后可从备份还原。MCP 配置文件会保留在原处。");
 
-            keyDataDir.Text = UiStrings.T("Claude Desktop data directories", "Desktop 数据目录");
+            keyDataDir.Text = UiStrings.T("Desktop data folders", "桌面端数据目录");
             keyMcp.Text = "claude_desktop_config.json";
-            keyStartup.Text = UiStrings.T("Claude Desktop startup at sign-in", "Claude Desktop 开机自启");
-            keyBackup.Text = UiStrings.T("Restorable quarantine backups", "历史归档备份");
+            keyStartup.Text = UiStrings.T("Start Claude Desktop at sign-in", "登录 Windows 时启动 Claude Desktop");
+            keyBackup.Text = UiStrings.T("Available backups", "可还原的备份");
 
-            restoreBtn.Content = UiStrings.T("Restore", "一键还原");
-            oauthTipTitle.Text = UiStrings.T("Fingerprint browser OAuth login tip", "指纹浏览器登录提示");
-            oauthTipBody.Text = UiStrings.T(
-                "Clicking Log in inside Claude Desktop opens your Windows default browser. Copy the OAuth URL into your fingerprint browser to authorize cleanly, then allow the callback back to Claude Desktop.",
-                "桌面端点击 Log in 会默认唤起系统浏览器。如需在指纹浏览器中完成授权，可复制登录链接贴入指纹浏览器后再回调回桌面端。");
+            restoreBtn.Content = UiStrings.T("Restore…", "还原…");
+            startupTipTitle.Text = UiStrings.T("Which app starts at sign-in?", "登录时启动的是哪个程序？");
+            startupTipBody.Text = UiStrings.T(
+                "This check covers Claude Desktop. Starting Guard in the system tray does not start Claude Desktop or begin monitoring a session.",
+                "这里只检查 Claude Desktop 的自启设置。Guard 随 Windows 启动并显示在托盘时，不会自动打开 Claude Desktop，也不代表已有会话受到保护。");
 
             refreshBtn.Content = UiStrings.T("Rescan", "刷新扫描");
-            startupBtn.Content = UiStrings.T("Startup settings", "开机自启设置");
+            startupBtn.Content = UiStrings.T("Windows Startup apps", "Windows 启动应用");
             openFolderBtn.Content = UiStrings.T("Backup folder", "打开备份目录");
-            quarantineBtn.Content = UiStrings.T("Quarantine cache (keep MCP)", "归档清理（保留 MCP）");
+            quarantineBtn.Content = UiStrings.T("Archive data (keep MCP)…", "归档清理（保留 MCP）…");
 
             RenderReport();
         }
@@ -283,24 +274,32 @@ namespace ClaudeGuardNative
         {
             try
             {
-                currentReport = DesktopHygiene.Scan();
+                currentReport = scanReport();
+                scanError = null;
                 RenderReport();
             }
             catch (Exception error)
             {
                 currentReport = null;
-                valDataDirMain.Text = error.Message;
-                valDataDirMain.Foreground = BrushFrom("#C92C1A");
-                valDataDirSub.Text = "";
-                quarantineBtn.IsEnabled = false;
-                restoreBtn.IsEnabled = false;
+                scanError = error.Message;
+                RenderReport();
             }
         }
 
         private void RenderReport()
         {
             if (currentReport == null)
+            {
+                string unavailable = UiStrings.T("Unavailable", "暂无结果");
+                valDataDirMain.Text = scanError == null ? unavailable : UiStrings.T("Scan failed", "扫描失败");
+                valDataDirMain.Foreground = BrushFrom(scanError == null ? "#5E6363" : "#C92C1A");
+                valDataDirSub.Text = scanError ?? "";
+                valMcp.Text = valStartup.Text = unavailable;
+                valMcp.Foreground = valStartup.Foreground = BrushFrom("#5E6363");
+                RenderBackups();
+                quarantineBtn.IsEnabled = false;
                 return;
+            }
 
             int existingDirs = 0;
             int cleanableCount = 0;
@@ -339,47 +338,62 @@ namespace ClaudeGuardNative
 
             if (anyMcp)
             {
-                valMcp.Text = UiStrings.T("Detected · strictly preserved", "已检测到 · 强制保留不移动");
+                valMcp.Text = UiStrings.T("Detected · preserved during cleanup", "已检测到，清理时保留");
                 valMcp.Foreground = BrushFrom("#166149");
             }
             else
             {
-                valMcp.Text = UiStrings.T("Not present (always protected if created)", "未检测到（始终强制跳过保护）");
+                valMcp.Text = UiStrings.T("Not found · excluded from cleanup", "未检测到，清理时始终跳过");
                 valMcp.Foreground = BrushFrom("#5E6363");
             }
 
             if (currentReport.HasAutoStartEnabled)
             {
-                valStartup.Text = UiStrings.T("Active — recommend disabling in Startup apps", "已启用开机自启 · 建议立即关闭");
-                valStartup.Foreground = BrushFrom("#B45309");
+                valStartup.Text = UiStrings.T("Enabled. Review in Windows Startup apps.", "已启用。可在 Windows 启动应用中查看。");
+                valStartup.Foreground = BrushFrom("#9C540C");
             }
             else
             {
-                valStartup.Text = UiStrings.T("Disabled (won't race ahead of TUN)", "未启用（不会在 Bettbox 前抢跑）");
+                valStartup.Text = UiStrings.T("Disabled", "未启用");
                 valStartup.Foreground = BrushFrom("#166149");
             }
 
+            RenderBackups();
+            quarantineBtn.IsEnabled = cleanableCount > 0;
+        }
+
+        private void RenderBackups()
+        {
+            var previous = backupCombo.SelectedItem as BackupDisplayItem;
+            int selectedIndex = 0;
             backupCombo.Items.Clear();
-            foreach (string backupPath in currentReport.Backups)
-                backupCombo.Items.Add(new BackupDisplayItem(backupPath));
+            if (currentReport != null)
+            {
+                foreach (string backupPath in currentReport.Backups)
+                {
+                    if (previous != null && String.Equals(backupPath, previous.FullPath, StringComparison.OrdinalIgnoreCase))
+                        selectedIndex = backupCombo.Items.Count;
+                    backupCombo.Items.Add(new BackupDisplayItem(backupPath));
+                }
+            }
 
             if (backupCombo.Items.Count > 0)
             {
                 backupCombo.FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI");
-                backupCombo.SelectedIndex = 0;
+                backupCombo.SelectedIndex = selectedIndex;
                 backupCombo.IsEnabled = true;
                 restoreBtn.IsEnabled = true;
             }
             else
             {
                 backupCombo.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
-                backupCombo.Items.Add(UiStrings.T("No backups yet", "暂无归档备份"));
+                backupCombo.Items.Add(currentReport == null
+                    ? UiStrings.T("Unavailable", "暂无结果")
+                    : UiStrings.T("No backups yet", "暂无归档备份"));
                 backupCombo.SelectedIndex = 0;
                 backupCombo.IsEnabled = false;
                 restoreBtn.IsEnabled = false;
             }
-
-            quarantineBtn.IsEnabled = cleanableCount > 0;
         }
 
         private void RunQuarantine()

@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-param([string]$ConsolePath = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.2-x64.exe'))
+param([string]$ConsolePath = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.2.16-x64.exe'))
 $ErrorActionPreference = 'Stop'
 
 function Assert-LocalPolicy([bool]$Condition, [string]$Message) {
@@ -7,18 +7,81 @@ function Assert-LocalPolicy([bool]$Condition, [string]$Message) {
 }
 
 $null = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $ConsolePath).Path)
+$resources = @([Globalization.CultureInfo]::GetCultures([Globalization.CultureTypes]::SpecificCultures) | Where-Object {
+    $_.TwoLetterISOLanguageName -eq 'zh' -and $_.Name.Split('-').Length -eq 2 -and
+        [Globalization.RegionInfo]::new($_.Name).EnglishName -eq 'China'
+})
+if ($resources.Count -ne 1) { throw 'Windows did not provide an unambiguous test resource.' }
+$resourceCulture = $resources[0]
+$resourceTag = $resourceCulture.Name
+$resourceRegion = [Globalization.RegionInfo]::new($resourceCulture.LCID).TwoLetterISORegionName
+$scriptTag = $resourceCulture.TwoLetterISOLanguageName + '-Hans-' + $resourceRegion
 $compatibility = [Func[string,string[]]]{
     param($language)
-    if ($language -eq 'zh-Hans-SG') { return ,([string[]]@('zh-Hans-SG', 'zh-CN')) }
+    if ($language -in @('zh-Hans-SG', 'zh-SG')) { return ,([string[]]@($language, $resourceTag)) }
+    if ($language -eq $scriptTag) { return ,([string[]]@($resourceTag)) }
     return ,([string[]]@($language))
 }
-$configured = [ClaudeGuardNative.WindowsStartupRegion]::ResolveConfiguredDisplay('zh-CN', $true, '',
-    $false, @('zh-Hans-SG', 'en-US'), @('zh-CN', 'en-US'), $compatibility)
+$configured = [ClaudeGuardNative.WindowsStartupRegion]::ResolveConfiguredDisplay($resourceTag, $true, '',
+    $false, @('zh-Hans-SG', 'en-US'), @($resourceTag, 'en-US'), $compatibility)
 Assert-LocalPolicy ($configured -ceq 'zh-Hans-SG') 'A Singapore display preference must retain its identity when it uses mainland UI resources.'
 Assert-LocalPolicy ([ClaudeGuardNative.WindowsStartupRegion]::Evaluate($configured, 'JP').Status -ceq 'Allowed') 'Singapore display with Japan Home Location must pass.'
-Assert-LocalPolicy ([ClaudeGuardNative.WindowsStartupRegion]::Evaluate('zh-Hans-CN', 'JP').Status -ceq 'Blocked') 'An actual mainland display choice must block.'
-Assert-LocalPolicy ([ClaudeGuardNative.WindowsStartupRegion]::Evaluate('en-US', 'CN').Status -ceq 'Blocked') 'Mainland Home Location must block independently.'
+Assert-LocalPolicy ([ClaudeGuardNative.WindowsStartupRegion]::Evaluate($scriptTag, 'JP').Status -ceq 'Blocked') 'An actual mainland display choice must block.'
+Assert-LocalPolicy ([ClaudeGuardNative.WindowsStartupRegion]::Evaluate('en-US', $resourceRegion).Status -ceq 'Blocked') 'Mainland Home Location must block independently.'
 Assert-LocalPolicy ([ClaudeGuardNative.WindowsStartupRegion]::Evaluate('', 'JP').Status -ceq 'Unverified') 'Unknown display choice must remain unverified.'
+
+$singaporePreferences = [string[]]@('ja', 'zh-Hans-SG', 'en-US')
+$chineseResources = [string[]]@($resourceTag, 'en-US')
+$conflict = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $true, $resourceTag, $false,
+    $singaporePreferences, $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($conflict.Status -ceq 'Allowed' -and $conflict.WindowsDisplayLanguage -ceq $resourceTag -and
+    $conflict.WindowsUiResourceLanguage -ceq $resourceTag -and $conflict.WindowsHomeLocation -ceq 'JP' -and
+    $conflict.EnglishMessage -like '*Applications may still read the mainland Chinese display override*') `
+    'A compatible Singapore preference may proceed while reporting the actual Chinese override and resource.'
+
+$equivalentConflict = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $true, $scriptTag, $false,
+    $singaporePreferences, $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($equivalentConflict.Status -ceq 'Allowed' -and $equivalentConflict.WindowsDisplayLanguage -ceq $scriptTag) `
+    'The explicit Chinese override spelling remains visible in the Singapore compatibility case.'
+
+$blockedMainland = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $true, $resourceTag, $false,
+    $singaporePreferences, $chineseResources, $compatibility, $resourceRegion)
+Assert-LocalPolicy ($blockedMainland.Status -ceq 'Blocked') 'Singapore compatibility cannot override a mainland Home Location.'
+$unknownRegion = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $true, $resourceTag, $false,
+    $singaporePreferences, $chineseResources, $compatibility, '')
+Assert-LocalPolicy ($unknownRegion.Status -ne 'Allowed') 'Singapore compatibility requires a known Home Location.'
+$mainlandPreference = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $true, $resourceTag, $false,
+    @('zh-Hans-SG', $resourceTag, 'en-US'), $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($mainlandPreference.Status -ceq 'Blocked') 'An explicit mainland language preference retains the block.'
+$mainlandExtended = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $true, $resourceTag, $false,
+    @('zh-Hans-SG', ($scriptTag + '-u-ca-gregory'), 'en-US'), $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($mainlandExtended.Status -ceq 'Blocked') 'A mainland language preference with an extension retains the block.'
+$singaporeAlias = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $true, $resourceTag, $false,
+    @('ja', 'zh-SG', 'en-US'), $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($singaporeAlias.Status -ceq 'Allowed') 'The Windows zh-SG alias is recognized as a Singapore preference.'
+$noSingapore = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $true, $resourceTag, $false,
+    @('ja', 'en-US'), $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($noSingapore.Status -ceq 'Blocked') 'A Chinese display override without a Singapore preference remains blocked.'
+$unknownPreference = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $true, $resourceTag, $false,
+    @('zh-Hans-SG', 'und'), $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($unknownPreference.Status -ceq 'Blocked') 'A partially unknown language list cannot claim Singapore compatibility.'
+$pending = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $true, $resourceTag, $true,
+    $singaporePreferences, $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($pending.Status -ceq 'Unverified') 'A pending Windows language change remains unverified.'
+$unreadable = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $false, $resourceTag, $false,
+    $singaporePreferences, $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($unreadable.Status -ceq 'Unverified') 'An unreadable Windows override remains unverified.'
+$wrongResource = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration('en-US', $true, $resourceTag, $false,
+    $singaporePreferences, $chineseResources, $compatibility, 'JP')
+Assert-LocalPolicy ($wrongResource.Status -ceq 'Unverified') 'A different active Windows resource cannot establish compatibility.'
+$incompatible = [Func[string,string[]]]{
+    param($language)
+    if ($language -in @('zh-Hans-SG', 'zh-SG')) { return ,([string[]]@('en-US')) }
+    return ,([string[]]@($language))
+}
+$incompatibleSingapore = [ClaudeGuardNative.WindowsStartupRegion]::EvaluateConfiguration($resourceTag, $true, $resourceTag, $false,
+    $singaporePreferences, $chineseResources, $incompatible, 'JP')
+Assert-LocalPolicy ($incompatibleSingapore.Status -ceq 'Blocked') 'A Singapore preference with a different resource keeps the block.'
 
 $tokens = $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'NativeGuard.ps1'), [ref]$tokens, [ref]$parseErrors)
@@ -32,11 +95,11 @@ foreach ($definition in $ast.FindAll({
 }
 function Assert-GuardNativeFolder {}
 function Get-GuardNativeOwner { 'fixture-owner' }
-function Get-GuardStartupRegion { [ClaudeGuardNative.WindowsStartupRegion]::Evaluate('en-US', 'CN') }
+function Get-GuardStartupRegion { [ClaudeGuardNative.WindowsStartupRegion]::Evaluate('en-US', $resourceRegion) }
 
 $regionalFailure = try { Assert-GuardStartupRegion } catch { $_.Exception }
 Assert-LocalPolicy ($regionalFailure.Data['RegionalStatus'] -ceq 'Blocked' -and
-    $regionalFailure.Data['WindowsHomeLocation'] -ceq 'CN') 'The launch check must carry the regional failure details.'
+    $regionalFailure.Data['WindowsHomeLocation'] -ceq $resourceRegion) 'The launch check must carry the regional failure details.'
 
 $directory = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('guard-local-policy-' + [guid]::NewGuid())))
 $script:GuardState = Join-Path $directory.FullName 'firewall.json'

@@ -1,3 +1,13 @@
-/out/
-/evidence/
-/coverage/
+native/.build/
+*.log
+*.user
+*.pdb
+*.bak
+*.tmp
+*.exe
+*.zip
+*.bin
+*.json
+*.yml
+*.yaml
+.env*

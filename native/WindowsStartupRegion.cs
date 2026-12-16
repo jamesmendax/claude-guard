@@ -26,7 +26,25 @@ namespace ClaudeGuardNative
     // User-level Windows display language and Home Location, not process culture, input, exit or time zone.
     public static class WindowsStartupRegion
     {
-        private const ushort MainlandSimplifiedChineseUiLanguage = 0x0804;
+        // These values are for rejecting an incompatible Windows resource only.
+        // They are never used to select a locale or to change a preference.
+        private static readonly CultureInfo MainlandResource =
+            CultureInfo.GetCultures(CultureTypes.SpecificCultures).Single(c =>
+                c.TwoLetterISOLanguageName == "zh" && c.Name.Split('-').Length == 2 &&
+                new RegionInfo(c.Name).EnglishName == "China");
+        private static readonly RegionInfo RestrictedHome = new RegionInfo(MainlandResource.Name);
+        private static readonly string MainlandRegion = RestrictedHome.TwoLetterISORegionName;
+
+        private static bool IsRestrictedNumericRegion(int value)
+        {
+            // SYSGEOTYPE.GEO_ISO_UN_NUMBER. A missing mapping never authorizes a numeric input.
+            const int GeoUnitedNationsNumber = 0x000C;
+            var number = new StringBuilder(16);
+            int expected;
+            return GetGeoInfoW(RestrictedHome.GeoId, GeoUnitedNationsNumber, number, number.Capacity, 0) > 0 &&
+                Int32.TryParse(number.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out expected) &&
+                value == expected;
+        }
         private const ushort CustomUiLanguage = 0x1400;
         private const uint MuiLanguageName = 8;
         private const int GeoClassNation = 16;
@@ -63,13 +81,8 @@ namespace ClaudeGuardNative
             string resource = ReadUiResourceLanguage();
             string uiOverride;
             bool overrideRead = ReadUiOverride(out uiOverride);
-            string configured = ResolveConfiguredDisplay(resource, overrideRead, uiOverride, HasPendingUiChange(),
-                GetProfileLanguages(), GetInstalledMuiLanguages(), GetMuiCompatibility);
-            WindowsStartupRegionResult result = Evaluate(configured, ReadHomeLocation());
-            result.WindowsUiResourceLanguage = resource;
-            result.EnglishMessage += " Active Windows UI resource (may be a fallback): " + (resource.Length == 0 ? "unavailable" : resource) + ".";
-            result.ChineseMessage += "Windows 界面资源语言（可能是回退）：" + (resource.Length == 0 ? "无法核验" : resource) + "。";
-            return result;
+            return EvaluateConfiguration(resource, overrideRead, uiOverride, HasPendingUiChange(),
+                GetProfileLanguages(), GetInstalledMuiLanguages(), GetMuiCompatibility, ReadHomeLocation());
         }
 
         private static bool ReadUiOverride(out string configured)
@@ -220,8 +233,6 @@ namespace ClaudeGuardNative
                 ushort id = GetUserDefaultUILanguage();
                 if (id == 0 || id == 0x007f)
                     return "";
-                if (id == MainlandSimplifiedChineseUiLanguage)
-                    return "zh-CN";
                 if (id == CustomUiLanguage)
                 {
                     // Only Windows' special LIP value requires the name API. The remainder is the fallback list.
@@ -264,10 +275,61 @@ namespace ClaudeGuardNative
             }
         }
 
-        private static bool IsMainlandSimplifiedChinese(string tag)
+        internal static bool IsMainlandSimplifiedChinese(string tag)
         {
-            return tag.Equals("zh-CN", StringComparison.OrdinalIgnoreCase) ||
-                   tag.Equals("zh-Hans-CN", StringComparison.OrdinalIgnoreCase);
+            if (String.IsNullOrWhiteSpace(tag)) return false;
+            if (SameTag(tag, MainlandResource.Name))
+                return true;
+            string[] parts = tag.Split('-');
+            return parts.Length == 3 && SameTag(parts[0], MainlandResource.TwoLetterISOLanguageName) &&
+                SameTag(parts[1], "Hans") && SameTag(parts[2], MainlandRegion);
+        }
+
+        internal static bool IsSingaporeSimplifiedChinese(string tag)
+        {
+            return SameTag(tag, "zh-SG") || SameTag(tag, "zh-Hans-SG");
+        }
+
+        private static bool IsMainlandChinesePreference(string tag)
+        {
+            string[] parts = tag.Split('-');
+            return parts.Length > 1 && SameTag(parts[0], "zh") && parts.Skip(1).Any(part => SameTag(part, MainlandRegion));
+        }
+
+        public static WindowsStartupRegionResult EvaluateConfiguration(string resource, bool overrideRead, string uiOverride,
+            bool pending, string[] preferences, string[] installed, Func<string, string[]> compatible, string homeLocation)
+        {
+            string configured = ResolveConfiguredDisplay(resource, overrideRead, uiOverride, pending,
+                preferences, installed, compatible);
+            WindowsStartupRegionResult result = Evaluate(configured, homeLocation);
+
+            // Windows may use the mainland Chinese UI resource alongside a user's Singapore
+            // language preference. Preserve the actual override in the result; only this
+            // checked combination receives the compatibility exception.
+            if (IsMainlandSimplifiedChinese(configured) && SameTag(configured, uiOverride) && SameTag(resource, MainlandResource.Name) &&
+                preferences != null && preferences.Length > 0 && preferences.Length <= 128 &&
+                preferences.All(IsKnownLanguageTag) && !preferences.Any(IsMainlandChinesePreference) &&
+                Evaluate("en-US", homeLocation).Status == "Allowed")
+            {
+                string singapore = preferences.FirstOrDefault(IsSingaporeSimplifiedChinese);
+                if (singapore != null && SameTag(singapore, ResolveConfiguredDisplay(resource, overrideRead, singapore,
+                    pending, preferences, installed, compatible)))
+                {
+                    result.Status = "Allowed";
+                    result.EnglishMessage = "Simplified Chinese (Singapore) is compatible with the active Windows UI resource. " +
+                        "Applications may still read the mainland Chinese display override. Windows region is " + result.WindowsHomeLocation + ".";
+                    result.ChineseMessage = "首选语言中的新加坡简体中文与当前 Windows 界面资源兼容。" +
+                        "应用仍可能读取到中国大陆简体中文的显示语言设置。Windows 默认地区为 " + result.WindowsHomeLocation + "。";
+                }
+            }
+
+            result.WindowsUiResourceLanguage = resource ?? "";
+            bool mainlandResource = !String.IsNullOrEmpty(resource) && IsMainlandSimplifiedChinese(resource);
+            result.EnglishMessage += " Active Windows UI resource (may be a fallback): " +
+                (String.IsNullOrEmpty(resource) ? "unavailable" : mainlandResource ? "Simplified Chinese (mainland China)" : resource) + ".";
+            result.ChineseMessage += "Windows 界面资源语言（可能是回退）：" +
+                (String.IsNullOrEmpty(resource) ? "无法核验" : mainlandResource ? "中国大陆简体中文" : resource) + "。";
+            return result;
         }
 
         public static WindowsStartupRegionResult Evaluate(string displayLanguage, string homeLocation)
@@ -277,26 +339,28 @@ namespace ClaudeGuardNative
             if (!LanguageTag.IsMatch(lang) || lang.Equals("und", StringComparison.OrdinalIgnoreCase) ||
                 lang.Equals("iv", StringComparison.OrdinalIgnoreCase))
                 lang = "";
-            if (region == "156") // UN M.49 for China
-                region = "CN";
+            int numericRegion;
+            if (region.Length == 3 && Int32.TryParse(region, NumberStyles.None, CultureInfo.InvariantCulture, out numericRegion) &&
+                IsRestrictedNumericRegion(numericRegion))
+                region = MainlandRegion;
             if (!IsoRegion.IsMatch(region) || region == "XX" || region == "ZZ")
                 region = "";
 
             bool mainlandLanguage = lang.Length != 0 && IsMainlandSimplifiedChinese(lang);
-            bool mainlandRegion = region == "CN";
+            bool mainlandRegion = region == MainlandRegion;
             string status = mainlandLanguage || mainlandRegion ? "Blocked" :
                 (lang.Length == 0 || region.Length == 0 ? "Unverified" : "Allowed");
             string enLanguage = lang.Length == 0 ? "Windows display language could not be verified." :
-                (mainlandLanguage ? "Windows display language is Simplified Chinese (mainland China, " + lang + ")." :
+                (mainlandLanguage ? "Windows display language is Simplified Chinese (mainland China)." :
                     "Windows display language is not Simplified Chinese (mainland China): " + lang + ".");
             string zhLanguage = lang.Length == 0 ? "无法确认 Windows 设置的显示语言。" :
-                (mainlandLanguage ? "Windows 设置的显示语言为简体中文（中国大陆，" + lang + "），触发拦截。" :
+                (mainlandLanguage ? "Windows 设置的显示语言为简体中文（中国大陆），触发拦截。" :
                     "Windows 设置的显示语言不是中国大陆简体中文（" + lang + "），未触发拦截。");
             string enRegion = region.Length == 0 ? "Windows default country or region could not be verified." :
-                (mainlandRegion ? "Windows default country or region is mainland China (CN)." :
+                (mainlandRegion ? "Windows default country or region is mainland China." :
                     "Windows default country or region is not mainland China (" + region + ").");
             string zhRegion = region.Length == 0 ? "无法核验 Windows 默认国家或地区。" :
-                (mainlandRegion ? "Windows 默认国家或地区为中国大陆（CN），触发拦截。" :
+                (mainlandRegion ? "Windows 默认国家或地区为中国大陆，触发拦截。" :
                     "Windows 默认国家或地区不是中国大陆（" + region + "），未触发拦截。");
             return new WindowsStartupRegionResult
             {

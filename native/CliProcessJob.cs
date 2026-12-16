@@ -172,6 +172,20 @@ namespace ClaudeGuardNative
             return accounting;
         }
 
+        // The independent deadline thread only requests termination. It never drains
+        // the completion port or mutates the monitor's process identity collection.
+        internal void CutOff()
+        {
+            if (!TerminateJobObject(job, 1))
+            {
+                // This private job always carries JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+                // A failed termination request must never leave a usable job alive.
+                Exception failure = LastError("request emergency job shutdown");
+                job.Dispose();
+                throw failure;
+            }
+        }
+
         public void StopAndConfirm(int milliseconds)
         {
             Stopwatch clock = Stopwatch.StartNew();

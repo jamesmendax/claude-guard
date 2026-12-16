@@ -24,104 +24,6 @@ namespace ClaudeGuardNative
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool DestroyIcon(IntPtr handle);
 
-        [DllImport("gdi32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool DeleteObject(IntPtr hObject);
-
-        private static System.Windows.Media.Color WpfLedColor(GuardIconState state)
-        {
-            switch (state)
-            {
-                case GuardIconState.Warning:
-                    return System.Windows.Media.Color.FromRgb(245, 158, 11);
-                case GuardIconState.Blocked:
-                    return System.Windows.Media.Color.FromRgb(239, 68, 68);
-                default:
-                    return System.Windows.Media.Color.FromRgb(16, 185, 129);
-            }
-        }
-
-        private static System.Drawing.Color DrawingLedColor(GuardIconState state)
-        {
-            switch (state)
-            {
-                case GuardIconState.Warning:
-                    return System.Drawing.Color.FromArgb(255, 245, 158, 11);
-                case GuardIconState.Blocked:
-                    return System.Drawing.Color.FromArgb(255, 239, 68, 68);
-                default:
-                    return System.Drawing.Color.FromArgb(255, 34, 197, 94);
-            }
-        }
-
-        /// <summary>
-        /// Pure WPF vector Option A (Aperture Gate) mark for title bar and headers.
-        /// Returns both the Viewbox and the LED Ellipse so state color can switch live.
-        /// </summary>
-        internal static Viewbox CreateBrandMark(double size, GuardIconState state, out Ellipse ledDot)
-        {
-            var canvas = new Canvas { Width = 256, Height = 256 };
-
-            var bg = new System.Windows.Shapes.Rectangle
-            {
-                Width = 240,
-                Height = 240,
-                RadiusX = 54,
-                RadiusY = 54,
-                Fill = new SolidColorBrush(System.Windows.Media.Color.FromRgb(21, 23, 28))
-            };
-            Canvas.SetLeft(bg, 8);
-            Canvas.SetTop(bg, 8);
-            canvas.Children.Add(bg);
-
-            var rim = new System.Windows.Shapes.Rectangle
-            {
-                Width = 234,
-                Height = 234,
-                RadiusX = 51,
-                RadiusY = 51,
-                Stroke = new SolidColorBrush(System.Windows.Media.Color.FromRgb(47, 52, 64)),
-                StrokeThickness = 4
-            };
-            Canvas.SetLeft(rim, 11);
-            Canvas.SetTop(rim, 11);
-            canvas.Children.Add(rim);
-
-            var arc = new Path
-            {
-                Data = Geometry.Parse("M 172,82 A 60,60 0 1 0 172,174"),
-                Stroke = new SolidColorBrush(System.Windows.Media.Color.FromRgb(245, 246, 248)),
-                StrokeThickness = 26,
-                StrokeStartLineCap = PenLineCap.Round,
-                StrokeEndLineCap = PenLineCap.Round
-            };
-            canvas.Children.Add(arc);
-
-            ledDot = new Ellipse
-            {
-                Width = 44,
-                Height = 44,
-                Fill = new SolidColorBrush(WpfLedColor(state))
-            };
-            Canvas.SetLeft(ledDot, 176 - 22);
-            Canvas.SetTop(ledDot, 128 - 22);
-            canvas.Children.Add(ledDot);
-
-            return new Viewbox
-            {
-                Width = size,
-                Height = size,
-                Stretch = Stretch.Uniform,
-                Child = canvas
-            };
-        }
-
-        internal static void UpdateBrandLed(Ellipse ledDot, GuardIconState state)
-        {
-            if (ledDot != null)
-                ledDot.Fill = new SolidColorBrush(WpfLedColor(state));
-        }
-
         /// <summary>
         /// Crisp uniform 15x15 vector navigation icons matching the approved Swiss Grid sidebar.
         /// </summary>
@@ -233,31 +135,49 @@ namespace ClaudeGuardNative
                     g.CompositingQuality = CompositingQuality.HighQuality;
                     g.Clear(System.Drawing.Color.Transparent);
 
+                    // Keep the aperture recognizable even at notification area size.
+                    // An alert changes the entire tile and adds a high-contrast glyph.
+                    bool normal = state == GuardIconState.Ready;
+                    bool amber = state == GuardIconState.Warning;
+                    var background = normal ? System.Drawing.Color.FromArgb(21, 23, 28)
+                        : amber ? System.Drawing.Color.FromArgb(255, 178, 24)
+                        : System.Drawing.Color.FromArgb(213, 28, 47);
+                    var ink = amber ? System.Drawing.Color.FromArgb(36, 25, 8) : System.Drawing.Color.White;
                     float k = hi / 256f;
                     using (GraphicsPath bgPath = CreateRoundRect(8f * k, 8f * k, 240f * k, 240f * k, 54f * k))
-                    using (var bgBrush = new SolidBrush(System.Drawing.Color.FromArgb(255, 21, 23, 28)))
+                    using (var bgBrush = new SolidBrush(background))
                         g.FillPath(bgBrush, bgPath);
 
-                    using (GraphicsPath rimPath = CreateRoundRect(11f * k, 11f * k, 234f * k, 234f * k, 51f * k))
-                    using (var rimPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(255, 47, 52, 64), 4f * k))
-                        g.DrawPath(rimPen, rimPath);
+                    if (normal)
+                    {
+                        using (GraphicsPath rimPath = CreateRoundRect(11f * k, 11f * k, 234f * k, 234f * k, 51f * k))
+                        using (var rimPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(47, 52, 64), 4f * k))
+                            g.DrawPath(rimPen, rimPath);
+                    }
 
-                    float cx = 133f * k;
+                    float cx = (normal ? 133f : 109f) * k;
                     float cy = 128f * k;
                     float rad = 60f * k;
-                    float strokeW = (size <= 24 ? 27f : 25f) * k;
-                    using (var arcPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(255, 245, 246, 248), strokeW))
+                    using (var arcPen = new System.Drawing.Pen(ink, (normal ? 26f : 32f) * k))
                     {
                         arcPen.StartCap = LineCap.Round;
                         arcPen.EndCap = LineCap.Round;
                         g.DrawArc(arcPen, cx - rad, cy - rad, rad * 2f, rad * 2f, 50f, 260f);
                     }
-
-                    float lr = (size <= 32 ? 23f : 20f) * k;
-                    float lx = 176f * k;
-                    float ly = 128f * k;
-                    using (var ledBrush = new SolidBrush(DrawingLedColor(state)))
-                        g.FillEllipse(ledBrush, lx - lr, ly - lr, lr * 2f, lr * 2f);
+                    if (normal)
+                    {
+                        using (var dot = new SolidBrush(System.Drawing.Color.FromArgb(34, 197, 94)))
+                            g.FillEllipse(dot, 153f * k, 105f * k, 46f * k, 46f * k);
+                    }
+                    else
+                    {
+                        using (var glyph = new SolidBrush(ink))
+                        using (var stem = CreateRoundRect(177f * k, 52f * k, 36f * k, 99f * k, 11f * k))
+                        {
+                            g.FillPath(glyph, stem);
+                            g.FillEllipse(glyph, 175f * k, 167f * k, 40f * k, 40f * k);
+                        }
+                    }
                 }
 
                 var dst = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -272,9 +192,9 @@ namespace ClaudeGuardNative
             }
         }
 
-        internal static Icon CreateTrayIcon(GuardIconState state)
+        internal static Icon CreateTrayIcon(GuardIconState state, int size = 32)
         {
-            using (Bitmap bmp = RenderApertureGateBitmap(32, state))
+            using (Bitmap bmp = RenderApertureGateBitmap(size, state))
             {
                 IntPtr hIcon = bmp.GetHicon();
                 try
@@ -289,25 +209,36 @@ namespace ClaudeGuardNative
             }
         }
 
+        internal static ImageSource CreateTaskbarOverlay(GuardIconState state)
+        {
+            if (state == GuardIconState.Ready) return null;
+            // Explorer scales the badge independently of the window or pinned icon.
+            bool warning = state == GuardIconState.Warning;
+            var background = new SolidColorBrush(warning
+                ? System.Windows.Media.Color.FromRgb(255, 178, 24)
+                : System.Windows.Media.Color.FromRgb(213, 28, 47));
+            var ink = warning ? System.Windows.Media.Brushes.Black : System.Windows.Media.Brushes.White;
+            var drawing = new DrawingGroup();
+            using (DrawingContext context = drawing.Open())
+            {
+                context.DrawEllipse(background, new System.Windows.Media.Pen(ink, 1),
+                    new System.Windows.Point(8, 8), 7.5, 7.5);
+                context.DrawRoundedRectangle(ink, null, new Rect(6.5, 2.5, 3, 7), 1, 1);
+                context.DrawEllipse(ink, null, new System.Windows.Point(8, 12), 1.5, 1.5);
+            }
+            var badge = new DrawingImage(drawing);
+            badge.Freeze();
+            return badge;
+        }
+
         internal static ImageSource CreateWindowIconSource(GuardIconState state)
         {
-            using (Bitmap bmp = RenderApertureGateBitmap(64, state))
+            using (Icon icon = CreateTrayIcon(state, 64))
             {
-                IntPtr hBitmap = bmp.GetHbitmap();
-                try
-                {
-                    BitmapSource source = Imaging.CreateBitmapSourceFromHBitmap(
-                        hBitmap,
-                        IntPtr.Zero,
-                        Int32Rect.Empty,
-                        BitmapSizeOptions.FromEmptyOptions());
-                    source.Freeze();
-                    return source;
-                }
-                finally
-                {
-                    DeleteObject(hBitmap);
-                }
+                BitmapSource source = Imaging.CreateBitmapSourceFromHIcon(
+                    icon.Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                source.Freeze();
+                return source;
             }
         }
 

@@ -46,6 +46,7 @@ namespace ClaudeGuardNative
         private const int QueryRegistryValue = 1;
         private const int SetRegistryValue = 2;
         private const string InvalidPolicy = "rejected";
+        internal const string NewProgramNeedsCoverage = "new-program-needs-coverage";
         private static readonly IntPtr HkeyUsers = new IntPtr(unchecked((int)0x80000003));
         private static readonly SecurityIdentifier Administrators =
             new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -63,6 +64,79 @@ namespace ClaudeGuardNative
         public static bool TryCheck(string expectedProof)
         {
             Interlocked.Exchange(ref lastReaderPid, 0);
+            int pid = RequestApproved(expectedProof, null);
+            if (pid == 0) return false;
+            Interlocked.Exchange(ref lastReaderPid, pid);
+            return true;
+        }
+
+        // A previous ordinary read already required Windows approval. Submit a
+        // fresh nonce now, while the caller independently rebuilds its inventory.
+        // RequestApproved never opens a consent dialog or creates a reader.
+        public static PendingCheck BeginCheck(string expectedProof)
+        {
+            return new PendingCheck(expectedProof, Stopwatch.GetTimestamp,
+                item => RequestApproved(expectedProof, item));
+        }
+
+        public sealed class PendingCheck
+        {
+            private readonly string expected;
+            private readonly long started;
+            private readonly Func<long> clock;
+            private readonly Task<int> response;
+            private int consumed;
+            private long verifiedStart;
+            internal Lease Reader;
+            internal Mailbox Transport;
+            public long VerifiedStart { get { return Interlocked.Read(ref verifiedStart); } }
+
+            internal PendingCheck(string proof, Func<long> now, Func<PendingCheck, int> request)
+            {
+                expected = proof;
+                clock = now;
+                started = clock();
+                response = Task.Run(() => request(this));
+            }
+
+            internal int Remaining()
+            {
+                long elapsed = clock() - started;
+                // A single live reader has up to 20 seconds. The owner verifies
+                // freshness independently at admission and throughout the session.
+                const int requestMs = 20000;
+                if (started <= 0 || elapsed < 0 || elapsed >= Stopwatch.Frequency * requestMs / 1000)
+                    throw new TimeoutException("The approved firewall verification is stale.");
+                return requestMs - (int)(elapsed * 1000 / Stopwatch.Frequency);
+            }
+
+            public int CompleteApproved(string currentProof, Func<bool> stopRequested)
+            {
+                if (Interlocked.Exchange(ref consumed, 1) != 0)
+                    throw new InvalidOperationException("The approved firewall reply was already consumed.");
+                if (!String.Equals(expected, currentProof, StringComparison.Ordinal))
+                    throw new InvalidOperationException("The firewall requirements changed while verification was in progress.");
+                for (;;)
+                {
+                    if (stopRequested != null && stopRequested())
+                        throw new OperationCanceledException("The guarded session was cancelled.");
+                    int remaining = Remaining();
+                    if (response.IsCompleted) break;
+                    try { response.Wait(Math.Min(75, remaining)); }
+                    catch (AggregateException) { } // Unwrap the original failure below.
+                }
+                int pid = response.GetAwaiter().GetResult();
+                if (pid == 0) return 0;
+                if (Reader == null || Reader.Pid != pid || !Reader.SameReader(ReadLiveLease(Transport)))
+                    throw new InvalidOperationException("The approved firewall reader changed before its result was used.");
+                Remaining();
+                Interlocked.Exchange(ref verifiedStart, started);
+                return pid;
+            }
+        }
+
+        private static int RequestApproved(string expectedProof, PendingCheck pending)
+        {
             Scope scope = GetScope();
             if (scope.Elevated)
                 throw new InvalidOperationException("Use the ordinary signed-in session to request a firewall proof.");
@@ -71,15 +145,18 @@ namespace ClaudeGuardNative
             using (var gate = new Mutex(false, scope.ClientMutex))
             {
                 bool joined;
-                if (!TakeGate(gate, QueueTimeout, out joined))
+                if (!TakeGate(gate, pending == null ? QueueTimeout : pending.Remaining(), out joined))
                     throw new TimeoutException("Another firewall verification request is still pending.");
                 try
                 {
-                    int pid = CheckThrough(scope.Key, mailbox, expectedProof, VerifyTimeout + MessageTimeout);
-                    if (pid == 0)
-                        return false;
-                    Interlocked.Exchange(ref lastReaderPid, pid);
-                    return true;
+                    if (pending != null)
+                    {
+                        pending.Reader = ReadLiveLease(mailbox);
+                        if (pending.Reader == null) return 0;
+                        pending.Transport = mailbox;
+                    }
+                    return CheckThrough(scope.Key, mailbox, expectedProof,
+                        pending == null ? VerifyTimeout + MessageTimeout : pending.Remaining());
                 }
                 finally { gate.ReleaseMutex(); }
             }
@@ -240,6 +317,12 @@ namespace ClaudeGuardNative
                         throw new InvalidDataException("The protected firewall proof is invalid.");
                     if (parts[0] == lease.Instance && pid == lease.Pid && parts[2] == commitment)
                     {
+                        if (parts[3] == NewProgramNeedsCoverage)
+                        {
+                            var missing = new InvalidOperationException("The approved firewall reader found a new Claude program without required rules.");
+                            missing.Data["NewProgramCoverageMissing"] = true;
+                            throw missing;
+                        }
                         if (parts[3] == InvalidPolicy)
                             throw new InvalidOperationException("The approved firewall reader could not verify the current Windows firewall.");
                         ProofBody actual;
@@ -319,7 +402,7 @@ namespace ClaudeGuardNative
             {
                 finished = check.Wait(verifyMilliseconds);
                 ProofBody actual;
-                if (finished && ProofBody.TryParse(check.Result, out actual))
+                if (finished && (check.Result == NewProgramNeedsCoverage || ProofBody.TryParse(check.Result, out actual)))
                     proof = check.Result;
             }
             catch (AggregateException) { }
@@ -419,7 +502,8 @@ namespace ClaudeGuardNative
             {
                 // Create the empty key if this build has never checked. Reopen
                 // the exact key for the data write, without following a link.
-                using (RegistryKey created = Registry.CurrentUser.CreateSubKey(scope.RegistryLeaf)) { }
+                using (RegistryKey created = Registry.CurrentUser.CreateSubKey(scope.RegistryLeaf,
+                    RegistryKeyPermissionCheck.ReadWriteSubTree, RegistryOptions.Volatile)) { }
                 error = RegOpenKeyEx(HkeyUsers, path, OpenRegistryLink, SetRegistryValue, out key);
             }
             if (error != 0)

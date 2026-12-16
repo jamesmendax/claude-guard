@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Automation;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
@@ -65,7 +66,19 @@ namespace ClaudeGuardNative
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-        private readonly Ellipse titleLedDot;
+        private readonly Image titleMark = new Image { Width = 22, Height = 22, Margin = new Thickness(0, 0, 9, 0) };
+        private readonly ImageSource[] logoSources = new ImageSource[3];
+        private readonly System.Drawing.Icon[] smallIcons = new System.Drawing.Icon[3];
+        private static volatile GuardMainWindow alertTarget;
+        private GuardIconState displayedIcon = GuardIconState.Ready;
+        private int tripVersion, actionVersion, resultVersion, acknowledgedVersion;
+        private int? manualCheckVersion;
+        private bool hardFailure;
+        private Forms.Form activeDialog;
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+        private static extern IntPtr SendIconMessage(IntPtr window, uint message, IntPtr kind, IntPtr icon);
+
         private Button minBtn;
         private Button closeBtn;
         private readonly TextBlock navOverviewText = new TextBlock();
@@ -88,11 +101,14 @@ namespace ClaudeGuardNative
         private readonly ExitPolicyPage exitPolicyPage;
         private readonly DesktopHygienePage hygienePage;
         private readonly SystemMaintenancePage systemPage;
+        private readonly Action<string> selectLanguage;
+        private readonly Func<string> locateConsole;
 
         private readonly Forms.NotifyIcon tray;
         private readonly Forms.ContextMenuStrip trayMenu = new Forms.ContextMenuStrip();
         private readonly Forms.ToolStripMenuItem trayShowItem = new Forms.ToolStripMenuItem();
         private readonly Forms.ToolStripMenuItem trayCheckItem = new Forms.ToolStripMenuItem();
+        private readonly Forms.ToolStripMenuItem trayTripLogItem = new Forms.ToolStripMenuItem();
         private readonly Forms.ToolStripMenuItem trayOpenDesktopItem = new Forms.ToolStripMenuItem();
         private readonly Forms.ToolStripMenuItem trayOpenCliItem = new Forms.ToolStripMenuItem();
         private readonly Forms.ToolStripMenuItem trayStopClaudeItem = new Forms.ToolStripMenuItem();
@@ -119,12 +135,20 @@ namespace ClaudeGuardNative
         private DateTime lastAdoptionAttemptUtc;
 
         internal GuardMainWindow(bool autoLaunchDesktop)
+            : this(autoLaunchDesktop, null, null, UiStrings.SetPreference, GuardEngine.FindSiblingConsole)
+        {
+        }
+
+        internal GuardMainWindow(bool autoLaunchDesktop, ExitPolicyPage policy, DesktopHygienePage hygiene,
+            Action<string> selectLanguage, Func<string> locateConsole)
         {
             pendingAutoLaunch = autoLaunchDesktop;
+            this.selectLanguage = selectLanguage;
+            this.locateConsole = locateConsole;
 
             LoadThemeDictionary();
 
-            Title = "Claude Guard " + GuardEngine.VersionText;
+            Title = "Claude Guard " + GuardEngine.DisplayVersion;
             Rect workArea = SystemParameters.WorkArea;
             MinWidth = 800;
             MinHeight = 440;
@@ -138,7 +162,13 @@ namespace ClaudeGuardNative
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
-            Icon = AppIcons.CreateWindowIconSource(GuardIconState.Ready);
+            foreach (GuardIconState state in Enum.GetValues(typeof(GuardIconState)))
+            {
+                logoSources[(int)state] = AppIcons.CreateWindowIconSource(state);
+                smallIcons[(int)state] = AppIcons.CreateTrayIcon(state, 16);
+            }
+            titleMark.Source = Icon = logoSources[(int)displayedIcon];
+            RenderOptions.SetBitmapScalingMode(titleMark, BitmapScalingMode.HighQuality);
 
             WindowChrome.SetWindowChrome(this, new WindowChrome
             {
@@ -150,8 +180,8 @@ namespace ClaudeGuardNative
 
             // Initialize modular pages
             overviewPage = new OverviewPage();
-            exitPolicyPage = new ExitPolicyPage();
-            hygienePage = new DesktopHygienePage();
+            exitPolicyPage = policy ?? new ExitPolicyPage();
+            hygienePage = hygiene ?? new DesktopHygienePage();
             systemPage = new SystemMaintenancePage();
 
             overviewPage.AttachRefreshStatus(railRefreshCaption, railRefreshValue);
@@ -169,7 +199,7 @@ namespace ClaudeGuardNative
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(61) });
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            UIElement titleBar = BuildTitleBar(out titleLedDot);
+            UIElement titleBar = BuildTitleBar();
             Grid.SetRow(titleBar, 0);
             rootGrid.Children.Add(titleBar);
 
@@ -188,7 +218,13 @@ namespace ClaudeGuardNative
             trayIconBlocked = AppIcons.CreateTrayIcon(GuardIconState.Blocked);
 
             trayShowItem.Click += delegate { RestoreWindow(); };
-            trayCheckItem.Click += delegate { TriggerStatusCheck(); };
+            trayCheckItem.Click += delegate { RequestManualCheck(); };
+            trayTripLogItem.Click += delegate
+            {
+                RestoreWindow();
+                SelectTab(0);
+                overviewPage.OpenTripLog();
+            };
             trayOpenDesktopItem.Click += delegate { StartGuardedDesktopLaunch(); };
             trayOpenCliItem.Click += delegate { LaunchGuardedCliTerminal(); };
             trayStopClaudeItem.Click += delegate { ConfirmStopClaude(); };
@@ -197,7 +233,7 @@ namespace ClaudeGuardNative
 
             trayMenu.Items.AddRange(new Forms.ToolStripItem[]
             {
-                trayShowItem, trayCheckItem, trayOpenDesktopItem, trayOpenCliItem, trayStopClaudeItem,
+                trayShowItem, trayCheckItem, trayTripLogItem, trayOpenDesktopItem, trayOpenCliItem, trayStopClaudeItem,
                 new Forms.ToolStripSeparator(), trayHygieneItem,
                 new Forms.ToolStripSeparator(), trayExitItem
             });
@@ -205,14 +241,16 @@ namespace ClaudeGuardNative
             tray = new Forms.NotifyIcon
             {
                 Icon = trayIconOk,
-                ContextMenuStrip = trayMenu,
-                Visible = true
+                ContextMenuStrip = trayMenu
             };
             tray.DoubleClick += delegate { RestoreWindow(); };
 
+            UpdateTaskbarAlert();
             SourceInitialized += OnSourceInitialized;
+            IsVisibleChanged += delegate { if (IsVisible) SetNativeIcons(); };
             Loaded += delegate
             {
+                tray.Visible = true;
                 TriggerStatusCheck();
                 sessionPoll.Start();
             };
@@ -221,7 +259,6 @@ namespace ClaudeGuardNative
             Closed += OnWindowClosed;
 
             ApplyLocalization();
-            SyncVisualState();
         }
 
         private void LoadThemeDictionary()
@@ -237,6 +274,8 @@ namespace ClaudeGuardNative
 
         private void OnSourceInitialized(object sender, EventArgs e)
         {
+            alertTarget = this;
+            SetNativeIcons();
             try
             {
                 IntPtr hwnd = new WindowInteropHelper(this).Handle;
@@ -249,7 +288,7 @@ namespace ClaudeGuardNative
             }
         }
 
-        private UIElement BuildTitleBar(out Ellipse ledDot)
+        private UIElement BuildTitleBar()
         {
             var bar = new Border
             {
@@ -268,9 +307,7 @@ namespace ClaudeGuardNative
                 Margin = new Thickness(28, 0, 20, 0)
             };
 
-            Viewbox mark = AppIcons.CreateBrandMark(22, GuardIconState.Ready, out ledDot);
-            mark.Margin = new Thickness(0, 0, 9, 0);
-            left.Children.Add(mark);
+            left.Children.Add(titleMark);
 
             left.Children.Add(new TextBlock
             {
@@ -282,7 +319,7 @@ namespace ClaudeGuardNative
                 Margin = new Thickness(0, 0, 8, 0)
             });
 
-            left.ToolTip = "Claude Guard " + GuardEngine.VersionText;
+            left.ToolTip = "Claude Guard " + GuardEngine.DisplayVersion;
             Grid.SetColumn(left, 0);
             grid.Children.Add(left);
 
@@ -374,12 +411,40 @@ namespace ClaudeGuardNative
         private void SetupNavButton(RadioButton btn, TextBlock label, int tabIndex, bool isDefault)
         {
             btn.GroupName = "MainNav";
+            AutomationProperties.SetAcceleratorKey(btn, "Ctrl+" + (tabIndex + 1));
             btn.IsChecked = isDefault;
             btn.SetResourceReference(StyleProperty, "NavRadioButtonStyle");
 
             label.VerticalAlignment = VerticalAlignment.Center;
             btn.Content = label;
             btn.Checked += delegate { ShowPageIndex(tabIndex); };
+        }
+
+        protected override void OnPreviewKeyDown(KeyEventArgs e)
+        {
+            base.OnPreviewKeyDown(e);
+            if (!e.Handled && NavigateByKey(e.Key, Keyboard.Modifiers))
+                e.Handled = true;
+        }
+
+        private bool NavigateByKey(Key key, ModifierKeys modifiers)
+        {
+            if (modifiers != ModifierKeys.Control && modifiers != (ModifierKeys.Control | ModifierKeys.Shift))
+                return false;
+            RadioButton[] tabs = { navOverviewBtn, navExitBtn, navHygieneBtn, navSystemBtn };
+            int index;
+            if (key == Key.Tab)
+            {
+                int current = Array.FindIndex(tabs, tab => tab.IsChecked == true);
+                int delta = (modifiers & ModifierKeys.Shift) == 0 ? 1 : -1;
+                index = (current + delta + tabs.Length) % tabs.Length;
+            }
+            else if (key >= Key.D1 && key <= Key.D4 && modifiers == ModifierKeys.Control)
+                index = (int)key - (int)Key.D1;
+            else return false;
+            SelectTab(index);
+            tabs[index].Focus();
+            return true;
         }
 
         private void SelectTab(int tabIndex)
@@ -406,7 +471,6 @@ namespace ClaudeGuardNative
                     pageHost.Content = hygienePage;
                     break;
                 case 3:
-                    systemPage.UpdateStatus(lastResult);
                     pageHost.Content = systemPage;
                     break;
                 default:
@@ -418,7 +482,7 @@ namespace ClaudeGuardNative
         private void WirePageEvents()
         {
             // Overview page
-            overviewPage.CheckRequested += TriggerStatusCheck;
+            overviewPage.CheckRequested += RequestManualCheck;
             overviewPage.StopClaudeRequested += ConfirmStopClaude;
             overviewPage.ConfigureFirewallRequested += ConfirmConfiguration;
             overviewPage.LaunchCliRequested += LaunchGuardedCliTerminal;
@@ -485,7 +549,7 @@ namespace ClaudeGuardNative
 
         private void SwitchLanguage(string lang)
         {
-            UiStrings.SetPreference(lang);
+            selectLanguage(lang);
             ApplyLocalization();
         }
 
@@ -498,7 +562,7 @@ namespace ClaudeGuardNative
 
             navOverviewText.Text = UiStrings.T("Overview", "守卫概览");
             navExitText.Text = UiStrings.T("Exit Policy", "出口策略");
-            navHygieneText.Text = UiStrings.T("Desktop Hygiene", "桌面卫生");
+            navHygieneText.Text = UiStrings.T("Desktop Cleanup", "桌面端清理");
             navSystemText.Text = UiStrings.T("System", "系统与维护");
 
             AutomationProperties.SetName(minBtn, UiStrings.T("Minimize", "最小化"));
@@ -515,9 +579,8 @@ namespace ClaudeGuardNative
 
             trayShowItem.Text = UiStrings.T("Show Claude Guard", "显示主窗口");
             trayCheckItem.Text = UiStrings.T("Check protection", "重新检查状态");
-            trayOpenCliItem.Text = UiStrings.T("Launch Claude CLI", "启动 Claude CLI");
             trayStopClaudeItem.Text = UiStrings.T("Stop Claude processes", "停止 Claude 进程树");
-            trayHygieneItem.Text = UiStrings.T("Desktop hygiene", "桌面卫生与清理");
+            trayHygieneItem.Text = UiStrings.T("Desktop cleanup", "桌面端清理");
             trayExitItem.Text = UiStrings.T("Exit", "退出");
 
             overviewPage.ApplyLocalization();
@@ -526,6 +589,14 @@ namespace ClaudeGuardNative
             systemPage.ApplyLocalization();
 
             SyncVisualState();
+        }
+
+        private void RequestManualCheck()
+        {
+            // Capture before discovery so a cutoff during the check still wins.
+            manualCheckVersion = System.Threading.Volatile.Read(ref tripVersion);
+            try { TriggerStatusCheck(); }
+            finally { manualCheckVersion = null; }
         }
 
         private void TriggerStatusCheck()
@@ -612,10 +683,18 @@ namespace ClaudeGuardNative
             return String.Join(",", clients);
         }
 
+        private int GetActionVersion()
+        {
+            // Only an explicit check can acknowledge a new cutoff. Automatic polls,
+            // policy refreshes and launches inherit the last confirmed recovery.
+            return manualCheckVersion ?? acknowledgedVersion;
+        }
+
         private void StartAction(string mode)
         {
             if (activeMode != null)
                 return;
+            actionVersion = GetActionVersion();
             activeMode = mode;
             string requestedZone = mode == "Launch" ? sessionZone : null;
             Action<GuardResult> onMonitoringUpdate = null;
@@ -654,14 +733,17 @@ namespace ClaudeGuardNative
             {
                 if (result.RefreshTaskState == "Not checked")
                     result.RefreshTaskState = lastResult.RefreshTaskState;
-                result.DesktopAutoStart = result.DesktopAutoStart || lastResult.DesktopAutoStart;
+                if (!result.DesktopAutoStartChecked && !result.DesktopAutoStart)
+                {
+                    result.DesktopAutoStartChecked = lastResult.DesktopAutoStartChecked;
+                    result.DesktopAutoStart = lastResult.DesktopAutoStart;
+                }
             }
+            resultVersion = actionVersion;
+            hardFailure = false;
             lastResult = result;
             SyncVisualState();
 
-            string vpn = String.IsNullOrWhiteSpace(result.VpnName) ? "VPN" : result.VpnName;
-            string exit = String.IsNullOrWhiteSpace(result.ExitMaskedIp) ? "" : " " + result.ExitMaskedIp + " " + result.ExitCountry;
-            SetTrayText("Guarding Claude via " + vpn + exit);
             if (first && mode == "Launch" && result.SessionMonitored)
             {
                 if (UiStrings.AutoMinimizeToTray && IsVisible)
@@ -692,7 +774,6 @@ namespace ClaudeGuardNative
             bool monitored = (lastResult != null && lastResult.SessionMonitored) ||
                 (result != null && result.AdoptedSession);
             activeMode = null;
-            SetTrayText("Claude Guard " + GuardEngine.VersionText);
 
             if (finishedMode == "Adopt" && result != null && !result.Ready && !result.Ok)
             {
@@ -702,6 +783,10 @@ namespace ClaudeGuardNative
                 if (monitored && remaining == 0)
                     result.Claude = "Not checked";
             }
+            resultVersion = actionVersion;
+            hardFailure = (finishedMode == "Launch" || (finishedMode == "Adopt" && monitored)) &&
+                (result == null || (!result.Ok && result.GuardReason != "capacity" &&
+                    result.GuardReason != "firewall-read-denied"));
             lastResult = result;
             SyncVisualState();
             if ((finishedMode == "Repair" || finishedMode == "ApproveFirewallCheck") && result != null && result.Ok)
@@ -719,7 +804,7 @@ namespace ClaudeGuardNative
                         monitored
                             ? UiStrings.T("Claude Guard Protection Triggered", "Claude Guard 已触发熔断保护")
                             : UiStrings.T("Could not start guarded Claude", "未能启动受保护的 Claude"),
-                        DescribeGuardFailure(result),
+                        UiStrings.MaskAddresses(DescribeGuardFailure(result)),
                         Forms.ToolTipIcon.Warning);
                 }
                 else if (!IsVisible)
@@ -728,8 +813,19 @@ namespace ClaudeGuardNative
                 }
             }
 
+            if (RequiresCoverageRecheck(finishedMode, result))
+            {
+                TriggerStatusCheck();
+                return;
+            }
             if (finishedMode == "Status" || finishedMode == "Adopt")
                 TryPendingDesktopLaunch(true);
+        }
+
+        internal static bool RequiresCoverageRecheck(string mode, GuardResult result)
+        {
+            return mode == "Launch" && result != null && !result.Ok && result.ShutdownStatus == "Confirmed" &&
+                result.GuardReason == "firewall-coverage" && result.Firewall == "Effective blocks verified";
         }
 
         internal static string DescribeGuardFailure(GuardResult result)
@@ -755,22 +851,137 @@ namespace ClaudeGuardNative
             return reason;
         }
 
+        // Called after the emergency cutoff, possibly on a worker thread. Queue the
+        // icon change without waiting for cleanup, PowerShell or a new status poll.
+        internal static void SignalProtectionTrip()
+        {
+            GuardMainWindow window = alertTarget;
+            if (window == null || window.Dispatcher.HasShutdownStarted) return;
+            int version = System.Threading.Interlocked.Increment(ref window.tripVersion);
+            window.Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(delegate {
+                if (alertTarget == window && window.resultVersion < version)
+                    window.ShowProtectionAlert();
+            }));
+        }
+
+        private void ShowProtectionAlert()
+        {
+            ApplyIcon(GuardIconState.Blocked);
+            overviewPage.SetTripAlert(System.Threading.Volatile.Read(ref tripVersion));
+            trayTripLogItem.Text = UiStrings.T("View trip log", "\u67e5\u770b\u7194\u65ad\u8bb0\u5f55");
+            SetTrayText(UiStrings.T("Claude Guard · Protection triggered", "Claude Guard · 防护已触发"));
+        }
+
+        private void UpdateTaskbarAlert()
+        {
+            try
+            {
+                // Explorer may retain a shortcut's base icon despite WM_SETICON.
+                // Reattach both indicators when the running button is recreated.
+                TaskbarItemInfo = new TaskbarItemInfo
+                {
+                    Overlay = AppIcons.CreateTaskbarOverlay(displayedIcon),
+                    ProgressValue = displayedIcon == GuardIconState.Ready ? 0 : 1,
+                    ProgressState = displayedIcon == GuardIconState.Blocked ? TaskbarItemProgressState.Error :
+                        displayedIcon == GuardIconState.Warning ? TaskbarItemProgressState.Paused :
+                        TaskbarItemProgressState.None
+                };
+            }
+            catch (Exception)
+            {
+                // Shell integration is advisory. The tray and window remain independent.
+            }
+        }
+
+        private void SetNativeIcons()
+        {
+            UpdateTaskbarAlert();
+            try
+            {
+                const uint wmSetIcon = 0x80;
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd == IntPtr.Zero) return;
+                // WM_SETICON borrows both handles. Keep them alive until Closed.
+                SendIconMessage(hwnd, wmSetIcon, IntPtr.Zero, smallIcons[(int)displayedIcon].Handle);
+                SendIconMessage(hwnd, wmSetIcon, new IntPtr(1), tray.Icon.Handle);
+            }
+            catch (Exception)
+            {
+                // Losing the native window during shutdown cannot affect protection.
+            }
+        }
+
+        private void ApplyIcon(GuardIconState state)
+        {
+            if (displayedIcon == state) return;
+            displayedIcon = state;
+            titleMark.Source = Icon = logoSources[(int)state];
+            tray.Icon = state == GuardIconState.Ready ? trayIconOk :
+                state == GuardIconState.Warning ? trayIconWarn : trayIconBlocked;
+            if (activeDialog != null && !activeDialog.IsDisposed) activeDialog.Icon = tray.Icon;
+            SetNativeIcons();
+        }
+
+        private void UpdateProtectionIcon(bool checking)
+        {
+            // A result from a check started before the trip cannot prove recovery.
+            if (resultVersion != System.Threading.Volatile.Read(ref tripVersion))
+            {
+                ShowProtectionAlert();
+                return;
+            }
+            GuardResult r = lastResult;
+            if (checking) return;
+            if (hardFailure) { ApplyIcon(GuardIconState.Blocked); return; }
+            if (r == null || r.GuardReason == "capacity") return;
+            bool unsafeResult = r.ProcessIdentityFailure || r.ShutdownStatus == "Unconfirmed" ||
+                r.FirewallSetupReason == "AdapterChanged" || r.ExitStatus == "Policy mismatch" ||
+                r.ExitFailureStage == "Bind" || r.ExitFailureStage == "Deadline" ||
+                r.Route == "Disconnected" || r.Route == "Unverified" ||
+                r.RegionalStatus == "Blocked" || r.TimeZoneStatus == "Mismatch" ||
+                (!String.IsNullOrEmpty(r.ProxyIssue) && r.ProxyIssue != "None");
+            if (unsafeResult || overviewPage.StatusTone == NodeTone.Danger)
+            {
+                ApplyIcon(GuardIconState.Blocked);
+                return;
+            }
+            bool verified = r.Ok && (r.Ready || r.VerifiedDesktopSession || OverviewSignals.IsMonitoring(r, activeMode)) &&
+                r.Route == "VPN route verified" && r.Firewall == "Effective blocks verified" &&
+                r.ExitStatus == "Verified" && (r.TimeZoneStatus == "Matched" || r.AdoptedSession);
+            if (verified && (overviewPage.StatusTone == NodeTone.Ok || overviewPage.StatusTone == NodeTone.Warn))
+                acknowledgedVersion = resultVersion;
+            if (acknowledgedVersion != resultVersion)
+            {
+                ShowProtectionAlert();
+                return;
+            }
+            // The inactive, unchecked and transitional Overview states carry no verdict.
+            bool warning = overviewPage.StatusTone == NodeTone.Warn &&
+                (verified || r.CanRepair || r.Firewall == "Setup required" || r.Firewall == "Repair required" ||
+                 r.RunningClaudeCount > 0 || r.ExitStatus == "Disabled" || r.ExitStatus == "Not configured" ||
+                 GuardEngine.NeedsFirewallApproval(r));
+            if (warning && (verified || displayedIcon != GuardIconState.Blocked))
+                ApplyIcon(GuardIconState.Warning);
+            else if (verified && overviewPage.StatusTone == NodeTone.Ok)
+                ApplyIcon(GuardIconState.Ready);
+        }
+
         private void SyncVisualState()
         {
-            bool hasConsole = GuardEngine.FindSiblingConsole() != null;
+            bool hasConsole = locateConsole() != null;
             overviewPage.UpdateState(lastResult, activeMode, sessionZone, hasConsole, lastCheckUtc, lastReadyCheckUtc, desktopFocusPending);
-            systemPage.UpdateStatus(lastResult);
+            bool checking = activeMode != null && !OverviewSignals.IsMonitoring(lastResult, activeMode);
+            systemPage.UpdateStatus(checking ? null : lastResult);
             systemPage.SetBusy(activeMode != null);
-
-            // Rail background refresh badge
-            string taskState = lastResult == null ? null : lastResult.RefreshTaskState;
+            string taskState = lastResult == null || checking ? null : lastResult.RefreshTaskState;
             bool taskRunning = !String.IsNullOrEmpty(taskState) &&
                 (taskState.StartsWith("Ready", StringComparison.OrdinalIgnoreCase) ||
                  taskState.StartsWith("Running", StringComparison.OrdinalIgnoreCase));
             if (taskRunning)
             {
-                railRefreshValue.Text = UiStrings.T("Active", "运行中");
-                railRefreshValue.Foreground = BrushFrom("#166149");
+                railRefreshValue.Text = taskState.StartsWith("Running", StringComparison.OrdinalIgnoreCase)
+                    ? UiStrings.T("Running", "运行中") : UiStrings.T("Enabled", "已启用");
+                railRefreshValue.SetResourceReference(TextBlock.ForegroundProperty, "Ink2Brush");
             }
             else if (taskState != null && taskState.StartsWith("Refresh failed (", StringComparison.Ordinal))
             {
@@ -788,27 +999,36 @@ namespace ClaudeGuardNative
                 railRefreshValue.Foreground = BrushFrom("#5E6363");
             }
 
-            // Live Option A brand icon state (Title bar + Taskbar + System Tray)
-            GuardIconState iconState = ComputeIconState(lastResult, activeMode);
-            AppIcons.UpdateBrandLed(titleLedDot, iconState);
-            tray.Icon = iconState == GuardIconState.Ready ? trayIconOk :
-                        iconState == GuardIconState.Warning ? trayIconWarn : trayIconBlocked;
-            Icon = AppIcons.CreateWindowIconSource(iconState);
+            UpdateProtectionIcon(checking);
+            if (acknowledgedVersion != System.Threading.Volatile.Read(ref tripVersion))
+                ShowProtectionAlert();
+            else
+            {
+                overviewPage.SetTripAlert(0);
+                trayTripLogItem.Text = UiStrings.T("Trip log", "\u7194\u65ad\u8bb0\u5f55");
+                SetTrayText("Claude Guard · " + overviewPage.TraySummary);
+            }
 
             // Tray menu item enablement
             bool idle = activeMode == null;
             trayCheckItem.Enabled = idle;
-            trayOpenDesktopItem.Text = DesktopActionLabel(lastResult);
             trayOpenDesktopItem.Enabled = !desktopFocusPending && CanOpenDesktop(lastResult, sessionZone, activeMode);
             trayOpenCliItem.Enabled = hasConsole && CanOpenCli(lastResult, sessionZone, activeMode);
-            trayStopClaudeItem.Enabled = idle;
+            trayOpenDesktopItem.Text = ClientActionLabel(checking ? null : lastResult, true, trayOpenDesktopItem.Enabled);
+            trayOpenCliItem.Text = ClientActionLabel(checking ? null : lastResult, false, trayOpenCliItem.Enabled);
+            trayStopClaudeItem.Enabled = overviewPage.CanStop;
         }
 
-        internal static string DesktopActionLabel(GuardResult result)
+        internal static string ClientActionLabel(GuardResult result, bool desktop, bool enabled)
         {
-            return result != null && result.VerifiedDesktopSession
-                ? UiStrings.T("Show Claude Desktop", "显示 Claude Desktop")
-                : UiStrings.T("Launch Claude Desktop", "启动 Claude Desktop");
+            if (desktop && result != null && result.VerifiedDesktopSession)
+                return UiStrings.T("Show Claude Desktop", "显示 Claude Desktop");
+            if (enabled && result != null && (GuardEngine.NeedsFirewallApproval(result) ||
+                (result.CanRepair && result.Firewall == "Repair required")))
+                return desktop ? UiStrings.T("Check then launch Desktop", "核验后启动桌面端")
+                    : UiStrings.T("Check then launch CLI", "核验后启动 CLI");
+            return desktop ? UiStrings.T("Launch Claude Desktop", "启动 Claude Desktop")
+                : UiStrings.T("Launch CLI", "启动 CLI");
         }
 
         internal static bool CanOpenDesktop(GuardResult result, string requestedZone, string mode)
@@ -824,7 +1044,7 @@ namespace ClaudeGuardNative
 
         private static bool CanRequestClient(GuardResult result, string mode)
         {
-            if (result == null)
+            if (result == null || result.ShutdownStatus == "Unconfirmed")
                 return false;
             if (mode != null)
                 return (mode == "Launch" || mode == "Adopt") && result.SessionMonitored && HasHealthyDesktopObserverResult(result);
@@ -872,31 +1092,10 @@ namespace ClaudeGuardNative
                 result.ExitStatus == "Verified";
         }
 
-        private static GuardIconState ComputeIconState(GuardResult r, string mode)
-        {
-            if (r != null && r.SessionMonitored)
-                return GuardIconState.Ready;
-            if (mode != null)
-                return GuardIconState.Warning;
-            if (r == null)
-                return GuardIconState.Warning;
-            if (r.Ready || HasHealthyDesktopObserverResult(r))
-                return r.DesktopAutoStart ? GuardIconState.Warning : GuardIconState.Ready;
-            bool proxyConflict = !String.IsNullOrWhiteSpace(r.ProxyIssue) &&
-                !String.Equals(r.ProxyIssue, "None", StringComparison.OrdinalIgnoreCase);
-            bool routeBad = !String.Equals(r.Route, "VPN route verified", StringComparison.OrdinalIgnoreCase);
-            bool exitBad = String.Equals(r.ExitStatus, "Policy mismatch", StringComparison.OrdinalIgnoreCase) ||
-                           String.Equals(r.ExitStatus, "Probe failed", StringComparison.OrdinalIgnoreCase);
-            if (proxyConflict || routeBad || exitBad || r.RegionalStatus == "Blocked" || r.RegionalStatus == "Unverified" ||
-                r.TimeZoneStatus == "Mismatch" || r.TimeZoneStatus == "Unknown" ||
-                r.TimeZoneStatus == "ExitVerificationRequired" || r.TimeZoneStatus == "ExitPolicyMissing")
-                return GuardIconState.Blocked;
-            return GuardIconState.Warning;
-        }
-
         internal static bool HasHealthyDesktopObserverResult(GuardResult result)
         {
             return result != null && result.VerifiedDesktopSession && result.Ok && !result.ProcessIdentityFailure &&
+                result.ShutdownStatus != "Unconfirmed" &&
                 result.Route == "VPN route verified" && result.Firewall == "Effective blocks verified" &&
                 (String.IsNullOrEmpty(result.ProxyIssue) || result.ProxyIssue == "None") &&
                 result.ExitStatus == "Verified" && result.TimeZoneStatus == "Matched";
@@ -957,7 +1156,7 @@ namespace ClaudeGuardNative
             {
                 RestoreWindow();
                 tray.ShowBalloonTip(5000, UiStrings.T("Could not show Claude Desktop", "未能显示 Claude Desktop"),
-                    DescribeGuardFailure(result), Forms.ToolTipIcon.Warning);
+                    UiStrings.MaskAddresses(DescribeGuardFailure(result)), Forms.ToolTipIcon.Warning);
             }
             else if (closeAfterFocus && activeMode == null)
                 Close();
@@ -979,6 +1178,16 @@ namespace ClaudeGuardNative
                 : UiStrings.T(
                     "Apply Windows Firewall rules that lock Claude to the verified VPN/TUN adapter? Windows will ask for administrator permission.",
                     "确定应用 Windows 防火墙规则，将 Claude 锁定在已核验的 VPN/TUN 网卡上？Windows 将请求管理员权限。");
+            if (!repair && lastResult != null && lastResult.Firewall == "Setup required" &&
+                lastResult.FirewallSetupReason == "AdapterChanged")
+            {
+                if (!lastResult.CanConfigure) return;
+                description = UiStrings.T(
+                    "The VPN adapter ID changed. Apply Windows Firewall rules for the current adapter (" +
+                    lastResult.VpnName + ")? Windows will ask for administrator permission.",
+                    "当前 VPN 网卡的标识与原记录不同。确定为当前网卡（" + lastResult.VpnName +
+                    "）配置 Windows 防火墙规则吗？Windows 将请求管理员权限。");
+            }
             MessageBoxResult choice = MessageBox.Show(this, description,
                 "Claude Guard",
                 MessageBoxButton.YesNo,
@@ -1004,39 +1213,113 @@ namespace ClaudeGuardNative
                 StartAction("StopClaude");
         }
 
+        private string lastCliDirectory;
+        private bool cliFolderDialogOpen;
+
+        private string ChooseCliDirectory(IntPtr owner)
+        {
+            string title = UiStrings.T("Choose a CLI folder · Bypass permissions", "选择 CLI 工作文件夹 · 默认跳过大部分操作确认");
+            string accept = UiStrings.T("Launch CLI here", "\u5728\u6b64\u5904\u542f\u52a8 CLI");
+            try { return CliWorkspace.ChooseDirectory(owner, lastCliDirectory, title, accept); }
+            catch (COMException)
+            {
+                // This fallback only collects a path. The normal validation and launch gates still run.
+                using (var prompt = new Forms.Form())
+                {
+                    prompt.Text = title;
+                    prompt.FormBorderStyle = Forms.FormBorderStyle.FixedDialog;
+                    prompt.StartPosition = Forms.FormStartPosition.CenterScreen;
+                    prompt.AutoScaleMode = Forms.AutoScaleMode.Font;
+                    prompt.Font = System.Drawing.SystemFonts.MessageBoxFont;
+                    prompt.ClientSize = new System.Drawing.Size(536, 157);
+                    prompt.MinimizeBox = prompt.MaximizeBox = false;
+                    prompt.ShowInTaskbar = true;
+                    var message = new Forms.Label {
+                        Text = UiStrings.T("Windows could not return a folder. Paste the full path to a local folder.",
+                            "Windows \u6ca1\u80fd\u8fd4\u56de\u6240\u9009\u6587\u4ef6\u5939\u3002\u8bf7\u7c98\u8d34\u672c\u673a\u6587\u4ef6\u5939\u7684\u5b8c\u6574\u8def\u5f84\u3002"),
+                        Left = 18, Top = 14, Width = 500, Height = 42 };
+                    var path = new Forms.TextBox { Left = 18, Top = 60, Width = 500, TabIndex = 0 };
+                    var run = new Forms.Button { Text = accept, Left = 218, Top = 104, Width = 176, Height = 35,
+                        TabIndex = 1, Enabled = false, DialogResult = Forms.DialogResult.OK };
+                    var cancel = new Forms.Button { Text = UiStrings.T("Cancel", "\u53d6\u6d88"), Left = 404, Top = 104,
+                        Width = 114, Height = 35, TabIndex = 2, DialogResult = Forms.DialogResult.Cancel };
+                    path.TextChanged += delegate { run.Enabled = !String.IsNullOrWhiteSpace(path.Text); };
+                    prompt.Controls.AddRange(new Forms.Control[] { message, path, run, cancel });
+                    prompt.AcceptButton = run;
+                    prompt.CancelButton = cancel;
+                    if (prompt.ShowDialog() != Forms.DialogResult.OK) return null;
+                    string supplied = path.Text.Trim();
+                    if (supplied.Length >= 2 && supplied[0] == '"' && supplied[supplied.Length - 1] == '"')
+                        supplied = supplied.Substring(1, supplied.Length - 2);
+                    return CliWorkspace.ResolveLocalDirectory(supplied);
+                }
+            }
+        }
+
         private void LaunchGuardedCliTerminal()
         {
-            if (!CanOpenCli(lastResult, sessionZone, activeMode))
+            if (cliFolderDialogOpen || !CanOpenCli(lastResult, sessionZone, activeMode))
                 return;
-            string console = GuardEngine.FindSiblingConsole();
+            if (GuardEngine.IsElevated())
+            {
+                MessageBox.Show(this,
+                    UiStrings.T(
+                        "Open Claude Guard without administrator privileges to start CLI in a project folder.",
+                        "\u8bf7\u4ee5\u666e\u901a\u7528\u6237\u8eab\u4efd\u6253\u5f00 Claude Guard\uff0c\u7136\u540e\u5728\u9879\u76ee\u6587\u4ef6\u5939\u4e2d\u542f\u52a8 CLI\u3002"),
+                    "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            string console = locateConsole();
             if (console == null)
             {
                 MessageBox.Show(this,
                     UiStrings.T(
                         "Could not find ClaudeGuardNativeConsole executable beside this app.",
-                        "未在同目录找到 ClaudeGuardNativeConsole 可执行文件，无法从窗口拉起 CLI。"),
+                        "\u672a\u5728\u540c\u76ee\u5f55\u627e\u5230 ClaudeGuardNativeConsole \u53ef\u6267\u884c\u6587\u4ef6\uff0c\u65e0\u6cd5\u4ece\u7a97\u53e3\u62c9\u8d77 CLI\u3002"),
                     "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-            string args = "--cli";
-            if (!String.IsNullOrEmpty(sessionZone))
-                args += " --time-zone \"" + sessionZone.Replace("\"", "\\\"") + "\"";
+
+            cliFolderDialogOpen = true;
             try
             {
+                IntPtr owner = IsVisible ? new WindowInteropHelper(this).Handle : IntPtr.Zero;
+                string directory = ChooseCliDirectory(owner);
+                if (directory == null)
+                    return;
+                lastCliDirectory = directory;
+                if (!CanOpenCli(lastResult, sessionZone, activeMode))
+                {
+                    MessageBox.Show(this, UiStrings.T(
+                        "The Guard state changed while you chose a folder. Recheck before starting CLI.",
+                        "\u9009\u76ee\u5f55\u671f\u95f4\u5b88\u536b\u72b6\u6001\u53d1\u751f\u53d8\u5316\u3002\u8bf7\u91cd\u65b0\u68c0\u67e5\u540e\u518d\u542f\u52a8 CLI\u3002"),
+                        "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+
+                string args = CliWorkspace.BuildLaunchArguments(directory, sessionZone);
                 using (Process process = Process.Start(new ProcessStartInfo(console, args)
                 {
                     UseShellExecute = true,
-                    WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+                    WorkingDirectory = System.IO.Path.GetDirectoryName(console)
                 }))
                 {
                 }
             }
             catch (Exception error)
             {
-                MessageBox.Show(this, error.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(this,
+                    UiStrings.T("Could not open a guarded CLI in the selected folder.",
+                        "\u65e0\u6cd5\u5728\u9009\u5b9a\u6587\u4ef6\u5939\u4e2d\u542f\u52a8\u53d7\u5b88\u536b\u4fdd\u62a4\u7684 CLI\u3002") +
+                    Environment.NewLine + error.Message,
+                    "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                cliFolderDialogOpen = false;
             }
         }
-
         private void OpenWindowsProxySettings()
         {
             OpenWindowsSettings("ms-settings:network-proxy");
@@ -1127,6 +1410,7 @@ namespace ClaudeGuardNative
         {
             var picker = new SaveFileDialog
             {
+                InitialDirectory = GuardDiagnostics.LogFolder,
                 FileName = "ClaudeGuardNative-diagnostics.txt",
                 Filter = "Text report (*.txt)|*.txt",
                 AddExtension = true
@@ -1135,6 +1419,10 @@ namespace ClaudeGuardNative
                 return;
             try
             {
+                if (!Program.LocalDriveDirectory(System.IO.Path.GetDirectoryName(picker.FileName)) ||
+                    (System.IO.File.Exists(picker.FileName) &&
+                    (System.IO.File.GetAttributes(picker.FileName) & FileAttributes.ReparsePoint) != 0))
+                    throw new IOException("Choose a regular folder on a local fixed drive.");
                 GuardDiagnostics.Export(picker.FileName, lastResult);
                 MessageBox.Show(this,
                     UiStrings.T("The local diagnostic report was saved (IPv4 masked).", "本地诊断报告已保存（公网 IPv4 已默认脱敏）。"),
@@ -1150,8 +1438,10 @@ namespace ClaudeGuardNative
         {
             using (var win = new RegionalSettingsWindow())
             {
-                win.Icon = trayIconOk;
-                win.ShowDialog();
+                activeDialog = win;
+                win.Icon = tray.Icon;
+                try { win.ShowDialog(); }
+                finally { activeDialog = null; }
             }
         }
 
@@ -1159,8 +1449,10 @@ namespace ClaudeGuardNative
         {
             using (var win = new DnsSettingsWindow())
             {
-                win.Icon = trayIconOk;
-                win.ShowDialog();
+                activeDialog = win;
+                win.Icon = tray.Icon;
+                try { win.ShowDialog(); }
+                finally { activeDialog = null; }
             }
         }
 
@@ -1195,6 +1487,7 @@ namespace ClaudeGuardNative
         {
             if (String.IsNullOrEmpty(text))
                 text = "Claude Guard";
+            text = text.Replace("Claude Guard", "Guard " + GuardEngine.DisplayVersion);
             tray.Text = text.Length <= 63 ? text : text.Substring(0, 60) + "...";
         }
 
@@ -1214,10 +1507,12 @@ namespace ClaudeGuardNative
 
         private void OnWindowClosed(object sender, EventArgs e)
         {
+            if (alertTarget == this) alertTarget = null;
             sessionPoll.Stop();
             tray.Visible = false;
             trayMenu.Dispose();
             tray.Dispose();
+            foreach (System.Drawing.Icon small in smallIcons) if (small != null) small.Dispose();
             if (trayIconOk != null) trayIconOk.Dispose();
             if (trayIconWarn != null) trayIconWarn.Dispose();
             if (trayIconBlocked != null) trayIconBlocked.Dispose();

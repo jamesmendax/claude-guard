@@ -14,5 +14,16 @@ foreach($st in 'Confirmed','Unconfirmed','NotAttempted'){
         if($st -eq 'NotAttempted'){if($v.schema -ne 2 -or $v.reason -cne 'policy'){throw 'Reason lost'}}
         elseif($v.schema -ne 1 -or $v.PSObject.Properties.Name -contains 'reason'){throw 'Incompatible post-launch outcome'}
         "PASS native publisher: $st, schema $($v.schema)"
-    }finally{$run.Dispose()}
+    }finally{
+        $run.Dispose()
+        $created = Get-Item -LiteralPath $d
+        if($created.Parent.FullName.TrimEnd('\') -ine [IO.Path]::GetTempPath().TrimEnd('\') -or
+           $created.FullName -notmatch '^[A-Za-z]:\\.+\\studio-claude-guard-review-[a-f0-9]{32}$' -or
+           $created.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unexpected publisher fixture path.'}
+        foreach($name in 'guard.claim','outcome.json'){
+            $fixtureFile=Join-Path $d $name
+            if(Test-Path -LiteralPath $fixtureFile -PathType Leaf){Remove-Item -LiteralPath $fixtureFile -Force}
+        }
+        [IO.Directory]::Delete($created.FullName,$false)
+    }
 }

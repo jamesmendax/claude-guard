@@ -125,11 +125,11 @@ namespace ClaudeGuardNative
         // A shared group must already carry this build and installation's marker before joining.
         internal static Mutex[] EnterConversation(string writerName, string desktopName, string studioName, string groupIdentity,
             bool cli, int cliSlots, int milliseconds, Func<bool> cancelled, Func<bool> verifyOwner, Action<int> publish,
-            out EventWaitHandle[] group)
+            out EventWaitHandle[] group, bool manualUpdate = false)
         {
             if (String.IsNullOrEmpty(groupIdentity)) throw new ArgumentException("Expected a Guard group identity.", "groupIdentity");
             group = null;
-            string groupName = studioName + "-ConversationGroup-v1-" + groupIdentity;
+            string groupName = studioName + "-ConversationGroup-v1-" + groupIdentity + (manualUpdate ? "-ManualUpdate" : "");
             Stopwatch clock = Stopwatch.StartNew();
             do
             {
@@ -146,6 +146,7 @@ namespace ClaudeGuardNative
                         legacyDesktop = new EventWaitHandle(false, EventResetMode.ManualReset, desktopName, out newDesktop);
                         legacyStudio = new EventWaitHandle(false, EventResetMode.ManualReset, studioName, out newStudio);
                         bool newGroup = newDesktop && newStudio;
+                        if (manualUpdate && !newGroup) return null;
                         if (newGroup)
                         {
                             bool newMarker;

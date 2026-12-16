@@ -11,7 +11,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$version = '2.1.2'
+$version = '2.1.2.16'
 $taskName = 'Claude Guard Native Refresh'
 $taskPath = '\'
 $files = [ordered]@{
@@ -107,7 +107,7 @@ function Get-OwnedRefreshTask([string]$InstallRoot, [string]$UserSid) {
     if ($identity -notmatch '^S-1-') {
         $identity = ([Security.Principal.NTAccount]::new($identity)).Translate([Security.Principal.SecurityIdentifier]).Value
     }
-    $consolePattern = '^' + [regex]::Escape($InstallRoot + '\') + '\d+\.\d+\.\d+\\ClaudeGuardNativeConsole\.exe$'
+    $consolePattern = '^' + [regex]::Escape($InstallRoot + '\') + '\d+\.\d+\.\d+(?:\.\d+)?\\ClaudeGuardNativeConsole\.exe$'
     if ($identity -ne $UserSid -or $actions.Count -ne 1 -or
         $actions[0].Execute -notmatch $consolePattern -or $actions[0].Arguments -cne '--refresh') {
         throw 'An existing refresh task belongs to another user or points outside this product. It was left alone.'
@@ -178,6 +178,9 @@ try {
         $task = Get-OwnedRefreshTask $installRoot $userSid
     }
     if ($Action -eq 'DisableRefresh') {
+        if ($task -and $task.Actions[0].Execute -ine $consolePath) {
+            throw 'A different Guard version owns this refresh task. It was left unchanged.'
+        }
         if ($task) { Remove-NativeRefresh }
         Write-Output 'The Native Guard refresh task is disabled.'
         return

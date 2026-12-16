@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)]
     [ValidateNotNullOrEmpty()][string]$AlternateProfile,
     [ValidateNotNullOrEmpty()][string]$AlternateSsid,
-    [ValidateNotNullOrEmpty()][string]$InterfaceAlias
+    [ValidateNotNullOrEmpty()][string]$InterfaceAlias,
+    [ValidatePattern('^[a-zA-Z0-9_.-]+$')][string]$ProxyProcessName = 'FlClashCore'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -149,7 +150,7 @@ function Get-WifiIpv4([int]$InterfaceIndex) {
 function Get-WifiTestSettings {
     $proxy = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
     [pscustomobject]@{
-        BettboxProcessIds = (@(Get-Process -Name BettboxCore -ErrorAction SilentlyContinue | Sort-Object Id |
+        ProxyProcessIds = (@(Get-Process -Name $ProxyProcessName -ErrorAction SilentlyContinue | Sort-Object Id |
             Select-Object -ExpandProperty Id) -join ',')
         ProxyEnabled = [bool]$proxy.ProxyEnable
         ProxyServer = [string]$proxy.ProxyServer
@@ -228,10 +229,10 @@ function Confirm-WifiLeg($Test, $Target, [string]$PreviousAddress) {
     }
     $settings = Get-WifiTestSettings
     if ((Get-FileHash -LiteralPath $Test.PolicyPath -Algorithm SHA256).Hash -cne $Test.PolicyHash -or
-        $settings.BettboxProcessIds -cne $Test.Settings.BettboxProcessIds -or
+        $settings.ProxyProcessIds -cne $Test.Settings.ProxyProcessIds -or
         $settings.ProxyEnabled -ne $Test.Settings.ProxyEnabled -or $settings.ProxyServer -cne $Test.Settings.ProxyServer -or
         $settings.ProxyScript -cne $Test.Settings.ProxyScript -or $settings.ProxyConfigured -ne $Test.Settings.ProxyConfigured) {
-        throw "The saved firewall policy, Bettbox processes, or system proxy changed on $($Target.Label)."
+        throw "The saved firewall policy, proxy processes, or system proxy changed on $($Target.Label)."
     }
 
     [pscustomobject]@{

@@ -1,6 +1,7 @@
+# Documentation addresses in the fixtures are synthetic and do not identify a live exit.
 #Requires -Version 5.1
 [CmdletBinding()]
-param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.2-x64.exe'))
+param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.2.16-x64.exe'))
 
 $ErrorActionPreference = 'Stop'
 
@@ -41,7 +42,7 @@ function Invoke-GuardExitCheck {
         Attempts = 5
         AttemptHistory = $history
         AttemptTiming = $timing
-        CheckedUtc = '2026-12-06T14:14:02.0000000Z'
+        CheckedUtc = '2020-01-02T03:04:05.0000000Z'
     }
 }
 
@@ -105,4 +106,66 @@ if ($eventLine.Contains('exitHistory=') -or $eventLine.Contains('exitTiming=') -
     throw 'The formatter changed existing diagnostic fields when history was absent.'
 }
 
-'Exit attempt history checks passed.'
+$trip = 'Firewall1Expired exitAgeMs=900 localAgeMs=900 firewall1AgeMs=13000 firewall2AgeMs=900'
+$failed = New-GuardExitFailure 'Simulated deadline' 'Deadline'
+$failed.Data['ProtectionTrip'] = $trip
+$failed.Data['ShutdownStatus'] = 'Confirmed'
+$failed.Data['ExitStatus'] = 'Not checked'
+$answer = New-GuardResult 'Simulated session'
+$answer.Ok = $false
+Set-GuardFailureDetails $answer (Add-GuardFailureContext 'Fixture' $failed)
+$eventLine = Format-FixtureEvent $answer
+if (!$eventLine.Contains("exitStage=Deadline exitAttempts=0 trip=$trip shutdown=Confirmed") -or
+    $eventLine.Contains('exit=Probe failed')) {
+    throw 'An expired firewall check did not retain its clock and ages.'
+}
+$answer.ProtectionTrip = 'ExitExpired exitAgeMs=13000 localAgeMs=25 firewall1AgeMs=-1 firewall2AgeMs=-1'
+if (!(Format-FixtureEvent $answer).Contains("trip=$($answer.ProtectionTrip)")) { throw 'Unarmed segment clocks were lost.' }
+foreach ($invalid in @(
+    "$trip$([Environment]::NewLine)"
+    "$trip 192.0.2.42"
+    $trip.Replace('Firewall1Expired', 'Unexpected')
+    $trip.Replace('13000', '1000000')
+    $trip.Replace('900', 'C:\private')
+)) {
+    $answer.ProtectionTrip = $invalid
+    $eventLine = Format-FixtureEvent $answer
+    if ($eventLine.Contains('trip=') -or !$eventLine.Contains('shutdown=Confirmed')) { throw 'Invalid trip fields were logged.' }
+}
+$answer.Ok = $true
+$answer.ProtectionTrip = $trip
+if ((Format-FixtureEvent $answer).Contains('trip=')) { throw 'A successful event acquired an old cutoff.' }
+
+# Only a real monitor supplies an ID. The result adapter cannot manufacture one.
+$answer.Ok = $false
+$answer.ExitStatus = "Private$([Environment]::NewLine)text"
+$answer.ProxyIssue = 'C:\private'
+$id = [guid]::NewGuid().ToString('N')
+$answer | Add-Member NoteProperty TripId $id
+$fixture = $readResult.Invoke($null, [object[]]@($answer))
+$idField = $fixture.GetType().GetField('TripId', [Reflection.BindingFlags]'NonPublic,Instance')
+$refusal = $formatEvent.Invoke($null, [object[]]@('LaunchCli', $fixture))
+if ($refusal.Contains('live=') -or $refusal.Contains('tripId=') -or $refusal -match 'private') {
+    throw 'A refusal forged a live identifier or logged untrusted text.'
+}
+$idField.SetValue($fixture, $id)
+foreach ($origin in 'LaunchCli','Launch','Adopt') {
+    foreach ($shutdown in 'Pending','Confirmed','Unconfirmed') {
+        foreach ($code in 'FirewallCoverage','RouteChanged','ProxyChanged','ProcessIdentity','PolicyChanged','TimeZoneChanged','LocalCheckFailed','ExitUnverified') {
+            $fixture.ProtectionTrip = $trip.Replace('Firewall1Expired',$code)
+            $fixture.ShutdownStatus = $shutdown
+            $line = $formatEvent.Invoke($null,[object[]]@($origin,$fixture))
+            if (!$line.Contains(" $origin failed ") -or !$line.Contains(" trip=$code ") -or
+                !$line.Contains(" live=1 tripId=$id shutdown=$shutdown") -or $line -match 'private') {
+                throw 'Missing or unsafe live event fields.'
+            }
+        }
+    }
+}
+$fixture.ShutdownStatus = 'NotAttempted'
+if ($formatEvent.Invoke($null,[object[]]@('Launch',$fixture)).Contains('live=')) { throw 'Unattempted shutdown marked live.' }
+$fixture.ShutdownStatus = 'Confirmed'
+$fixture.Ok = $true
+if ($formatEvent.Invoke($null,[object[]]@('Adopt',$fixture)).Contains('live=')) { throw 'Success marked live.' }
+
+'Exit attempt history and cutoff diagnostics checks passed.'

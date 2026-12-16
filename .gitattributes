@@ -1,2 +1,7 @@
-# Keep the verified bytes of distributed sources across Windows and Unix checkouts.
-* -text
+* text=auto
+*.ico binary
+*.ps1 text eol=crlf
+*.cs text eol=crlf
+*.xaml text eol=crlf
+*.manifest text eol=crlf
+*.md text eol=lf

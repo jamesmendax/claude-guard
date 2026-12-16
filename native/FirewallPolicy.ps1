@@ -57,12 +57,12 @@ function Assert-GuardProfiles {
         if ($profile.Count -ne 1 -or [string]$profile[0].Enabled -ne 'True' -or
             [string]$profile[0].AllowLocalFirewallRules -notin ('True','NotConfigured') -or
             @($profile[0].DisabledInterfaceAliases | Where-Object { $_ -and $_ -ne 'NotConfigured' }).Count) {
-            throw "Windows Firewall profile '$name' must be enabled and apply local rules on every interface."
+            throw [IO.InvalidDataException]::new("Windows Firewall profile '$name' must be enabled and apply local rules on every interface.")
         }
     }
 }
 
-function Get-GuardFirewallFilters($Rules, [Func[bool]]$MonitorStopRequested) {
+function Get-GuardFirewallFilters($Rules, [Func[bool]]$MonitorStopRequested, [switch]$Effective, [int]$Segment = 0) {
     $commands = @{
         Application = 'Get-NetFirewallApplicationFilter'
         Address = 'Get-NetFirewallAddressFilter'
@@ -72,19 +72,46 @@ function Get-GuardFirewallFilters($Rules, [Func[bool]]$MonitorStopRequested) {
         Security = 'Get-NetFirewallSecurityFilter'
         Service = 'Get-NetFirewallServiceFilter'
     }
+    # Balance ordinary-user association cost: two individual queries per rule
+    # in each group. Both readers must use exactly this partition.
+    if ($Segment -eq 1) { foreach ($k in 'Interface','Address') { $commands.Remove($k) } }
+    elseif ($Segment -eq 2) { foreach ($k in 'Application','Security','Service','Port','InterfaceType') { $commands.Remove($k) } }
+    # Each active-store read is fresh. Batch the three filter classes Windows
+    # exposes to an ordinary user, retaining the exact effective rule IDs only.
+    # For unavailable providers keep the original per-rule association query.
+    $allClasses = $false
+    $bulk = $Effective -and $Rules.Count -ge 16 -and $Rules[0] -is [Microsoft.Management.Infrastructure.CimInstance] -and
+        $Rules[0].CimClass.CimClassName -eq 'MSFT_NetFirewallRule'
+    if ($bulk) {
+        $wanted = [Collections.Generic.HashSet[string]]::new([string[]]$Rules.Name,[StringComparer]::OrdinalIgnoreCase)
+        if ($wanted.Count -ne $Rules.Count) { throw [IO.InvalidDataException]::new('Unexpected duplicate firewall membership.') }
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $allClasses = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        } finally { $identity.Dispose() }
+    }
     $filters = @{}
+    $directTrace = $ExecutionContext.SessionState.PSVariable.GetValue('guardDirectTrace')
     foreach ($type in $commands.Keys) {
         if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
+        if ($directTrace) { $directTrace.EnterFirewall('Direct' + $type) }
         $command = $commands[$type]
         $index = @{}
-        foreach ($filter in @($Rules | & $command -ErrorAction Stop)) {
+        $batch = $bulk -and ($allClasses -or $type -in 'Security','Application','Service')
+        if ($batch) {
+            try { $rows = @(& $command -PolicyStore ActiveStore -ErrorAction Stop) }
+            catch { $batch = $false }
+        }
+        if (!$batch) { $rows = @($Rules | & $command -ErrorAction Stop) }
+        foreach ($filter in $rows) {
             $id = [string]$filter.InstanceID
-            if (!$id) { continue }
+            if (!$id -or ($batch -and !$wanted.Contains($id))) { continue }
             # A duplicate or negated association cannot certify this rule.
             $index[$id] = if (!$index.ContainsKey($id) -and !$filter.IsNegated) { $filter }
         }
         $filters[$type] = $index
     }
+    if ($directTrace) { $directTrace.EnterFirewall('DirectValidate') }
     if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
     $filters
 }
@@ -101,7 +128,10 @@ function Get-GuardRecordedActiveRules([string[]]$Names, [Func[bool]]$MonitorStop
     }
     if ($generations.Count -lt $Names.Count) {
         try {
-            $selected = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name ([string[]]$generations) -ErrorAction Stop |
+            # One provider query for a multi-generation installation. Never
+            # turn wildcard matches into extra policy members.
+            $patterns = if ($generations.Count -gt 1) { 'ClaudeGuardNative-Block-*' } else { [string[]]$generations }
+            $selected = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name ([string[]]$patterns) -ErrorAction Stop |
                 Where-Object { $wanted.Contains([string]$_.Name) })
         } catch { $selected = @() }
         if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
@@ -119,11 +149,6 @@ function Get-GuardFirewallKey([string]$Alias, [string]$Program, [string]$Package
     $Alias, $Program, $Package, $RemoteAddress -join $separator
 }
 
-function Test-GuardFirewallValue($Value, [string]$Expected) {
-    $values = @($Value)
-    $values.Count -eq 1 -and [string]$values[0] -ieq $Expected
-}
-
 function Get-GuardFirewallRequirements($Specifications) {
     $required = @{}
     foreach ($spec in $Specifications) {
@@ -137,24 +162,35 @@ function Get-GuardFirewallRequirements($Specifications) {
     $required
 }
 
-function Add-GuardRecordedWorkerRequirements($Required, $Specifications, $Rules, $Filters) {
-    # Only a current version in the same Desktop Code tree can supply the expected scopes.
+function Test-GuardRecordedProgramExists([string]$Program) {
+    try {
+        return -not ([IO.File]::GetAttributes($Program) -band [IO.FileAttributes]::Directory)
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        return $false
+    }
+}
+
+function Add-GuardRecordedProgramRequirements($Required, $Specifications, $Rules, $Filters) {
+    # A deleted Desktop Code worker still belongs to a known tree during replacement.
     $workerPath = '\A(?<root>[a-z]:\\(?:[^\\/:*?"<>|\x00-\x1f]+\\)*claude-code)\\[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9a-z.-]+)?\\[0-9a-f]{12,64}\\claude\.exe\z'
-    $templates = @{}
+    $workerRoots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $known = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($spec in $Specifications) {
         $program = [string]$spec.Program
-        if ($program -notmatch $workerPath) { continue }
         $null = $known.Add($program)
-        $root = $Matches.root
-        if (!$templates.ContainsKey($root)) { $templates[$root] = [Collections.Generic.List[object]]::new() }
-        $template = $templates[$root]
-        if (!$template.Count -or $template[0].Program -ieq $program) { $template.Add($spec) }
+        if ($program -match $workerPath) { $null = $workerRoots.Add($Matches.root) }
     }
+    # Get-GuardSpecifications supplies the same interface and IPv6 scopes for each target.
+    $first = @($Specifications)[0]
+    $template = @($Specifications | Where-Object { $_.Program -ieq $first.Program -and $_.Package -ieq $first.Package })
     foreach ($rule in $Rules) {
         $program = [string]$Filters.Application[[string]$rule.Name].Program
-        if ($program -notmatch $workerPath -or !$templates.ContainsKey($Matches.root) -or !$known.Add($program)) { continue }
-        foreach ($spec in $templates[$Matches.root]) {
+        if ($program -notmatch '^[a-z]:\\[^*?]+\.exe$' -or !$known.Add($program)) { continue }
+        $retiredWorker = $program -match $workerPath -and $workerRoots.Contains($Matches.root)
+        # A separate process may have a different PATH. Still require all blocks for an
+        # existing recorded program. This adds verification scopes, not launch candidates.
+        if (!$retiredWorker -and !(Test-GuardRecordedProgramExists $program)) { continue }
+        foreach ($spec in $template) {
             $remote = if ($spec.RemoteAddress) { [string]$spec.RemoteAddress } else { 'Any' }
             $key = Get-GuardFirewallKey $spec.Alias $program '' $remote
             $Required[$key] = $spec.RequireEnforced -ne $false
@@ -164,68 +200,78 @@ function Add-GuardRecordedWorkerRequirements($Required, $Specifications, $Rules,
 
 function Get-GuardEffectiveRuleKey($Rule, $Filters, $Required, [ref]$Enforced) {
     $name = [string]$Rule.Name
-    if ([string]$Rule.Enabled -ne 'True' -or [string]$Rule.Action -ne 'Block' -or
+    $changed = ([string]$Rule.Enabled -ne 'True' -or [string]$Rule.Action -ne 'Block' -or
         [string]$Rule.Direction -ne 'Outbound' -or [string]$Rule.Profile -ne 'Any' -or
         [string]$Rule.PolicyStoreSourceType -ne 'Local' -or
         [string]$Rule.PolicyStoreSource -ne 'PersistentStore' -or
         [string]$Rule.EdgeTraversalPolicy -ne 'Block' -or
         $Rule.LooseSourceMapping -or $Rule.LocalOnlyMapping -or $Rule.Owner -or
-        $Rule.PolicyAppId -or $Rule.PackageFamilyName -or
-        @($Rule.Platforms | Where-Object { $_ }).Count -or
-        @($Rule.RemoteDynamicKeywordAddresses | Where-Object { $_ }).Count) {
-        throw "A recorded firewall rule has been changed: $name"
+        $Rule.PolicyAppId -or $Rule.PackageFamilyName)
+    if (!$changed) {
+        foreach ($platform in $Rule.Platforms) { if ($platform) { $changed = $true; break } }
+    }
+    if (!$changed) {
+        foreach ($keyword in $Rule.RemoteDynamicKeywordAddresses) { if ($keyword) { $changed = $true; break } }
+    }
+    if ($changed) {
+        throw [IO.InvalidDataException]::new("A recorded firewall rule has been changed: $name")
     }
     foreach ($type in $Filters.Keys) {
         if (!$Filters[$type][$name]) {
-            throw "Windows is missing an unambiguous associated filter for rule $name."
+            throw [IO.InvalidDataException]::new("Windows is missing an unambiguous associated filter for rule $name.")
         }
     }
     $application = $Filters.Application[$name]
     $address = $Filters.Address[$name]
     $port = $Filters.Port[$name]
     $security = $Filters.Security[$name]
-    if (!(Test-GuardFirewallValue $address.LocalAddress 'Any') -or
-        !(Test-GuardFirewallValue $Filters.InterfaceType[$name].InterfaceType 'Any') -or
-        !(Test-GuardFirewallValue $Filters.Service[$name].Service 'Any') -or
-        !(Test-GuardFirewallValue $port.Protocol 'Any') -or
-        !(Test-GuardFirewallValue $port.LocalPort 'Any') -or
-        !(Test-GuardFirewallValue $port.RemotePort 'Any') -or
-        !(Test-GuardFirewallValue $port.IcmpType 'Any') -or
-        !(Test-GuardFirewallValue $port.DynamicTarget 'Any') -or
+    # Check exactly one value per field without a PowerShell function call for each match.
+    if (($one = @($address.LocalAddress)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+        ($one = @($Filters.InterfaceType[$name].InterfaceType)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+        ($one = @($Filters.Service[$name].Service)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+        ($one = @($port.Protocol)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+        ($one = @($port.LocalPort)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+        ($one = @($port.RemotePort)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+        ($one = @($port.IcmpType)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+        ($one = @($port.DynamicTarget)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
         [string]$security.Authentication -ne 'NotRequired' -or
         [string]$security.Encryption -ne 'NotRequired' -or
         [string]$security.OverrideBlockRules -ne 'False' -or
-        !(Test-GuardFirewallValue $security.LocalUser 'Any') -or
-        !(Test-GuardFirewallValue $security.RemoteUser 'Any') -or
-        !(Test-GuardFirewallValue $security.RemoteMachine 'Any')) {
-        throw "A recorded firewall rule now has a narrower match: $name"
+        ($one = @($security.LocalUser)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+        ($one = @($security.RemoteUser)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+        ($one = @($security.RemoteMachine)).Count -ne 1 -or [string]$one[0] -ine 'Any') {
+        throw [IO.InvalidDataException]::new("A recorded firewall rule now has a narrower match: $name")
     }
 
     $aliases = @($Filters.Interface[$name].InterfaceAlias)
     $addresses = @($address.RemoteAddress)
     if ($aliases.Count -ne 1 -or !$aliases[0] -or $addresses.Count -ne 1) {
-        throw "A recorded firewall rule has an unexpected interface or address scope: $name"
+        throw [IO.InvalidDataException]::new("A recorded firewall rule has an unexpected interface or address scope: $name")
     }
     $remote = [string]$addresses[0]
     if ($remote -eq '::/0') { $remote = $script:GuardIpv6RemoteRange }
     if ($remote -notin ('Any',$script:GuardIpv6RemoteRange)) {
-        throw "A recorded firewall rule has an unexpected remote address scope: $name"
+        throw [IO.InvalidDataException]::new("A recorded firewall rule has an unexpected remote address scope: $name")
     }
     $program = [string]$application.Program
     if ($program -ieq 'Any') { $program = '' }
     $package = [string]$application.Package
     if ($package -ieq 'Any') { $package = '' }
     if ((!$program -and !$package) -or ($program -and $package)) {
-        throw "A recorded firewall rule no longer identifies one application: $name"
+        throw [IO.InvalidDataException]::new("A recorded firewall rule no longer identifies one application: $name")
     }
     $key = Get-GuardFirewallKey $aliases[0] $program $package $remote
 
     $enforcement = @($Rule.EnforcementStatus)
     $isEnforced = [string]$Rule.PrimaryStatus -eq 'OK' -and $enforcement -contains 'Enforced'
     $isDisconnected = [string]$Rule.PrimaryStatus -eq 'Inactive' -and $enforcement -contains 'NoInterface'
-    if (@($enforcement | Where-Object { $_ -notin ('Enforced','ProfileInactive','NoInterface') }).Count -or
+    $invalidStatus = $false
+    foreach ($status in $enforcement) {
+        if ($status -notin ('Enforced','ProfileInactive','NoInterface')) { $invalidStatus = $true; break }
+    }
+    if ($invalidStatus -or
         (!$isEnforced -and (!$isDisconnected -or $Required[$key] -ne $false))) {
-        throw "Windows is not enforcing a recorded firewall rule: $name"
+        throw [IO.InvalidDataException]::new("Windows is not enforcing a recorded firewall rule: $name")
     }
     if ($null -ne $Enforced) { $Enforced.Value = [bool]$isEnforced }
     $key
@@ -263,8 +309,101 @@ function Get-GuardReusableRules($Specifications, [string[]]$CandidateNames) {
     }
 }
 
+# A full proof records the exact expected rule-to-scope mapping. The first
+# stage rechecks every effective rule plus application, port, security and
+# service. The second requests the live interface and address associations.
+# Its input identities are never used as a replacement for a filter read.
+function Assert-GuardFilterStage($Rule, $Filters, $Required, [string]$Expected, [int]$Segment) {
+    $name = [string]$Rule.Name
+    foreach ($type in $Filters.Keys) {
+        if (!$Filters[$type][$name]) { throw [IO.InvalidDataException]::new('Missing or ambiguous firewall filter association.') }
+    }
+    $values = $Expected.Split([char]31)
+    if ($values.Length -ne 4) { throw 'Invalid firewall proof mapping.' }
+    if ($Segment -eq 1) {
+        if ($Filters.Count -ne 5) { throw 'Missing primary filter class.' }
+        if (($one = @($Filters.InterfaceType[$name].InterfaceType)).Count -ne 1 -or [string]$one[0] -ine 'Any') {
+            throw [IO.InvalidDataException]::new('A local network scope changed.')
+        }
+        $key = $Expected
+        $changed = ([string]$Rule.Enabled -ne 'True' -or [string]$Rule.Action -ne 'Block' -or
+            [string]$Rule.Direction -ne 'Outbound' -or [string]$Rule.Profile -ne 'Any' -or
+            [string]$Rule.PolicyStoreSourceType -ne 'Local' -or
+            [string]$Rule.PolicyStoreSource -ne 'PersistentStore' -or
+            [string]$Rule.EdgeTraversalPolicy -ne 'Block' -or
+            $Rule.LooseSourceMapping -or $Rule.LocalOnlyMapping -or $Rule.Owner -or
+            $Rule.PolicyAppId -or $Rule.PackageFamilyName)
+        if (!$changed) {
+            foreach ($platform in $Rule.Platforms) { if ($platform) { $changed = $true; break } }
+        }
+        if (!$changed) {
+            foreach ($keyword in $Rule.RemoteDynamicKeywordAddresses) { if ($keyword) { $changed = $true; break } }
+        }
+        if ($changed) {
+            throw [IO.InvalidDataException]::new("A recorded firewall rule has been changed: $name")
+        }
+        $enforcement = @($Rule.EnforcementStatus)
+        $isEnforced = [string]$Rule.PrimaryStatus -eq 'OK' -and $enforcement -contains 'Enforced'
+        $isDisconnected = [string]$Rule.PrimaryStatus -eq 'Inactive' -and $enforcement -contains 'NoInterface'
+        $invalidStatus = $false
+        foreach ($status in $enforcement) {
+            if ($status -notin ('Enforced','ProfileInactive','NoInterface')) { $invalidStatus = $true; break }
+        }
+        if ($invalidStatus -or
+            (!$isEnforced -and (!$isDisconnected -or $Required[$key] -ne $false))) {
+            throw [IO.InvalidDataException]::new("Windows is not enforcing a recorded firewall rule: $name")
+        }
+        $application = $Filters.Application[$name]
+        $port = $Filters.Port[$name]
+        $security = $Filters.Security[$name]
+        if (($one = @($Filters.Service[$name].Service)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+            ($one = @($port.Protocol)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+            ($one = @($port.LocalPort)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+            ($one = @($port.RemotePort)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+            ($one = @($port.IcmpType)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+            ($one = @($port.DynamicTarget)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+            [string]$security.Authentication -ne 'NotRequired' -or
+            [string]$security.Encryption -ne 'NotRequired' -or
+            [string]$security.OverrideBlockRules -ne 'False' -or
+            ($one = @($security.LocalUser)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+            ($one = @($security.RemoteUser)).Count -ne 1 -or [string]$one[0] -ine 'Any' -or
+            ($one = @($security.RemoteMachine)).Count -ne 1 -or [string]$one[0] -ine 'Any') {
+            throw [IO.InvalidDataException]::new("A recorded firewall rule now has a narrower match: $name")
+        }
+        $program = [string]$application.Program
+        if ($program -ieq 'Any') { $program = '' }
+        $package = [string]$application.Package
+        if ($package -ieq 'Any') { $package = '' }
+        if ((!$program -and !$package) -or ($program -and $package)) {
+            throw [IO.InvalidDataException]::new("A recorded firewall rule no longer identifies one application: $name")
+        }
+        if ($values[1] -cne $program -or $values[2] -cne $package) { throw [IO.InvalidDataException]::new('The verified application scope changed.') }
+    } elseif ($Segment -eq 2) {
+        if ($Filters.Count -ne 2) { throw 'Missing network filter class.' }
+        $address = $Filters.Address[$name]
+        if (($one = @($address.LocalAddress)).Count -ne 1 -or [string]$one[0] -ine 'Any') {
+            throw [IO.InvalidDataException]::new('A local network scope changed.')
+        }
+        $aliases = @($Filters.Interface[$name].InterfaceAlias)
+        $addresses = @($address.RemoteAddress)
+        if ($aliases.Count -ne 1 -or !$aliases[0] -or $addresses.Count -ne 1) {
+            throw [IO.InvalidDataException]::new("A recorded firewall rule has an unexpected interface or address scope: $name")
+        }
+        $remote = [string]$addresses[0]
+        if ($remote -eq '::/0') { $remote = $script:GuardIpv6RemoteRange }
+        if ($remote -notin ('Any',$script:GuardIpv6RemoteRange)) {
+            throw [IO.InvalidDataException]::new("A recorded firewall rule has an unexpected remote address scope: $name")
+        }
+        if ($values[0] -cne [string]$aliases[0] -or $values[3] -cne $remote) { throw [IO.InvalidDataException]::new('The verified interface or address scope changed.') }
+    } else { throw 'Unknown verification stage.' }
+}
+
 function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$DuringRefresh, [switch]$IncludeEvidence,
-        [Func[bool]]$MonitorStopRequested) {
+        [Func[bool]]$MonitorStopRequested, [ValidateRange(0,2)][int]$Segment = 0, [string]$Contract) {
+    if ($Segment -and ($IncludeEvidence -or $DuringRefresh -or $Contract -cnotmatch '^[A-F0-9]{64}$' -or
+        !$script:GuardVerifiedRuleMap -or $script:GuardVerifiedRuleMap.Contract -cne $Contract)) {
+        throw 'No full verified rule mapping for this request.'
+    }
     $names = @($RuleNames | Sort-Object -Unique)
     if (!$names.Count -or $names.Count -ne $RuleNames.Count -or
         @($names | Where-Object { $_ -cnotmatch '^[A-Za-z0-9-]{1,128}$' }).Count) {
@@ -275,17 +414,46 @@ function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$Du
         throw 'The recorded firewall rules do not cover the application inventory.'
     }
 
-    # Associated effective-store queries also work for standard users, unlike
-    # querying every filter in that store.
-    $rules = @(Get-GuardRecordedActiveRules $names -MonitorStopRequested $MonitorStopRequested)
+    $readStarted = [Diagnostics.Stopwatch]::GetTimestamp()
+    if ($Segment -eq 2) {
+        # During a session the owner maintains each group deadline independently, with a separate bound for an active read.
+        # Supply recent, authenticated CIM identities to the association queries.
+        # Never renew the clock for active rule metadata from this stage.
+        $elapsed = $readStarted - $script:GuardVerifiedRuleMap.ReadAt
+        if ($elapsed -lt 0) { throw 'Firewall identities require a fresh read.' }
+        if ($elapsed -ge 8 * [Diagnostics.Stopwatch]::Frequency) {
+            # Reacquire active identities. This cannot renew the other group's metadata.
+            $rules = @(Get-GuardRecordedActiveRules $names -MonitorStopRequested $MonitorStopRequested)
+        } else {
+            $rules = $script:GuardVerifiedRuleMap.Identities
+        }
+    } else {
+        $rules = @(Get-GuardRecordedActiveRules $names -MonitorStopRequested $MonitorStopRequested)
+    }
     if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
-    if ($rules.Count -ne $names.Count) {
-        throw 'Windows is missing a recorded firewall rule.'
+    if ($rules.Count -ne $names.Count) { throw [IO.InvalidDataException]::new('Windows is missing a recorded firewall rule.') }
+    if ($Segment) {
+        $map = $script:GuardVerifiedRuleMap
+        if ($map.KeysById.Count -ne $names.Count) { throw 'Incomplete rule map.' }
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $filters = Get-GuardFirewallFilters $rules -Effective -Segment $Segment -MonitorStopRequested $MonitorStopRequested
+        foreach ($rule in $rules) {
+            $id = [string]$rule.Name
+            if (!$seen.Add($id) -or !$map.KeysById.ContainsKey($id)) { throw [IO.InvalidDataException]::new('Unexpected active rule set.') }
+            Assert-GuardFilterStage $rule $filters $map.Required $map.KeysById[$id] $Segment
+        }
+        if ($Segment -eq 1) {
+            $map.Identities = $rules
+            $map.ReadAt = $readStarted
+        }
+        return
     }
-    $filters = Get-GuardFirewallFilters $rules -MonitorStopRequested $MonitorStopRequested
-    if (!$DuringRefresh -and $names.Count -gt $required.Count) {
-        Add-GuardRecordedWorkerRequirements $required $Specifications $rules $filters
+    $filters = Get-GuardFirewallFilters $rules -Effective -MonitorStopRequested $MonitorStopRequested
+    if (!$DuringRefresh) {
+        # A replacement can leave the number of required scopes unchanged.
+        Add-GuardRecordedProgramRequirements $required $Specifications $rules $filters
     }
+    $keyMap = @{}
     $remaining = $required.Clone()
     $recorded = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($name in $names) { $null = $recorded.Add($name) }
@@ -294,10 +462,11 @@ function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$Du
     }
     foreach ($rule in $rules) {
         if (!$recorded.Remove([string]$rule.Name)) {
-            throw 'Windows returned an unexpected or ambiguous effective firewall rule.'
+            throw [IO.InvalidDataException]::new('Windows returned an unexpected or ambiguous effective firewall rule.')
         }
         $enforced = $false
         $key = Get-GuardEffectiveRuleKey $rule $filters $required ([ref]$enforced)
+        $keyMap[[string]$rule.Name] = $key
         $remaining.Remove($key)
         if ($IncludeEvidence) {
             $canonicalKey = $key.ToUpperInvariant()
@@ -305,7 +474,31 @@ function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$Du
         }
     }
     if ($remaining.Count -or $recorded.Count) {
-        throw 'The recorded Windows Firewall rules no longer cover every required application and interface.'
+        $failure = [InvalidOperationException]::new('The recorded Windows Firewall rules no longer cover every required application and interface.')
+        if (!$DuringRefresh -and !$recorded.Count) {
+            # Trigger automatic repair only for entirely new program paths. Never treat a
+            # damaged rule, a partial rule set for an already recorded path, or a missing
+            # package scope as a program update.
+            $knownPrograms = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($rule in $rules) {
+                $null = $knownPrograms.Add([string]$filters.Application[[string]$rule.Name].Program)
+            }
+            $newScopes = 0
+            foreach ($spec in $Specifications) {
+                if (!$spec.Program -or $knownPrograms.Contains([string]$spec.Program)) { continue }
+                $remote = if ($spec.RemoteAddress) { [string]$spec.RemoteAddress } else { 'Any' }
+                $key = Get-GuardFirewallKey $spec.Alias $spec.Program $spec.Package $remote
+                if ($remaining.ContainsKey($key)) { $newScopes++ }
+            }
+            if ($newScopes -eq $remaining.Count) { $failure.Data['NewProgramCoverageMissing'] = $true }
+        }
+        throw $failure
+    }
+    if ($Contract -cmatch '^[A-F0-9]{64}$' -and !$DuringRefresh -and !$IncludeEvidence) {
+        $script:GuardVerifiedRuleMap = @{
+            Contract=$Contract; KeysById=$keyMap; Required=$required.Clone()
+            Identities=$rules; ReadAt=$readStarted
+        }
     }
     if ($IncludeEvidence) { return $evidence }
 }

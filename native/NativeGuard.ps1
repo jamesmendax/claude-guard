@@ -1,11 +1,21 @@
 param(
-    [ValidateSet('Status','StatusCli','StatusOverview','Configure','Repair','Launch','LaunchCli','Adopt','Refresh','RemoveRules','StopClaude','VerifyFirewall')][string]$Mode,
+    [ValidateSet('Status','StatusCli','StatusOverview','Configure','Repair','Launch','LaunchCli','Adopt','Refresh','RequestRefresh','RemoveRules','StopClaude','VerifyFirewall','StatusMonitor','StatusStartup','StatusEndurance','WatchFirewall')][string]$Mode,
     [string]$TimeZoneId,
     [string[]]$CliArguments,
+    [string]$CliDirectory,
+    $Protection,
     [Action[System.Management.Automation.PSObject]]$OnMonitoringStarted,
     [Func[bool]]$StudioStopRequested,
     $ParallelOwner,
-    [Diagnostics.Stopwatch]$AdmissionClock
+    [Diagnostics.Stopwatch]$AdmissionClock,
+    [string]$RefreshConsolePath,
+    [switch]$ScheduledMaintenance,
+    $FirewallMonitor,
+    [string]$FirewallSeed,
+    [string]$FirewallContract,
+    [bool]$FirewallSegmented,
+    $FirewallFirst,
+    [long]$FirewallQueued
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +23,9 @@ $script:GuardRulePrefix = 'ClaudeGuardNative-Block'
 $script:GuardFirewallMutexName = 'Global\ClaudeGuardNativeFirewallSetup'
 $script:GuardSessionMutexName = 'Global\ClaudeGuardNativeSession'
 $script:GuardSignatureCache = @{}
+if ($Mode -eq 'VerifyFirewall' -and $GuardApprovedSignatureCache -is [hashtable]) {
+    $script:GuardSignatureCache = $GuardApprovedSignatureCache
+}
 $script:GuardShutdownConfirmSeconds = 5
 $script:GuardInventoryRefreshSeconds = 10
 $script:ProgramDataRoot = [Environment]::GetFolderPath('CommonApplicationData')
@@ -25,6 +38,9 @@ function New-GuardResult([string]$Message = 'Checking local protection.') {
         Ready = $false
         CanConfigure = $false
         CanRepair = $false
+        FirewallSetupReason = ''
+        NewProgramCoverageMissing = $false
+        RetryAfterRepair = $false
         Route = 'Not checked'
         Firewall = 'Not checked'
         Claude = 'Not checked'
@@ -42,6 +58,8 @@ function New-GuardResult([string]$Message = 'Checking local protection.') {
         ExitProbeAttempts = 0
         ExitAttemptHistory = ''
         ExitAttemptTiming = ''
+        ProtectionTrip = ''
+        AdmissionTiming = ''
         ProcessIdentityFailure = $false
         GuardReason = ''
         FirewallProof = ''
@@ -63,6 +81,7 @@ function New-GuardResult([string]$Message = 'Checking local protection.') {
         ExitCheckedUtc = ''
         RefreshTaskState = 'Not checked'
         DesktopAutoStart = $false
+        DesktopAutoStartChecked = $false
         RunningClaudeCount = 0
         VerifiedStudioOnly = $false
         VerifiedDesktopSession = $false
@@ -105,6 +124,54 @@ function Get-GuardRefreshTaskState {
     }
 }
 
+function Request-GuardImmediateRefresh([string]$ConsolePath, [Func[bool]]$StopRequested) {
+    # The foreground launch has released its writer and session locks before this runs.
+    # Use the already approved installed task. The task computes the live inventory itself.
+    if (!$ConsolePath) { throw 'An installed Guard refresh task is required for automatic firewall repair.' }
+    $saved = Read-GuardNativeState -RequireAdministratorFile
+    $sid = Get-GuardNativeOwner
+    if (!$saved -or $saved.OwnerSid -cne $sid) {
+        throw 'The saved firewall policy is not owned by this Windows user.'
+    }
+    $name = 'Claude Guard Native Refresh'
+    $task = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop
+    $actions = @($task.Actions)
+    $identity = [string]$task.Principal.UserId
+    if ($identity -notmatch '^S-1-') {
+        $identity = ([Security.Principal.NTAccount]::new($identity)).Translate([Security.Principal.SecurityIdentifier]).Value
+    }
+    if ($identity -cne $sid -or $actions.Count -ne 1 -or $actions[0].Execute -ine $ConsolePath -or
+        $actions[0].WorkingDirectory -ine [IO.Path]::GetDirectoryName($ConsolePath) -or $actions[0].Arguments -cne '--refresh' -or
+        $task.Principal.LogonType -ne 'S4U' -or $task.Principal.RunLevel -ne 'Highest' -or $task.State -notin 'Ready','Running') {
+        throw 'The scheduled firewall refresh does not match this Guard installation or Windows user.'
+    }
+    if ([ClaudeGuardNative.GuardMutex]::HasConversationGroup($script:GuardSessionMutexName + '-Studio')) {
+        throw 'Another guarded session is active. Wait for it to finish before repairing coverage.'
+    }
+    $previous = (Get-ScheduledTaskInfo -TaskName $name -TaskPath '\' -ErrorAction Stop).LastRunTime
+    $observedRun = $task.State -eq 'Running'
+    if ($StopRequested) { Assert-GuardStudioRunActive $StopRequested }
+    if (!$observedRun) { Start-ScheduledTask -InputObject $task -ErrorAction Stop }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($StopRequested) { Assert-GuardStudioRunActive $StopRequested }
+        $current = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop
+        if ($current.State -eq 'Running') { $observedRun = $true }
+        elseif ($current.State -eq 'Ready') {
+            $info = Get-ScheduledTaskInfo -TaskName $name -TaskPath '\' -ErrorAction Stop
+            if ($observedRun -or $info.LastRunTime -gt $previous) {
+                if ($info.LastTaskResult -ne 0) { throw 'The scheduled firewall repair did not complete successfully.' }
+                # A task exit is never admission evidence. The caller runs all checks again.
+                return (New-GuardResult 'The maintenance request returned. Check effective firewall coverage again.')
+            }
+        } elseif ($current.State -ne 'Queued') {
+            throw 'The approved scheduled firewall refresh is no longer available.'
+        }
+        Start-Sleep -Milliseconds 400
+    } while ($clock.Elapsed.TotalSeconds -lt 90)
+    throw 'Timed out waiting for Windows to finish the scheduled firewall repair.'
+}
+
 function Get-GuardExitPolicy {
     if (-not ('ClaudeGuardNative.ExitPolicyStore' -as [type])) {
         throw (New-GuardExitFailure 'The exit policy reader is not available.' 'Configuration')
@@ -114,7 +181,10 @@ function Get-GuardExitPolicy {
     } catch {
         throw (New-GuardExitFailure 'The saved exit policy could not be read or validated. Check Exit Policy settings.' 'Configuration')
     }
-    if ($loaded.Found) { $loaded.Policy }
+    if (!$loaded.Found -or !$loaded.Policy.Enabled) {
+        throw (New-GuardExitFailure 'An enabled exit policy is required on this installation.' 'Configuration')
+    }
+    $loaded.Policy
 }
 
 function Get-GuardAdapterIpv4($Vpn) {
@@ -161,14 +231,17 @@ function Add-GuardFailureContext([string]$Message, [Exception]$Cause) {
 }
 
 function Set-GuardFailureDetails($Answer, [Exception]$Failure) {
-    foreach ($field in @('ProxyIssue', 'ExitStatus', 'ExitFailureStage', 'ExitProbeAttempts', 'ExitAttemptHistory', 'ExitAttemptTiming', 'ProcessIdentityFailure', 'ShutdownStatus',
-            'TimeZoneStatus', 'WindowsTimeZone', 'ExitTimeZone', 'ExitCheckedUtc', 'GuardReason',
+    foreach ($field in @('ProxyIssue', 'ExitStatus', 'ExitFailureStage', 'ExitProbeAttempts', 'ExitAttemptHistory', 'ExitAttemptTiming', 'ProtectionTrip', 'ProcessIdentityFailure', 'ShutdownStatus',
+            'TimeZoneStatus', 'WindowsTimeZone', 'ExitTimeZone', 'ExitCheckedUtc', 'GuardReason', 'AdmissionTiming',
+            'Route', 'VpnName', 'NewProgramCoverageMissing', 'CanRepair', 'RetryAfterRepair',
             'RegionalStatus', 'RegionalMessage', 'WindowsDisplayLanguage', 'WindowsUiResourceLanguage', 'WindowsHomeLocation')) {
         if ($Failure.Data.Contains($field)) { $Answer.$field = $Failure.Data[$field] }
     }
     if ($Answer.GuardReason -eq 'firewall-read-denied') {
         $Answer.Firewall = 'Firewall verification needs Windows approval'
         $Answer.CanRepair = $false
+    } elseif ($Answer.GuardReason -eq 'firewall-coverage') {
+        $Answer.Firewall = if ($Answer.CanRepair) { 'Repair required' } else { 'Unverified' }
     }
 }
 
@@ -500,13 +573,18 @@ function Get-GuardNativeCli($Inventory) {
     [pscustomobject]@{ Path = $Inventory.CliPath; AppId = $null }
 }
 
-function Get-GuardNativeContext([string]$Pin, $Status, [switch]$Cli, [switch]$Setup, [switch]$AllowVpnDown, $CachedInventory, [switch]$CoverageOnly, [switch]$Overview) {
+function Get-GuardNativeContext([string]$Pin, $Status, [switch]$Cli, [switch]$Setup, [switch]$AllowVpnDown, $CachedInventory,
+        [switch]$CoverageOnly, [switch]$Overview, [string[]]$RecordedPrograms) {
     if ($AllowVpnDown) {
         if (-not $Pin) { throw 'A saved VPN is required for background refresh.' }
         $vpn = Get-GuardPinnedVpnAdapter $Pin
     } else {
         Assert-GuardNoProxy
-        $vpn = Get-GuardVpnAdapter $Pin
+        try { $vpn = Get-GuardVpnAdapter $Pin }
+        catch {
+            $_.Exception.Data['Route'] = 'Unverified'
+            throw
+        }
     }
     if ($Status) {
         $Status.Route = 'VPN route verified'
@@ -549,7 +627,14 @@ function Get-GuardNativeContext([string]$Pin, $Status, [switch]$Cli, [switch]$Se
         }
     }
     if ($Status -and -not $CoverageOnly) { $Status.Claude = if ($usingCli) { 'Claude Code verified' } else { 'Desktop verified' } }
-    $specifications = @(Get-GuardSpecifications $inventory $adapters)
+    $ruleInventory = $inventory
+    if ($RecordedPrograms.Count) {
+        $retained = @($RecordedPrograms | Where-Object {
+            $inventory.Programs -inotcontains $_ -and (Test-GuardRecordedProgramExists $_)
+        })
+        $ruleInventory = @{ Programs = @($inventory.Programs) + $retained; Packages = $inventory.Packages }
+    }
+    $specifications = @(Get-GuardSpecifications $ruleInventory $adapters)
     if (-not $specifications.Count) { throw 'No Claude firewall coverage could be determined.' }
     [pscustomobject]@{ Vpn = $vpn; Adapters = $adapters; Inventory = $inventory; Desktop = $desktop; Rules = $specifications }
 }
@@ -656,7 +741,30 @@ function Get-GuardFirewallProof($State, $Context, $Membership) {
     '{0}.{1}' -f (Get-GuardFirewallTopologyDigest $State $Context), [Convert]::ToBase64String($encoded)
 }
 
-function Assert-GuardNativeCoverage($State, $Context, [switch]$Direct, [switch]$IncludeEvidence, [Func[bool]]$MonitorStopRequested) {
+function Start-GuardCoverageRead($SavedState, $KnownContext, [Func[bool]]$StopRequested, [int]$Segment = 0) {
+    if (-not $GuardPreparedFirewall -or -not $Protection) { return $null }
+    try {
+        # A prior approved PID is a scheduling hint only. The current ordinary
+        # read must still report access denial before this result can be used.
+        if ($Segment -eq 0 -and $script:GuardFirewallReaderProcessId -gt 0 -and $SavedState.OwnerSid) {
+            if ($StopRequested -and $StopRequested.Invoke()) { return $null }
+            $requirements = Get-GuardFirewallRequirements $KnownContext.Rules
+            $proof = Get-GuardFirewallProof $SavedState $KnownContext $requirements
+            return [ClaudeGuardNative.FirewallVerification]::BeginCheck($proof)
+        }
+        $specs = @($KnownContext.Rules)
+        return [ClaudeGuardNative.PreparedFirewallReader]::BeginCoverage([string[]]$SavedState.Rules,
+            [string[]]$specs.Alias, [string[]]$specs.Program, [string[]]$specs.Package,
+            [string[]]$specs.RemoteAddress, [bool[]]$specs.RequireEnforced, $StopRequested, $Segment)
+    } catch { return $null }
+}
+
+function Assert-GuardNativeCoverage($State, $Context, [switch]$Direct, [switch]$IncludeEvidence, [Func[bool]]$MonitorStopRequested, $Pending, [ref]$ReadEvidence,
+        [int]$LocalSegment=0, [string]$LocalContract) {
+    if ($LocalSegment -and (!$ReadEvidence -or $Pending -or $LocalSegment -notin 1,2 -or $LocalContract -cnotmatch '^[A-F0-9]{64}$')) {
+        throw 'Invalid local verification request.'
+    }
+    if ($ReadEvidence) { $ReadEvidence.Value = $null }
     $script:GuardFirewallReaderProcessId = 0
     foreach ($adapter in $Context.Adapters) {
         if ($adapter.Ipv4Present -eq $false) { continue }
@@ -665,29 +773,74 @@ function Assert-GuardNativeCoverage($State, $Context, [switch]$Direct, [switch]$
         }
     }
     $checkingProfiles = $true
+    $approvedRead = !$Direct -and !$IncludeEvidence -and $Pending -and $Pending.PSObject.Methods['CompleteApproved']
     try {
         if ($GuardPreparedFirewall) {
-            if (-not $Direct -and -not $IncludeEvidence) {
+            if (-not $Direct -and -not $IncludeEvidence -and -not $approvedRead -and ($Pending -or (!$ReadEvidence -and $Mode -ne 'WatchFirewall'))) {
                 $specs = @($Context.Rules)
                 # Typed columns preserve empty program/package scopes. A fresh worker reply
                 # covers only this call. Any failure repeats the original checks locally.
-                $accepted = [ClaudeGuardNative.PreparedFirewallReader]::TryCoverage([string[]]$State.Rules,
-                    [string[]]$specs.Alias, [string[]]$specs.Program, [string[]]$specs.Package,
-                    [string[]]$specs.RemoteAddress, [bool[]]$specs.RequireEnforced, $MonitorStopRequested)
+                if ($Pending) {
+                    # Complete consumes the one-shot reply only when the newly
+                    # enumerated, exact requirements match the submitted bytes.
+                    if ($ReadEvidence -and $Pending.PSObject.Methods['ReserveFallback']) {
+                        $Pending.ReserveFallback($Protection.PreparedWaitBudgetMs())
+                    }
+                    $accepted = $Pending.Complete([string[]]$State.Rules,
+                        [string[]]$specs.Alias, [string[]]$specs.Program, [string[]]$specs.Package,
+                        [string[]]$specs.RemoteAddress, [bool[]]$specs.RequireEnforced, $MonitorStopRequested)
+                    if ($ReadEvidence -and $Pending.PSObject.Properties['Outcome']) {
+                        $Protection.RecordPreparedResult($Pending.Outcome, $Pending.Segment, $Pending.ElapsedMs, $Pending.BudgetMs)
+                        if ($Pending.Outcome -in 'Changed','Rejected') { throw 'The firewall verification contract or active policy changed.' }
+                    }
+                } else {
+                    $accepted = [ClaudeGuardNative.PreparedFirewallReader]::TryCoverage([string[]]$State.Rules,
+                        [string[]]$specs.Alias, [string[]]$specs.Program, [string[]]$specs.Package,
+                        [string[]]$specs.RemoteAddress, [bool[]]$specs.RequireEnforced, $MonitorStopRequested)
+                }
                 # A Studio stop during the read goes through the owning job's confirmed shutdown.
                 # A lost or incomplete reply still requires the full local check.
                 if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
-                if ($accepted) { return }
+                if ($accepted) {
+                    if ($ReadEvidence) {
+                        if (!$Pending -or $Pending.VerifiedStart -le 0) { throw 'Untimed firewall reply.' }
+                        $ReadEvidence.Value = [pscustomobject]@{Source='Prepared';Started=[long]$Pending.VerifiedStart}
+                    }
+                    return
+                }
             }
+            if ($ReadEvidence) { $Protection.EnterFirewall('DirectImport') }
             if (-not (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue)) {
                 $module = [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell\v1.0\Modules\NetSecurity\NetSecurity.psd1')
                 Import-Module -Name $module -Global -ErrorAction Stop
             }
         }
+        # First build the private map with a fresh, complete read. Partial reads
+        # always check profiles and every filter in their own group anew.
+        # None of the discarded request or its waiting time is a local observation.
+        if ($ReadEvidence) {
+            $Protection.BeginFirewallRead($LocalSegment)
+            $Protection.EnterFirewall('DirectProfiles')
+        }
+        $directStart = [Diagnostics.Stopwatch]::GetTimestamp()
         Assert-GuardProfiles
         $checkingProfiles = $false
+        if ($ReadEvidence) { $Protection.EnterFirewall('DirectRules') }
         if ($IncludeEvidence) { return (Assert-GuardCoverage $Context.Rules @($State.Rules) -IncludeEvidence) }
-        Assert-GuardCoverage $Context.Rules @($State.Rules) -MonitorStopRequested $MonitorStopRequested
+        # The direct runspace is private to this monitor. Only report the fixed
+        # association class names, never program names or addresses.
+        $guardDirectTrace = if ($ReadEvidence) { $Protection }
+        $localMap = $ReadEvidence -and $LocalContract -cmatch '^[A-F0-9]{64}$' -and @($State.Rules).Count -ge 32
+        if ($localMap) {
+            Assert-GuardCoverage $Context.Rules @($State.Rules) -MonitorStopRequested $MonitorStopRequested -Segment $LocalSegment -Contract $LocalContract
+            if (!$script:GuardVerifiedRuleMap -or $script:GuardVerifiedRuleMap.Contract -cne $LocalContract) { throw 'Local mapping not established.' }
+        } else {
+            if ($LocalSegment) { throw 'Local verification requires a verified rule mapping.' }
+            Assert-GuardCoverage $Context.Rules @($State.Rules) -MonitorStopRequested $MonitorStopRequested
+        }
+        if ($ReadEvidence) {
+            $ReadEvidence.Value = [pscustomobject]@{Source='Direct';Started=$directStart;LocalSegment=$LocalSegment;LocalMap=$localMap}
+        }
     } catch {
         $readDenied = Test-GuardFirewallReadDenied $_
         if ($checkingProfiles) { $_.Exception.Data['FirewallRepairUnavailable'] = $true }
@@ -696,13 +849,40 @@ function Assert-GuardNativeCoverage($State, $Context, [switch]$Direct, [switch]$
             if (-not $State.OwnerSid) { throw 'The saved firewall policy does not identify its Windows user.' }
             if ('ClaudeGuardNative.FirewallVerification' -as [type]) {
                 $membership = Get-GuardFirewallRequirements $Context.Rules
-                if ([ClaudeGuardNative.FirewallVerification]::TryCheck((Get-GuardFirewallProof $State $Context $membership))) {
+                $expected = Get-GuardFirewallProof $State $Context $membership
+                if ($ReadEvidence) {
+                    if ($LocalSegment) { $Protection.BeginFirewallRead(0) }
+                    $Protection.EnterFirewall('Approved')
+                    if (!$approvedRead) {
+                        $Pending = [ClaudeGuardNative.FirewallVerification]::BeginCheck($expected)
+                        $approvedRead = $true
+                    }
+                }
+                if ($approvedRead) {
+                    $readerId = $Pending.CompleteApproved($expected, $MonitorStopRequested)
+                    if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
+                    if ($readerId -gt 0 -and $Pending.VerifiedStart -gt 0) {
+                        $script:GuardFirewallReaderProcessId = $readerId
+                        if ($ReadEvidence) {
+                            $ReadEvidence.Value = [pscustomobject]@{Source='Approved';Started=[long]$Pending.VerifiedStart}
+                        }
+                        return
+                    }
+                } elseif ([ClaudeGuardNative.FirewallVerification]::TryCheck($expected)) {
                     $script:GuardFirewallReaderProcessId = [ClaudeGuardNative.FirewallVerification]::LastApprovedReaderProcessId
                     return
                 }
             }
         } catch {
-            $_.Exception.Data['FirewallRepairUnavailable'] = $true
+            if ($approvedRead -and $MonitorStopRequested -and $_.Exception.GetBaseException() -is [OperationCanceledException]) {
+                $_.Exception.Data['StudioStopRequested'] = $true
+                throw
+            }
+            if ($_.Exception.GetBaseException().Data['NewProgramCoverageMissing']) {
+                $_.Exception.Data['NewProgramCoverageMissing'] = $true
+            } else {
+                $_.Exception.Data['FirewallRepairUnavailable'] = $true
+            }
             throw
         }
         $failure = [InvalidOperationException]::new('Windows requires administrator approval to verify the active firewall rules.', $_.Exception)
@@ -710,6 +890,168 @@ function Assert-GuardNativeCoverage($State, $Context, [switch]$Direct, [switch]$
         throw $failure
     }
 }
+
+function Assert-GuardLiveCoverage($State, $Context, [Func[bool]]$StopRequested, $Pending, [ref]$ReadEvidence,
+        [int]$LocalSegment=0, [string]$LocalContract) {
+    try {
+        if ($ReadEvidence) {
+            Assert-GuardNativeCoverage $State $Context -MonitorStopRequested $StopRequested -Pending $Pending -ReadEvidence $ReadEvidence -LocalSegment $LocalSegment -LocalContract $LocalContract
+        } else {
+            Assert-GuardNativeCoverage $State $Context -MonitorStopRequested $StopRequested -Pending $Pending
+        }
+    } catch {
+        $failure = $_.Exception
+        if (!$failure.Data['StudioStopRequested']) {
+            if (!$failure.Data.Contains('GuardReason')) { $failure.Data['GuardReason'] = 'firewall-coverage' }
+            $failure.Data['Route'] = 'VPN route verified'
+            $failure.Data['VpnName'] = [string]$Context.Vpn.Name
+        }
+        throw
+    }
+}
+
+# Freeze only the verified application scope. The worker owns its own objects
+# and independently reads the current adapter set and saved policy every pass.
+function Get-GuardFirewallSeed($Inventory) {
+    [string[]]$paths = @($Inventory.Programs | ForEach-Object { [string]$_ })
+    [string[]]$sids = @($Inventory.Packages | ForEach-Object { [string]$_.Sid })
+    if (!$paths.Count -and !$sids.Count) { throw 'No verified firewall applications.' }
+    [Array]::Sort($paths,[StringComparer]::Ordinal)
+    [Array]::Sort($sids,[StringComparer]::Ordinal)
+    ConvertTo-Json -InputObject ([ordered]@{ Programs=$paths; Sids=$sids }) -Depth 3 -Compress
+}
+
+function Get-GuardMonitorContract($State, $Context) {
+    # Rule specifications are a deterministic function of these targets and adapters.
+    $topology = Get-GuardFirewallTopologyDigest $State $Context
+    $scope = Get-GuardFirewallSeed $Context.Inventory
+    if (@($State.Rules).Count -ge 32) {
+        $rows = @($Context.Rules)
+        $scope += [ClaudeGuardNative.PreparedFirewallReader]::ScopeDigest([string[]]$State.Rules,
+            [string[]]$rows.Alias,[string[]]$rows.Program,[string[]]$rows.Package,[string[]]$rows.RemoteAddress,[bool[]]$rows.RequireEnforced)
+    }
+    $digest = [Security.Cryptography.SHA256]::Create()
+    try {
+        [BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($topology + ':' + $scope))).Replace('-', '')
+    } finally { $digest.Dispose() }
+}
+
+function Invoke-GuardFirewallMonitor([string]$Seed,[string]$Contract,[bool]$Segmented,
+    $First,[long]$Queued,[Func[bool]]$StopRequested) {
+    # No process, package, signature or peer enumeration on this runspace.
+    $data = ConvertFrom-Json -InputObject $Seed -ErrorAction Stop
+    $inventory = [pscustomobject]@{
+        Programs = [string[]]$data.Programs
+        Packages = @($data.Sids | ForEach-Object { [pscustomobject]@{Sid=[string]$_} })
+    }
+    if ((Get-GuardFirewallSeed $inventory) -cne $Seed) { throw 'Incomplete firewall application snapshot.' }
+    $segment = [int]$Segmented
+    $pending = $First
+    $readLocally = $false
+    $frequency = [double][Diagnostics.Stopwatch]::Frequency
+    while (!$StopRequested.Invoke()) {
+        $Protection.EnsureHealthy()
+        $Protection.EnterFirewall('Rules')
+        Assert-GuardNoDailyPolicy
+        $saved = Read-GuardNativeState
+        if (!$saved) { throw 'The saved firewall state is unavailable.' }
+        $Protection.EnterFirewall('Route')
+        $view = Get-GuardNativeContext ([string]$saved.VpnGuid) -CoverageOnly -CachedInventory $inventory
+        if ((Get-GuardMonitorContract $saved $view) -cne $Contract) {
+            throw 'The firewall requirements changed during the protected session.'
+        }
+        if ($StopRequested.Invoke()) { return }
+        if ($readLocally -and $segment) {
+            # Decide after refreshing the contract. A slow prior read or a
+            # delayed preflight can leave too little time for the other group.
+            $segment = $Protection.PlanLocalFirewallRead($segment)
+            $Protection.RecordPreparedResult('Skipped', $segment, 0, 0)
+        }
+        if (!$pending -and !$readLocally) {
+            $Protection.EnterFirewall('QueueRead')
+            $pending = Start-GuardCoverageRead $saved $view $StopRequested $segment
+        }
+        $Protection.BeginFirewallRead($segment)
+        $Protection.EnterFirewall('Firewall')
+        $sample = $null
+        $localPart = if ($readLocally) { $segment } else { 0 }
+        Assert-GuardLiveCoverage $saved $view $StopRequested $pending ([ref]$sample) $localPart $Contract
+        if ($StopRequested.Invoke()) { return }
+        if (!$sample -or $sample.Source -cnotin 'Prepared','Direct','Approved' -or $sample.Started -le 0) {
+            throw 'No timed firewall evidence.'
+        }
+        $started = [long]$sample.Started
+        # A fallback from a failed worker operation is always FULL. Only a
+        # separately scheduled local read may confirm a partial local proof.
+        $mapped = $sample.Source -ceq 'Direct' -and $sample.LocalMap
+        if ($sample.Source -ceq 'Direct' -and ($sample.LocalSegment -ne $localPart -or ($localPart -and !$mapped))) {
+            throw 'Unmatched local verification group.'
+        }
+        $partial = ($sample.Source -ceq 'Prepared' -and $segment -ne 0) -or ($mapped -and $localPart -ne 0)
+        # Both readers are pinned to the same immutable admission contract. No
+        # successful read can promote a changed policy, even during a slow call.
+        $Protection.EnterFirewall('Rules')
+        $latest = Read-GuardNativeState
+        if (!$latest) { throw 'The saved firewall state is unavailable.' }
+        $Protection.EnterFirewall('Route')
+        $after = Get-GuardNativeContext ([string]$latest.VpnGuid) -CoverageOnly -CachedInventory $inventory
+        if ((Get-GuardMonitorContract $latest $after) -cne $Contract) {
+            throw 'The firewall requirements changed during the protected session.'
+        }
+        if ($StopRequested.Invoke()) { return }
+        if ($partial) {
+            $Protection.ConfirmFirewallSegment($segment,$started)
+            $segment = 3 - $segment
+        } else {
+            # A failed prepared reply is never evidence. Only the complete
+            # local check or authenticated approved fallback reaches this point.
+            $Protection.ConfirmFirewallFull($started)
+            # After a local fallback, the worker must verify the full map
+            # again before it can safely process individual segments.
+            $segment = [int]($Segmented -and $sample.Source -ceq 'Prepared')
+        }
+        $Protection.RecordFirewallRead($sample.Source, $Queued, $started)
+        $Protection.EnterFirewall('Tick')
+        $elapsed = 1000.0 * ([Diagnostics.Stopwatch]::GetTimestamp() - $Queued) / $frequency
+        $rest = [int][Math]::Max(100.0,1000.0 - $elapsed)
+        while ($rest -gt 0 -and !$StopRequested.Invoke()) {
+            $pause = [Math]::Min(100,$rest)
+            [Threading.Thread]::Sleep($pause)
+            $rest -= $pause
+        }
+        if ($StopRequested.Invoke()) { return }
+        $Protection.EnterFirewall('QueueRead')
+        $Queued = [Diagnostics.Stopwatch]::GetTimestamp()
+        # If the next pair would start late, verify the entire scope in one
+        # request instead of leaving the older group queued behind another read.
+        if ($mapped) {
+            # Keep one provider pipeline after a worker failure. Never wait on
+            # a duplicate rebuild or use partial results from another reader.
+            # Each group retains its own start and its own unmodified limit.
+            if (!$partial) { $segment = 1 }
+            $readLocally = $true
+            $pending = $null
+            continue
+        }
+        $idleLeft = $Protection.FirewallRemainingMs()
+        if ($segment -ne 0 -and $idleLeft -le 15000) { $segment = 0 }
+        # A slow direct proof already used part of the next renewal window.
+        # Do not spend that window waiting on another full worker rebuild
+        # before repeating the same complete Windows queries. Reserve 15 s
+        # for a worker, 19 s for direct verification, and 4 s for scheduling
+        # and contract checks. At 23 s idle time left, active headroom is 38 s.
+        # This schedules work only. Each proof still starts from scratch.
+        $slowDirect = $sample.Source -ceq 'Direct' -and $segment -eq 0 -and $idleLeft -le 23000
+        $readLocally = ($slowDirect -or $idleLeft -le 12000) -and $script:GuardFirewallReaderProcessId -le 0
+        if ($readLocally) {
+            $pending = $null
+            $Protection.RecordPreparedResult('Skipped', 0, 0, 0)
+        } else {
+            $pending = Start-GuardCoverageRead $latest $after $StopRequested $segment
+        }
+    }
+}
+
 
 function Get-GuardNativeFirewallVerification {
     if (-not (Test-GuardNativeAdministrator)) { throw 'Reading active firewall rules requires administrator approval.' }
@@ -773,6 +1115,7 @@ function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
     $answer.WindowsHomeLocation = $region.WindowsHomeLocation
     $answer.RefreshTaskState = Get-GuardRefreshTaskState
     $answer.DesktopAutoStart = Test-GuardDesktopAutoStart
+    $answer.DesktopAutoStartChecked = $true
     try {
         $state = Read-GuardNativeState
         Assert-GuardNoDailyPolicy
@@ -791,16 +1134,19 @@ function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
         $answer.CanConfigure = $runningClients.Count -eq 0
         if (-not $state) {
             $answer.Firewall = 'Setup required'
+            $answer.FirewallSetupReason = 'FirstSetup'
             $answer.Message = 'Set up the scoped Windows Firewall rules to enable guarded launch.'
             return $answer
         }
         if ([guid]$state.VpnGuid -ne [guid]$context.Vpn.InterfaceGuid) {
             $answer.Firewall = 'Setup required'
+            # Presentation only. Never infer adapter identity from its display name.
+            $answer.FirewallSetupReason = 'AdapterChanged'
             $answer.Message = 'The VPN changed. Confirm firewall setup for the new route before launching.'
             return $answer
         }
         try {
-            Assert-GuardNativeCoverage $state $context
+            Assert-GuardLiveCoverage $state $context
         } catch {
             $answer.CanRepair = [bool]$state.OwnerSid -and -not $_.Exception.Data['FirewallRepairUnavailable']
             if ($answer.CanRepair) { $answer.Firewall = 'Repair required' }
@@ -869,14 +1215,20 @@ function Get-GuardNativeStatus([switch]$Cli, [switch]$Overview) {
         }
     } catch {
         Set-GuardFailureDetails $answer $_.Exception
-        if ($answer.Route -eq 'Not checked') { $answer.Route = 'Unverified' }
         if ($answer.Firewall -eq 'Not checked') { $answer.Firewall = 'Unverified' }
         $answer.Message = $_.Exception.Message
     }
     $answer
 }
 
+function Assert-GuardWritableState {
+    if (!$script:ProgramDataRoot -or $script:GuardFolder -cne (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ClaudeGuardNative')) {
+        throw 'The Windows firewall store location is invalid.'
+    }
+}
+
 function Save-GuardNativeState($State) {
+    Assert-GuardWritableState
     Assert-GuardNativeFolder
     Initialize-GuardAdministratorDirectory $script:GuardFolder
     if ('ClaudeGuardNative.GuardStateFile' -as [type]) {
@@ -915,11 +1267,15 @@ function Enter-GuardNativeMutex([string]$Name, [int]$WaitMilliseconds=0) {
     }
 }
 
+function Get-GuardFirewallRulePrograms($Rules) {
+    $Rules | Get-NetFirewallApplicationFilter -ErrorAction Stop |
+        ForEach-Object Program | Where-Object { $_ -match '^[a-z]:\\[^*?]+\.exe$' }
+}
+
 function Get-GuardInventoryWithRulePrograms($Inventory, $Rules) {
     if (!$Rules.Count) { return $Inventory }
     # Use previously recorded program paths to check if old rules can be removed.
-    $programs = @($Rules | Get-NetFirewallApplicationFilter -ErrorAction Stop |
-        ForEach-Object Program | Where-Object { $_ -match '^[a-z]:\\[^*?]+\.exe$' })
+    $programs = @(Get-GuardFirewallRulePrograms $Rules)
     [pscustomobject]@{
         Programs = @($Inventory.Programs) + $programs
         InstallationRoots = $Inventory.InstallationRoots
@@ -936,13 +1292,26 @@ function Remove-GuardObsoleteNativeRules($Rules, [string[]]$RecordedNames, $Inve
     Remove-GuardNativeRules @($obsolete.Name)
 }
 
-function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
+function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair, [switch]$Background) {
+    Assert-GuardWritableState
     $keepVpn = $Refresh -or $Repair
     $writer = Enter-GuardNativeMutex $script:GuardFirewallMutexName
+    if (!$writer -and $Refresh -and $Background) {
+        $busy = New-GuardResult 'Guard is busy. Background maintenance will retry on its next scheduled run.'
+        $busy.GuardReason = 'maintenance-deferred'
+        return $busy
+    }
     if (-not $writer) { throw 'Another firewall setup is in progress.' }
     $session = $null
     try {
         $session = Enter-GuardAllSlots
+        # A session can have opened while the elevated runspace was loading.
+        # Recheck under the writer lock. A deferral never supplies a coverage proof.
+        if ($Refresh -and $Background -and !$session) {
+            $deferred = New-GuardResult 'Guard is busy. Background maintenance will retry on its next scheduled run.'
+            $deferred.GuardReason = 'maintenance-deferred'
+            return $deferred
+        }
         if (-not $session -and -not $keepVpn) { throw 'A guarded session is already running.' }
         Assert-GuardNoDailyPolicy
         Assert-GuardProfiles
@@ -957,8 +1326,20 @@ function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
             throw 'Run firewall setup once to record the Windows account that owns this policy.'
         }
         $pin = if ($keepVpn) { [string]$previous.VpnGuid } else { '' }
-        $context = Get-GuardNativeContext $pin -Setup -AllowVpnDown:$Refresh
         $previousRules = @(Get-GuardRules)
+        $recordedPrograms = if ($keepVpn) {
+            # Preserve policies for installed executables a S4U process may not discover
+            # on its PATH. Rule names come from the saved policy and the local firewall.
+            $retainedRules = @($previousRules | Where-Object Name -CIn $previous.Rules)
+            if ($retainedRules.Count) { Get-GuardFirewallRulePrograms $retainedRules | Sort-Object -Unique }
+        }
+        $contextOptions = @{
+            Setup = $true
+            CoverageOnly = [bool]$keepVpn
+            AllowVpnDown = [bool]$Refresh
+            RecordedPrograms = $recordedPrograms
+        }
+        $context = Get-GuardNativeContext $pin @contextOptions
         $canKeepStateFile = -not $Repair -or -not ('ClaudeGuardNative.GuardStateFile' -as [type]) -or
             (Test-GuardAdministratorStateFile $script:GuardState)
         if ($keepVpn -and $canKeepStateFile -and @($previous.Rules).Count -eq @($context.Rules).Count) {
@@ -1016,7 +1397,7 @@ function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
                 New-NetFirewallRule @params | Out-Null
                 $selected.Add($name)
             }
-            $current = Get-GuardNativeContext ([string]$context.Vpn.InterfaceGuid) -Setup -AllowVpnDown:$Refresh
+            $current = Get-GuardNativeContext ([string]$context.Vpn.InterfaceGuid) @contextOptions
             if ((Get-GuardNativeFingerprint $current) -cne (Get-GuardNativeFingerprint $context)) {
                 throw 'The VPN, adapter inventory or Claude installation changed during setup.'
             }
@@ -1044,7 +1425,7 @@ function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
         }
         # A monitor can still hold a snapshot of the earlier rule identities.
         if ($session) { Remove-GuardObsoleteNativeRules $previousRules @($state.Rules) $current.Inventory }
-        $current = Get-GuardNativeContext ([string]$state.VpnGuid) -Setup -AllowVpnDown:$Refresh
+        $current = Get-GuardNativeContext ([string]$state.VpnGuid) @contextOptions
         Assert-GuardNativeCoverage $state $current
         if ($keepVpn) {
             $message = if ($Repair) { 'Firewall coverage repaired for the saved VPN.' } else { 'Rules refreshed for the saved VPN.' }
@@ -1071,6 +1452,7 @@ function Set-GuardNativeProtection([switch]$Refresh, [switch]$Repair) {
 }
 
 function Remove-GuardNativeProtection {
+    Assert-GuardWritableState
     $session = Enter-GuardAllSlots
     if (-not $session) { throw 'A guarded session is already running.' }
     try {
@@ -1167,6 +1549,83 @@ function Confirm-GuardSessionExit($Policy, [string]$LocalIpv4, [string]$Expected
     $probe
 }
 
+function Get-GuardAdmissionRemainingMilliseconds([long]$LocalStarted) {
+    $elapsed = [Diagnostics.Stopwatch]::GetTimestamp() - $LocalStarted
+    [int][Math]::Max(0, [Math]::Floor(6500 - 1000.0 * $elapsed / [Diagnostics.Stopwatch]::Frequency))
+}
+
+function Start-GuardAdmissionExitRefresh($Policy, [string]$LocalIpv4, $Vpn, [long]$LocalStarted) {
+    $remaining = Get-GuardAdmissionRemainingMilliseconds $LocalStarted
+    if ($remaining -le 0) {
+        throw (New-GuardExitFailure 'Local admission verification is too old to safely resume the client. Check again.' 'Deadline' 0)
+    }
+    $cancel = [Threading.CancellationTokenSource]::new()
+    try {
+        $cancel.CancelAfter($remaining)
+        $startedAt = [Diagnostics.Stopwatch]::GetTimestamp()
+        $task = [ClaudeGuardNative.ExitProbe]::CheckMonitorAsync($Policy, $LocalIpv4, [int]$Vpn.ifIndex,
+            [string]$Vpn.InterfaceGuid, $cancel.Token)
+        [pscustomobject]@{ Task = $task; Cancel = $cancel; StartedAt = $startedAt }
+    } catch {
+        $cancel.Dispose()
+        throw
+    }
+}
+
+function Complete-GuardAdmissionExitRefresh($Refresh, $Initial, [long]$LocalStarted, [Func[bool]]$StopRequested) {
+    while (-not $Refresh.Task.IsCompleted) {
+        Assert-GuardStudioRunActive $StopRequested
+        $remaining = Get-GuardAdmissionRemainingMilliseconds $LocalStarted
+        if ($remaining -le 0) {
+            throw (New-GuardExitFailure 'Fresh local and exit verification did not finish within the admission budget.' 'Deadline' 0)
+        }
+        try { $null = $Refresh.Task.Wait([Math]::Min(100, $remaining)) } catch { }
+    }
+    Assert-GuardStudioRunActive $StopRequested
+    if ((Get-GuardAdmissionRemainingMilliseconds $LocalStarted) -le 0) {
+        throw (New-GuardExitFailure 'Fresh local and exit verification did not finish within the admission budget.' 'Deadline' 0)
+    }
+    try { $fresh = $Refresh.Task.GetAwaiter().GetResult() }
+    catch { throw (New-GuardExitFailure 'The fresh exit check could not finish within the admission budget.' 'Deadline' 0) }
+    if (-not $fresh) { throw (New-GuardExitFailure 'The fresh exit check did not return a result.' 'Trace' 0) }
+    if (-not $fresh.Ok -or -not $fresh.PolicyAllowed) {
+        $failure = New-GuardExitFailure ([string]$fresh.Message) ([string]$fresh.FailureStage) ([int]$fresh.Attempts) `
+            -Mismatch:([bool]$fresh.Ok) -AttemptHistory ([string]$fresh.AttemptHistory) -AttemptTiming ([string]$fresh.AttemptTiming)
+        $failure.Data['ExitCheckedUtc'] = [string]$fresh.CheckedUtc
+        throw $failure
+    }
+    if ($fresh.Ip -cne $Initial.Ip -or $fresh.Country -ine $Initial.Country) {
+        throw (New-GuardExitFailure 'The exit changed during admission.' 'Policy' ([int]$fresh.Attempts) -Mismatch)
+    }
+    if ($fresh.AttemptStartedTicks -lt $Refresh.StartedAt -or
+        $fresh.AttemptStartedTicks -gt [Diagnostics.Stopwatch]::GetTimestamp() -or
+        (Get-GuardAdmissionRemainingMilliseconds $fresh.AttemptStartedTicks) -le 0) {
+        throw (New-GuardExitFailure 'The replacement exit proof is stale or missing its real attempt time.' 'Deadline' ([int]$fresh.Attempts))
+    }
+    $fresh
+}
+
+function Stop-GuardAdmissionExitRefresh($Refresh) {
+    if (-not $Refresh) { return }
+    try {
+        if (-not $Refresh.Task.IsCompleted) {
+            try { $Refresh.Cancel.Cancel() } catch [AggregateException] { }
+        }
+        # Cancellation closes the socket and prevents further attempts. A Windows
+        # resolver or certificate provider may still finish asynchronously.
+        try { $null = $Refresh.Task.Wait(250) } catch { }
+    } finally { $Refresh.Cancel.Dispose() }
+}
+
+function Assert-GuardAdmissionProofFresh($Probe, [long]$LocalStarted) {
+    $now = [Diagnostics.Stopwatch]::GetTimestamp()
+    if ($Probe.AttemptStartedTicks -le 0 -or $Probe.AttemptStartedTicks -gt $now -or $LocalStarted -gt $now -or
+        (Get-GuardAdmissionRemainingMilliseconds $LocalStarted) -le 0 -or
+        (Get-GuardAdmissionRemainingMilliseconds $Probe.AttemptStartedTicks) -le 0) {
+        throw (New-GuardExitFailure 'Prelaunch verification is too old to safely resume the client. Check again.' 'Deadline' ([int]$Probe.Attempts))
+    }
+}
+
 function New-GuardProcessIdentityFailure([string]$Message) {
     $failure = [InvalidOperationException]::new($Message)
     $failure.Data['ProcessIdentityFailure'] = $true
@@ -1226,7 +1685,11 @@ function Update-GuardSessionScope($Scope, $Running, $Inventory, [string]$OwnerSi
                 if (-not (Test-GuardSessionProcessRunning $client)) { continue }
                 throw (New-GuardProcessIdentityFailure 'A running Claude process could not be tied to a verified Desktop or native CLI process.')
             }
-            if (-not (Confirm-GuardSessionRoot $client $OwnerSid)) { continue }
+            if ($Adopt -and $Protection) {
+                $verifiedHandle = Open-GuardSessionProcess $client $OwnerSid
+                if (-not $verifiedHandle) { continue }
+                $Protection.TrackAdopted($verifiedHandle)
+            } elseif (-not (Confirm-GuardSessionRoot $client $OwnerSid)) { continue }
             $addedRoot = $addedRoot -or $independent
         }
         # Retain each verified entry for shutdown if a later candidate fails admission.
@@ -1290,6 +1753,7 @@ function Publish-GuardMonitoring($Context, $Running, $Probe, [bool]$Adopted) {
     if ($Adopted) {
         $answer.RefreshTaskState = $adoptionResult.RefreshTaskState
         $answer.DesktopAutoStart = $adoptionResult.DesktopAutoStart
+        $answer.DesktopAutoStartChecked = $adoptionResult.DesktopAutoStartChecked
     }
     $answer.SessionMonitored = $true
     $answer.AdoptedSession = $Adopted
@@ -1378,12 +1842,17 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
     $adoptionResult = if ($Adopt) { New-GuardResult }
     $exitCode = 0
     $studioShutdown = 'NotAttempted'
+    $liveCheck = $null
+    $proofSequence = 0L
     try {
+        if ($Protection -and !$FirewallMonitor) { throw 'The independent firewall monitor is unavailable.' }
+        if ($AdmissionClock -and -not $Protection) { throw 'The independent protection monitor is unavailable.' }
         if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
         if (-not $Adopt) { Assert-GuardStartupRegion }
         if ($Adopt) {
             $adoptionResult.RefreshTaskState = Get-GuardRefreshTaskState
             $adoptionResult.DesktopAutoStart = Test-GuardDesktopAutoStart
+            $adoptionResult.DesktopAutoStartChecked = $true
         }
         Assert-GuardNoDailyPolicy
         $state = Read-GuardNativeState
@@ -1406,10 +1875,12 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             throw 'Close the existing Claude session before opening a guarded one.'
         }
         if ($Adopt -and -not $running.Count) { return (Get-GuardNativeStatus -Overview) }
+        $coverageStarted = [Diagnostics.Stopwatch]::GetTimestamp()
         try {
-            Assert-GuardNativeCoverage $state $context
+            Assert-GuardLiveCoverage $state $context $StudioStopRequested
         } catch {
-            if ($_.Exception.Data['GuardReason'] -eq 'firewall-read-denied' -or $_.Exception.Data['FirewallRepairUnavailable']) {
+            if ($_.Exception.Data['GuardReason'] -eq 'firewall-read-denied' -or $_.Exception.Data['FirewallRepairUnavailable'] -or
+                $_.Exception.Data['StudioStopRequested']) {
                 throw
             }
             if ($Adopt) {
@@ -1421,11 +1892,12 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             $answer = New-GuardResult $_.Exception.Message
             $answer.Ok = $false
             $answer.CanRepair = $true
-            $answer.GuardReason='policy'
+            Set-GuardFailureDetails $answer $_.Exception
             $answer.Firewall = 'Repair required'
             if ($StudioStopRequested) { $answer.ShutdownStatus = 'NotAttempted' }
             return $answer
         }
+        $coverageTicks = [Diagnostics.Stopwatch]::GetTimestamp() - $coverageStarted
         if ($Adopt) {
             if (-not $state.OwnerSid) { throw 'The saved firewall policy does not identify its Windows user.' }
             $adoptionResult.Firewall = 'Effective blocks verified'
@@ -1434,6 +1906,15 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             if (-not $scopeUpdate.Running.Count) { return (Get-GuardNativeStatus -Overview) }
         }
         $watcher = New-GuardNetworkWatcher
+        $useSegments = $Protection -and $GuardPreparedFirewall -and @($state.Rules).Count -ge 32
+        $segment = 0
+        $pendingRead = $null
+        if ($useSegments) {
+            # A complete, effective verification already passed above. Renew half
+            # while verifying the exit. The other half gets its own timer below.
+            $firstSegmentStart = [Diagnostics.Stopwatch]::GetTimestamp()
+            $firstRead = Start-GuardCoverageRead $state $context $StudioStopRequested 1
+        }
         $exitPolicy = Get-GuardExitPolicy
         $localIpv4 = if ($exitPolicy -and $exitPolicy.Enabled) { Get-GuardAdapterIpv4 $context.Vpn }
         $probe = Confirm-GuardSessionExit $exitPolicy $localIpv4 ([string]$state.VpnGuid)
@@ -1459,18 +1940,95 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 $zoneHold=New-GuardZoneHold $ParallelOwner.Role
             }else{$zoneStarted=$true; Start-GuardSessionZone $requestedZone}
         }
-        $beforeSession = Get-GuardNativeContext ([string]$state.VpnGuid) -Cli:$Cli -CoverageOnly:$Adopt
-        Assert-GuardNativeCoverage $state $beforeSession
-        if ($exitPolicy -and $exitPolicy.Enabled -and (Get-GuardAdapterIpv4 $beforeSession.Vpn) -ne $localIpv4) {
-            throw (New-GuardExitFailure 'The verified VPN IPv4 address changed during the exit check.' 'Bind' ([int]$probe.Attempts) `
-                -AttemptHistory ([string]$probe.AttemptHistory))
+        if ($useSegments) {
+            # A long prelaunch retry cannot supply old evidence to the new job.
+            if ([Diagnostics.Stopwatch]::GetTimestamp() - $firstSegmentStart -gt 5 * [Diagnostics.Stopwatch]::Frequency) {
+                $firstSegmentStart = [Diagnostics.Stopwatch]::GetTimestamp()
+                $firstRead = Start-GuardCoverageRead $state $context $StudioStopRequested 1
+            }
+            Assert-GuardLiveCoverage $state $context $StudioStopRequested $firstRead
+            if ($firstRead -and $firstRead.VerifiedStart -gt 0) {
+                $firstSegmentStart = [Math]::Min([long]$firstSegmentStart,[long]$firstRead.VerifiedStart)
+            }
+            $segment = 2
         }
-        $running = @(Get-GuardOwnedObservation @(Get-GuardNativeClientProcesses $beforeSession.Inventory) -BeforeStart)
+        # Include the time spent waiting on WMI and firewall evidence in the local budget.
+        $verifiedLocalStart = [Diagnostics.Stopwatch]::GetTimestamp()
+        $admissionContextDone = $admissionFirewallDone = $admissionProcessesDone = 0L
+        $initialRead = Start-GuardCoverageRead $state $context $StudioStopRequested $segment
+        $beforeSession = Get-GuardNativeContext ([string]$state.VpnGuid) -Cli:$Cli -CoverageOnly:$Adopt
+        $admissionContextDone = [Diagnostics.Stopwatch]::GetTimestamp()
+        $admissionRefresh = $null
+        $refreshEligible = $Protection -and $exitPolicy -and $exitPolicy.Enabled -and $probe
+        $refreshThreshold = 5 * [Diagnostics.Stopwatch]::Frequency
+        try {
+            if ($refreshEligible) {
+                $now = [Diagnostics.Stopwatch]::GetTimestamp()
+                if ($probe.AttemptStartedTicks -le 0 -or $probe.AttemptStartedTicks -gt $now) {
+                    throw (New-GuardExitFailure 'The initial exit proof lacks a verified attempt time.' 'Deadline' ([int]$probe.Attempts))
+                }
+                if ([guid]$beforeSession.Vpn.InterfaceGuid -ne [guid]$context.Vpn.InterfaceGuid -or
+                    [int]$beforeSession.Vpn.ifIndex -ne [int]$context.Vpn.ifIndex) {
+                    throw (New-GuardExitFailure 'The verified VPN binding changed during admission.' 'Bind' ([int]$probe.Attempts))
+                }
+                # Use the preceding actual firewall read to predict whether another
+                # probe is likely to be needed. Normal fast admissions reuse the first one.
+                if ($now - $probe.AttemptStartedTicks + $coverageTicks -gt $refreshThreshold) {
+                    Assert-GuardStudioRunActive $StudioStopRequested
+                    $admissionRefresh = Start-GuardAdmissionExitRefresh $exitPolicy $localIpv4 $beforeSession.Vpn $verifiedLocalStart
+                }
+            }
+            Assert-GuardLiveCoverage $state $beforeSession $StudioStopRequested $initialRead
+            $admissionFirewallDone = [Diagnostics.Stopwatch]::GetTimestamp()
+            if ($useSegments) {
+                $secondSegmentStart = $verifiedLocalStart
+                if ($initialRead -and $initialRead.VerifiedStart -gt 0) {
+                    $secondSegmentStart = [Math]::Min([long]$verifiedLocalStart,[long]$initialRead.VerifiedStart)
+                }
+                $Protection.ArmFirewallSegments($firstSegmentStart,$secondSegmentStart)
+            } elseif ($Protection) {
+                $fullStart = $verifiedLocalStart
+                if ($initialRead -and $initialRead.VerifiedStart -gt 0) {
+                    $fullStart = [Math]::Min([long]$fullStart,[long]$initialRead.VerifiedStart)
+                }
+                $Protection.ArmFirewallSegments($fullStart,$fullStart)
+            }
+            if ($Protection) {
+                $firewallContract = Get-GuardMonitorContract $state $beforeSession
+                $firewallSeed = Get-GuardFirewallSeed $beforeSession.Inventory
+                $firewallQueued = [Diagnostics.Stopwatch]::GetTimestamp()
+                # Queue while suspended. Hand off the one-use prepared operation, never a PS variable.
+                $pendingRead = $null
+                if ($useSegments) { $pendingRead = Start-GuardCoverageRead $state $beforeSession $StudioStopRequested 1 }
+            }
+            if ($exitPolicy -and $exitPolicy.Enabled -and (Get-GuardAdapterIpv4 $beforeSession.Vpn) -ne $localIpv4) {
+                throw (New-GuardExitFailure 'The verified VPN IPv4 address changed during the exit check.' 'Bind' ([int]$probe.Attempts) `
+                    -AttemptHistory ([string]$probe.AttemptHistory))
+            }
+            $running = @(Get-GuardOwnedObservation @(Get-GuardNativeClientProcesses $beforeSession.Inventory) -BeforeStart)
+            $admissionProcessesDone = [Diagnostics.Stopwatch]::GetTimestamp()
+            if ($refreshEligible) {
+                if (-not $admissionRefresh -and
+                    ([Diagnostics.Stopwatch]::GetTimestamp() - $probe.AttemptStartedTicks) -gt $refreshThreshold) {
+                    Assert-GuardStudioRunActive $StudioStopRequested
+                    $admissionRefresh = Start-GuardAdmissionExitRefresh $exitPolicy $localIpv4 $beforeSession.Vpn $verifiedLocalStart
+                }
+                if ($admissionRefresh) {
+                    $probe = Complete-GuardAdmissionExitRefresh $admissionRefresh $probe $verifiedLocalStart $StudioStopRequested
+                }
+            }
+        } finally {
+            Stop-GuardAdmissionExitRefresh $admissionRefresh
+        }
         if ($Adopt) {
             if (-not $running.Count) { return (Get-GuardNativeStatus -Overview) }
             $externalCliSeen = $externalCliSeen -or (Test-GuardStandaloneCliPresent $running $beforeSession.Inventory)
             $scopeUpdate = Update-GuardSessionScope $scope $running $beforeSession.Inventory $ownerSid
             if (-not $scopeUpdate.Running.Count) { return (Get-GuardNativeStatus -Overview) }
+            if ($Protection) {
+                $Protection.Start($null, $exitPolicy, $localIpv4, [int]$beforeSession.Vpn.ifIndex, [string]$beforeSession.Vpn.InterfaceGuid, $probe, $verifiedLocalStart)
+                $Protection.EnsureHealthy()
+            }
         } else {
             if ($ParallelOwner -and $running.Count) {throw (New-ParallelOwnershipError 'An unowned Claude appeared before launch.')}
             if ($running.Count) { throw 'Claude opened while Guard was verifying the session.' }
@@ -1508,6 +2066,11 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 $startedIdentity=Get-GuardStartedProcessIdentity $started $context.Desktop.Path
                 if($desktopJob){
                     Assert-GuardSuspendedDesktopRegistration $desktopJob $context.Desktop $startedIdentity
+                    if ($Protection) {
+                        $Protection.Start($desktopJob, $exitPolicy, $localIpv4, [int]$beforeSession.Vpn.ifIndex, [string]$beforeSession.Vpn.InterfaceGuid, $probe, $verifiedLocalStart)
+                        Assert-GuardAdmissionProofFresh $probe $verifiedLocalStart
+                        $Protection.EnsureHealthy()
+                    }
                     $desktopJob.Resume()
                 } elseif ($context.Desktop.AppId) {
                     # The guarded preflight already refuses packaged launch without an atomic job.
@@ -1515,7 +2078,15 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 }
             }
         }
+        # Only a resumed job or successfully attached session can report a live cutoff.
         $scopeArmed = -not $Cli
+        if ($Protection) {
+            $Protection.MarkLive()
+            $liveCheck = 'FirewallCoverage'
+            $FirewallMonitor.Start($firewallSeed,$firewallContract,[bool]$useSegments,$pendingRead,[long]$firewallQueued)
+            $pendingRead = $null
+        }
+        $liveCheck = 'LocalCheckFailed'
         $context = $beforeSession
         $startupLock.ReleaseMutex()
         $startupLock.Dispose()
@@ -1529,10 +2100,15 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         $rules = @($state.Rules) -join '|'
         $seen = $false
         $wokeByEvent = $false
+        $traceLocal = $Protection -and $Protection.PSObject.Methods['EnterLocal']
         do {
+            $localPollStart = [Diagnostics.Stopwatch]::GetTimestamp()
+            if ($traceLocal) { $Protection.EnterLocal('Job') }
+            if ($Protection) { $Protection.EnsureHealthy() }
             if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
             if ($Cli) {
                 if ($cliJob.GetActiveProcessCount() -eq 0) {
+                    if ($Protection) { $Protection.MarkEnded() }
                     $cliJob.StopAndConfirm(1000 * $script:GuardShutdownConfirmSeconds)
                     if (-not $started.WaitForExit(1000)) { throw 'Windows did not confirm the guarded CLI root exited.' }
                     $exitCode = $started.ExitCode
@@ -1541,6 +2117,8 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 # The verified root may have exited while its helpers are still running.
                 $seen = $true
             }
+            # The firewall runspace never waits for the process census or vice versa.
+            if ($traceLocal) { $Protection.EnterLocal('Processes') }
             $running = @(Get-GuardOwnedObservation @(Get-GuardNativeClientProcesses $context.Inventory -DetectNewWorkers))
             # With a Desktop job, every returned process has verified membership, including CLI children.
             if (-not $Cli -and -not $desktopJob -and -not $externalCliSeen) { $externalCliSeen = Test-GuardStandaloneCliPresent $running $context.Inventory }
@@ -1548,30 +2126,49 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             if (-not $Cli -and (-not $desktopJob -or $desktopJob.GetActiveProcessCount() -eq 0) -and -not $running.Count -and ($Adopt -or ($started.HasExited -and $seen))) {
                 # A formerly covered path might have disappeared from discovery, while its process is still open.
                 Assert-GuardSessionProcessesGone $scope
+                if ($Protection) { $Protection.MarkEnded() }
                 if($desktopJob){$desktopJob.StopAndConfirm(1000*$script:GuardShutdownConfirmSeconds)}
                 break
             }
             if (-not $seen -and $clock.Elapsed.TotalSeconds -gt 15) {
                 throw 'The Claude process could not be confirmed after startup.'
             }
+            $liveCheck = 'PolicyChanged'
+            if ($traceLocal) { $Protection.EnterLocal('Rules') }
             Assert-GuardNoDailyPolicy
             $currentState = Read-GuardNativeState
             if (-not $currentState -or $currentState.OwnerSid -cne $state.OwnerSid -or
                 [guid]$currentState.VpnGuid -ne [guid]$state.VpnGuid) {
                 throw 'The saved firewall policy changed its Windows user or pinned VPN during this session.'
             }
+            $liveCheck = 'LocalCheckFailed'
             $currentRules = @($currentState.Rules) -join '|'
             $needFullInventory = $wokeByEvent -or $currentRules -cne $rules -or
                 ($inventoryClock.Elapsed.TotalSeconds -ge $inventoryRefreshSec) -or
                 @($running | Where-Object { $_.Path -and $context.Inventory.Programs -inotcontains $_.Path }).Count
             $cached = if (-not $needFullInventory) { $context.Inventory }
+            if ($traceLocal) { if ($needFullInventory) { $Protection.EnterLocal('Inventory') } else { $Protection.EnterLocal('Route') } }
             $current = Get-GuardNativeContext ([string]$state.VpnGuid) -CachedInventory $cached -CoverageOnly
             if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
-            Assert-GuardNativeCoverage $currentState $current -MonitorStopRequested $StudioStopRequested
+            # Gather process identity evidence while the authenticated read is
+            # still in flight. Nothing below treats it as firewall evidence.
+            if ($needFullInventory) {
+                if ($traceLocal) { $Protection.EnterLocal('Processes') }
+                $running = @(Get-GuardOwnedObservation @(Get-GuardNativeClientProcesses $current.Inventory -DetectNewWorkers))
+            }
+            if ($Protection -and $firewallContract -and (Get-GuardMonitorContract $currentState $current) -cne $firewallContract) {
+                $liveCheck = 'FirewallCoverage'
+                throw 'The firewall requirements changed during the protected session.'
+            }
+            if (!$Protection) {
+                # Standalone script fixtures without a protected job still need full coverage.
+                Assert-GuardLiveCoverage $currentState $current $StudioStopRequested
+            }
+            if ($traceLocal) { $Protection.EnterLocal('Scope') }
+            $state = $currentState
             $rules = $currentRules
             if ($needFullInventory) {
                 $inventoryClock.Restart()
-                $running = @(Get-GuardOwnedObservation @(Get-GuardNativeClientProcesses $current.Inventory -DetectNewWorkers))
                 if (-not $Cli -and -not $desktopJob -and -not $externalCliSeen) { $externalCliSeen = Test-GuardStandaloneCliPresent $running $current.Inventory }
                 if (-not $Cli) { Assert-GuardSessionProcessesGone $scope -Inventory $current.Inventory }
                 if ($started -and -not $started.HasExited -and $current.Inventory.Programs -inotcontains $beforeSession.Desktop.Path) {
@@ -1592,10 +2189,22 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 $running = $scopeUpdate.Running
                 $addedRoot = $scopeUpdate.AddedRoot
             }
+            $liveCheck = 'PolicyChanged'
+            if ($traceLocal) { $Protection.EnterLocal('Policy') }
             $currentPolicy = Get-GuardExitPolicy
             $policyChanged = (ConvertTo-Json -InputObject $currentPolicy -Compress) -cne (ConvertTo-Json -InputObject $exitPolicy -Compress)
             $exitChecked = $false
-            if ($currentPolicy -and $currentPolicy.Enabled) {
+            if ($Protection) {
+                $Protection.EnsureHealthy()
+                if ($policyChanged -or -not $currentPolicy -or -not $currentPolicy.Enabled) {
+                    throw 'The live exit policy changed. Start a new session to verify it.'
+                }
+                $currentIpv4 = Get-GuardAdapterIpv4 $current.Vpn
+                $newSequence = $Protection.Sequence
+                $probe = $Protection.LastVerified
+                $exitChecked = $proofSequence -ne $newSequence
+                $proofSequence = $newSequence
+            } elseif ($currentPolicy -and $currentPolicy.Enabled) {
                 $interval = if ($currentPolicy.MonitorIntervalSeconds -ge 15) { [int]$currentPolicy.MonitorIntervalSeconds } else { 45 }
                 $currentIpv4 = Get-GuardAdapterIpv4 $current.Vpn
                 if ($policyChanged -or $wokeByEvent -or $addedRoot -or $currentIpv4 -ne $localIpv4 -or $exitClock.Elapsed.TotalSeconds -ge $interval) {
@@ -1607,8 +2216,13 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
                 }
             } else { $probe = $null }
             if($ParallelOwner -and $fingerprint -cne (Get-GuardAdmissionFingerprint $currentState $currentPolicy $zoneCheck.ExitTimeZone)){throw 'Guard admission policy changed while a job was active.'}
+            $liveCheck = 'TimeZoneChanged'
             if($ParallelOwner -and (Get-GuardStartupTimeZone $probe).TimeZoneStatus -ne 'Matched'){
                 throw 'The machine time zone no longer matches the verified exit.'
+            }
+            $liveCheck = 'LocalCheckFailed'
+            if ($Protection) {
+                $Protection.ConfirmLocal($localPollStart, [string]$currentIpv4, [int]$current.Vpn.ifIndex, [string]$current.Vpn.InterfaceGuid, [bool]($wokeByEvent -or $addedRoot))
             }
             $exitPolicy = $currentPolicy
             if (($Cli -or $running.Count) -and (-not $monitored -or $needFullInventory -or $exitChecked -or $policyChanged -or $addedRoot)) {
@@ -1617,14 +2231,44 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             }
             $context = $current
             if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
-            $wokeByEvent = Wait-GuardMonitorTick $watcher 1000
+            # Slow Windows reads already occupy the poll interval. Do not add
+            # another full second of idle time to a completed multi-second read.
+            $tickWait = 1000
+            if ($Protection) {
+                $busyMs = 1000.0 * ([Diagnostics.Stopwatch]::GetTimestamp() - $localPollStart) / [Diagnostics.Stopwatch]::Frequency
+                $tickWait = [int][Math]::Max(100.0,1000.0 - $busyMs)
+            }
+            if ($traceLocal) { $Protection.EnterLocal('Tick') }
+            $wokeByEvent = Wait-GuardMonitorTick $watcher $tickWait
         } while ($true)
+        if ($Protection) { $Protection.EnsureHealthy() }
     } catch {
+        $detectedAt = [Diagnostics.Stopwatch]::GetTimestamp()
         $cause = $_.Exception
+        # Suppress advisory reports while a requested stop is being confirmed.
+        # MarkEnded only updates the notification flag. Cutoff stays armed.
+        if ($Protection -and $cause.Data['StudioStopRequested']) { $Protection.MarkEnded() }
+        if ($Protection -and $Protection.Failure) {
+            $rejected = $Protection.Rejected
+            $stage = if ($rejected -and $rejected.FailureStage) { [string]$rejected.FailureStage } elseif ($rejected -and $rejected.Ok) { 'Policy' } else { 'Deadline' }
+            if ($rejected) {
+                $cause = New-GuardExitFailure ([string]$Protection.Failure) $stage ([int]$rejected.Attempts) -Mismatch:([bool]$rejected.Ok) -AttemptHistory ([string]$rejected.AttemptHistory) -AttemptTiming ([string]$rejected.AttemptTiming)
+                $cause.Data['ExitCheckedUtc'] = [string]$rejected.CheckedUtc
+            } else {
+                $cause = New-GuardExitFailure ([string]$Protection.Failure) $stage
+            }
+            if ($Protection.FirewallScopeMissing) { $cause.Data['NewProgramCoverageMissing'] = $true }
+            $cause.Data['ProtectionTrip'] = [string]$Protection.ProtectionTrip
+            if ($cause.Data['ProtectionTrip'] -match '^(Local|Firewall|Binding|Monitor)') {
+                $cause.Data['ExitStatus'] = 'Not checked'
+            }
+            $cause.Data['GuardReason']='policy'
+        }
         if(-not $cause.Data.Contains('GuardReason')){$cause.Data['GuardReason']=$stageReason}
         $reason = $cause.Message
         $stopFailures = @()
         $handledRoot = $null
+        if ($Protection -and $Protection.CutoffFailed) { $stopFailures += 'Emergency cutoff could not be verified.' }
         if ($cliJob) {
             try { $cliJob.StopAndConfirm(1000 * $script:GuardShutdownConfirmSeconds) }
             catch { $stopFailures += $_.Exception.Message }
@@ -1661,6 +2305,25 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             $shutdown = 'Confirmed'
         }
         $studioShutdown = $shutdown
+        if (!$liveCheck -and $verifiedLocalStart -gt 0 -and !$cause.Data['StudioStopRequested']) {
+            # Cumulative checkpoints measured against the same fresh-proof start, never added together.
+            $stamps = @($admissionContextDone, $admissionFirewallDone, $admissionProcessesDone, $detectedAt)
+            $elapsed = foreach ($stamp in $stamps) {
+                if ([long]$stamp -lt $verifiedLocalStart) { '-' } else {
+                    [int][Math]::Min(999999.0, 1000.0 * ([long]$stamp - $verifiedLocalStart) / [Diagnostics.Stopwatch]::Frequency)
+                }
+            }
+            $cause.Data['AdmissionTiming'] = $elapsed -join '/'
+        }
+        if ($Protection -and $liveCheck -and !$cause.Data['StudioStopRequested']) {
+            # Keep all diagnostics after shutdown. Classify only structured indicators.
+            if ($cause.Data['ProcessIdentityFailure']) { $liveCheck = 'ProcessIdentity' }
+            elseif ($cause.Data['ProxyIssue'] -and $cause.Data['ProxyIssue'] -ne 'None') { $liveCheck = 'ProxyChanged' }
+            elseif ($cause.Data['GuardReason'] -in 'firewall-coverage','firewall-read-denied') { $liveCheck = 'FirewallCoverage' }
+            elseif ($cause.Data['Route'] -in 'Unverified','Disconnected') { $liveCheck = 'RouteChanged' }
+            $Protection.ReportShutdown($shutdown, $liveCheck, $detectedAt, [string]$cause.Data['ProxyIssue'])
+            if ($Protection.ProtectionTrip) { $cause.Data['ProtectionTrip'] = [string]$Protection.ProtectionTrip }
+        }
         if ($cause.Data['StudioStopRequested'] -and -not $stopFailures.Count) {
             $answer = New-GuardResult $reason
             $answer.ExitCode = 130
@@ -1669,6 +2332,14 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
         }
         $failure = Add-GuardFailureContext $reason $cause
         $failure.Data['ShutdownStatus'] = $shutdown
+        if (-not $Adopt -and $state -and $state.OwnerSid -and $cause.Data['NewProgramCoverageMissing'] -and
+            -not $cause.Data['ProcessIdentityFailure'] -and $shutdown -ne 'Unconfirmed') {
+            $failure.Data['CanRepair'] = $true
+            # Repeat only an admission that has not been handed over to the user. A CLI
+            # may already have emitted output, so never replay a CLI that actually ran.
+            $failure.Data['RetryAfterRepair'] = $shutdown -eq 'NotAttempted' -or
+                (-not $Cli -and -not $monitored -and $desktopJob -and $shutdown -eq 'Confirmed')
+        }
         if (-not $Adopt) { throw $failure }
         $answer = if ($monitored) { New-GuardResult $reason } else { $adoptionResult }
         $answer.Ok = $false
@@ -1684,6 +2355,7 @@ function Invoke-GuardNativeDesktop([switch]$Cli, [string]$Zone, [string[]]$Argum
             $startupLock.Dispose()
         }
         try {
+            if ($Protection) { $Protection.Dispose() }
             if ($watcher) { $watcher.Dispose() }
         } finally {
             try {
@@ -1776,9 +2448,19 @@ function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
             $ParallelOwner.SetJob($job)
             $jobPublished = $true
         }
-        $job.StartSuspended($Path, $command, (Get-Location).ProviderPath)
+        $workingDirectory = if ($CliDirectory -or ($Protection -and $Protection.WorkspaceRequested)) {
+            if (-not $Protection) { throw 'The requested CLI workspace cannot be verified.' }
+            $Protection.ResolveWorkspace($CliDirectory)
+        } else { (Get-Location).ProviderPath }
+        $job.StartSuspended($Path, $command, $workingDirectory)
         if (-not (Get-GuardStartedProcessIdentity $job.Root $Path)) {
             throw 'Windows did not verify the guarded CLI before startup.'
+        }
+        if ($Protection) {
+            Assert-GuardAdmissionProofFresh $probe $verifiedLocalStart
+            $Protection.Start($job, $exitPolicy, $localIpv4, [int]$beforeSession.Vpn.ifIndex, [string]$beforeSession.Vpn.InterfaceGuid, $probe, $verifiedLocalStart)
+            Assert-GuardAdmissionProofFresh $probe $verifiedLocalStart
+            $Protection.EnsureHealthy()
         }
         $job.Resume()
         return $job
@@ -1802,8 +2484,251 @@ function Start-GuardNativeCli([string]$Path, [string[]]$Arguments) {
     }
 }
 
+# Read-only end-to-end timing of the installed authenticated Windows reader.
+# Do not launch, contact an exit host, change time zones, or adopt a process.
+function Test-GuardLocalMonitor {
+    if (!$GuardPreparedFirewall -or !$Protection) { throw 'Use the installed ordinary-user console.' }
+    if ([ClaudeGuardNative.ParallelRun]::DesktopPresentForUi() -or [ClaudeGuardNative.ParallelRun]::StudioPresentForUi()) {
+        throw 'Wait for active Guard jobs to finish before the diagnostic.'
+    }
+    $saved = Read-GuardNativeState
+    if (!$saved -or @($saved.Rules).Count -lt 32) { throw 'The installed rule inventory is too small for this measurement.' }
+    $context = Get-GuardNativeContext ([string]$saved.VpnGuid) -CoverageOnly
+    if (@(Get-GuardNativeClientProcesses $context.Inventory).Count) { throw 'The local measurement requires idle clients.' }
+    $specs = @($context.Rules)
+    if (![ClaudeGuardNative.PreparedFirewallReader]::TryCoverage([string[]]$saved.Rules,[string[]]$specs.Alias,
+        [string[]]$specs.Program,[string[]]$specs.Package,[string[]]$specs.RemoteAddress,[bool[]]$specs.RequireEnforced)) {
+        throw 'The full authenticated firewall verification did not pass.'
+    }
+    $last = @{}
+    $times = @()
+    $worst = 0
+    $freq = [double][Diagnostics.Stopwatch]::Frequency
+    $pending = $null
+    foreach ($i in 0..7) {
+        if ([ClaudeGuardNative.ParallelRun]::DesktopPresentForUi() -or [ClaudeGuardNative.ParallelRun]::StudioPresentForUi()) {
+            throw 'A session started during measurement.'
+        }
+        $segmentNo = 1 + ($i % 2)
+        $began = [Diagnostics.Stopwatch]::GetTimestamp()
+        if ($i -eq 0) { $pending = Start-GuardCoverageRead $saved $context $null $segmentNo }
+        if (!$pending) { throw 'The authenticated query could not be queued.' }
+        $updated = Read-GuardNativeState
+        if ($updated.OwnerSid -cne $saved.OwnerSid -or $updated.VpnGuid -ne $saved.VpnGuid -or
+            (@($saved.Rules) -join '|') -cne (@($updated.Rules) -join '|')) { throw 'The firewall policy changed.' }
+        if (@(Get-GuardNativeClientProcesses $context.Inventory -DetectNewWorkers).Count) { throw 'Client detected during measurement.' }
+        $cached = if ($i % 3 -ne 1) { $context.Inventory }
+        $live = Get-GuardNativeContext ([string]$updated.VpnGuid) -CoverageOnly -CachedInventory $cached
+        if (!$cached -and @(Get-GuardNativeClientProcesses $live.Inventory -DetectNewWorkers).Count) { throw 'Application state changed.' }
+        Assert-GuardLiveCoverage $updated $live $null $pending
+        if ($pending.VerifiedStart -le 0) { throw "No authenticated segment response for pass $i." }
+        $began = [Math]::Min([long]$began,[long]$pending.VerifiedStart)
+        $now = [Diagnostics.Stopwatch]::GetTimestamp()
+        $times += [int][Math]::Ceiling(1000*($now-$began)/$freq)
+        if ($last.ContainsKey($segmentNo)) {
+            $age = [int][Math]::Ceiling(1000*($now-$last[$segmentNo])/$freq)
+            if ($age -gt $worst) { $worst = $age }
+            if ($age -ge [ClaudeGuardNative.SessionProtection]::FirewallEvidenceMilliseconds) {
+                throw "Local firewall group $segmentNo reached $age ms on pass $($i+1). Read times in ms: $($times -join ', ')."
+            }
+        }
+        $last[$segmentNo] = $began
+        $context = $live
+        if ($i -lt 7) {
+            $pending = Start-GuardCoverageRead $updated $live $null (3 - $segmentNo)
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    $answer = New-GuardResult ("Eight authenticated checks in ms: " + ($times -join ', ') + ". Longest previous-start to next confirmation: $worst ms.")
+    $answer.Firewall = 'Effective blocks verified'
+    $answer
+}
+
+# Idle diagnostic. The observation owner cannot adopt or stop a process.
+# This mode is never an admission result, a repair request or a login.
+function Get-GuardDesktopEpoch {
+    $earliest = [long]::MaxValue
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    foreach ($item in [Diagnostics.Process]::GetProcessesByName('ChatGPT')) {
+        try {
+            if ($item.SessionId -ne $sessionId) { continue }
+            if ($item.MainModule.FileName -notmatch '\\OpenAI\.(Codex|ChatGPT-Desktop)_[^\\]+\\app\\ChatGPT\.exe$') { continue }
+            $earliest = [Math]::Min($earliest, $item.StartTime.ToUniversalTime().Ticks)
+        } catch { continue } finally { $item.Dispose() }
+    }
+    if ($earliest -ne [long]::MaxValue) { return $earliest }
+    return 0L
+}
+
+function Test-GuardStartupObservation([switch]$Sustained) {
+    $step = 'Idle'
+    $watcher = $null
+    try {
+        if (!$GuardPreparedFirewall -or !$Protection -or !$FirewallMonitor -or
+            [ClaudeGuardNative.ParallelRun]::DesktopPresentForUi() -or [ClaudeGuardNative.ParallelRun]::StudioPresentForUi()) {
+            throw 'The diagnostic only runs with idle clients.'
+        }
+        [Console]::WriteLine('BEGIN ' + [datetime]::UtcNow.ToString('o'))
+        if (!$Sustained) {
+            $epoch = Get-GuardDesktopEpoch
+            if (!$epoch) { throw 'Open the desktop before arming the observer.' }
+        }
+        $step = 'Inventory'
+        Assert-GuardNoDailyPolicy
+        $saved = Read-GuardNativeState
+        if (!$saved -or @($saved.Rules).Count -lt 32) { throw 'The segmented rule inventory is unavailable.' }
+        $ctx = Get-GuardNativeContext ([string]$saved.VpnGuid) -CoverageOnly
+        if (@(Get-GuardNativeClientProcesses $ctx.Inventory -DetectNewWorkers).Count) { throw 'Client detected.' }
+        $seed = Get-GuardFirewallSeed $ctx.Inventory
+        $contract = Get-GuardMonitorContract $saved $ctx
+        $policy = Get-GuardExitPolicy
+        $watcher = New-GuardNetworkWatcher
+        $step = 'InitialFirewall'
+        $full = Start-GuardCoverageRead $saved $ctx $null 0
+        if (!$full) { throw 'No prepared reader.' }
+        $specs = @($ctx.Rules)
+        $full.ReserveFallback(15000)
+        if (!$full.Complete([string[]]$saved.Rules,[string[]]$specs.Alias,[string[]]$specs.Program,
+            [string[]]$specs.Package,[string[]]$specs.RemoteAddress,[bool[]]$specs.RequireEnforced,$null) -or $full.VerifiedStart -le 0) {
+            throw 'The initial authenticated proof was unavailable.'
+        }
+        # Repeat the two real reader stages used at admission before observing
+        # a running monitor. The diagnostic has no client or shutdown handle.
+        if ($Sustained) {
+            $step = 'FirstGroup'
+            $firstCheck = Start-GuardCoverageRead $saved $ctx $null 1
+            if (!$firstCheck) { throw 'Initial reader unavailable.' }
+            Assert-GuardLiveCoverage $saved $ctx $null $firstCheck
+            if ($firstCheck.VerifiedStart -le 0) { throw 'First authenticated group unavailable.' }
+            $step = 'SecondGroup'
+            $secondCheck = Start-GuardCoverageRead $saved $ctx $null 2
+            if (!$secondCheck) { throw 'Second reader unavailable.' }
+        }
+        $step = 'InitialExit'
+        $localStart = [Diagnostics.Stopwatch]::GetTimestamp()
+        $ip = Get-GuardAdapterIpv4 $ctx.Vpn
+        $initial = Confirm-GuardSessionExit $policy $ip ([string]$saved.VpnGuid)
+        $step = 'Arm'
+        if ($Sustained) {
+            $step = 'FinalGroup'
+            Assert-GuardLiveCoverage $saved $ctx $null $secondCheck
+            if ($secondCheck.VerifiedStart -le 0) { throw 'Second authenticated group unavailable.' }
+            $Protection.ArmFirewallSegments($firstCheck.VerifiedStart,$secondCheck.VerifiedStart)
+        } else {
+            $Protection.ArmFirewallSegments($full.VerifiedStart,$full.VerifiedStart)
+        }
+        $Protection.Start($null,$policy,$ip,[int]$ctx.Vpn.ifIndex,[string]$ctx.Vpn.InterfaceGuid,$initial,$localStart)
+        $queued = [Diagnostics.Stopwatch]::GetTimestamp()
+        $first = Start-GuardCoverageRead $saved $ctx $null 1
+        $Protection.MarkLive()
+        $FirewallMonitor.Start($seed,$contract,$true,$first,$queued)
+        $inventoryClock = [Diagnostics.Stopwatch]::StartNew()
+        $duration = [Diagnostics.Stopwatch]::StartNew()
+        $armed = $false
+        $gone = $false
+        $window = $null
+        $changed = $false
+        $confirmed = $false
+        while ($duration.Elapsed.TotalMinutes -lt 20) {
+            $step = 'Processes'
+            $poll = [Diagnostics.Stopwatch]::GetTimestamp()
+            $Protection.EnsureHealthy()
+            $Protection.EnterLocal('Processes')
+            if (@(Get-GuardNativeClientProcesses $ctx.Inventory -DetectNewWorkers).Count) { throw 'Client detected.' }
+            $step = 'Rules'
+            $Protection.EnterLocal('Rules')
+            Assert-GuardNoDailyPolicy
+            $updated = Read-GuardNativeState
+            if (!$updated -or $updated.OwnerSid -cne $saved.OwnerSid -or $updated.VpnGuid -ne $saved.VpnGuid) { throw 'Binding changed.' }
+            $refresh = $changed -or $inventoryClock.Elapsed.TotalSeconds -ge $script:GuardInventoryRefreshSeconds
+            $cached = if (!$refresh) { $ctx.Inventory }
+            $step = if ($refresh) { 'Inventory' } else { 'Route' }
+            $Protection.EnterLocal($step)
+            $ctx = Get-GuardNativeContext ([string]$updated.VpnGuid) -CoverageOnly -CachedInventory $cached
+            if ($refresh) {
+                if (@(Get-GuardNativeClientProcesses $ctx.Inventory -DetectNewWorkers).Count) { throw 'Client detected.' }
+                $inventoryClock.Restart()
+            }
+            if ((Get-GuardMonitorContract $updated $ctx) -cne $contract) { throw 'Firewall requirements changed.' }
+            $step = 'Policy'
+            $Protection.EnterLocal('Policy')
+            if ((ConvertTo-Json -InputObject (Get-GuardExitPolicy) -Compress) -cne (ConvertTo-Json -InputObject $policy -Compress)) { throw 'Policy changed.' }
+            if ((Get-GuardStartupTimeZone $Protection.LastVerified).TimeZoneStatus -ne 'Matched') { throw 'Time zone changed.' }
+            $Protection.ConfirmLocal($poll, (Get-GuardAdapterIpv4 $ctx.Vpn), [int]$ctx.Vpn.ifIndex, [string]$ctx.Vpn.InterfaceGuid, $changed)
+            $step = 'Observe'
+            $values = $Protection.ObservationCounters()
+            $stamp = [datetime]::UtcNow
+            $last = [string]$Protection.PreparedResult
+            [Console]::WriteLine('SAMPLE ' + $stamp.ToString('o') + ' ' + ($values -join ',') + ' ' + $last)
+            if ($Sustained) {
+                if ([ClaudeGuardNative.ParallelRun]::DesktopPresentForUi() -or [ClaudeGuardNative.ParallelRun]::StudioPresentForUi()) { throw 'Session requested.' }
+                if ($duration.Elapsed.TotalSeconds -ge 390) {
+                    foreach ($index in 0,1,4,5) {
+                        if ($values[$index] -lt 10) { throw 'Insufficient fresh observations.' }
+                    }
+                    $confirmed = $true
+                    break
+                }
+            } elseif (!$armed -and $values[0] -gt 0 -and $values[1] -gt 0 -and $values[5] -gt 0) {
+                if ((Get-GuardDesktopEpoch) -ne $epoch) { throw 'Desktop changed during warmup.' }
+                $armed = $true
+                $armedAt = $stamp.Ticks
+                [Console]::WriteLine('ARMED ' + $stamp.ToString('o'))
+            }
+            if ($armed -and !$window) {
+                $current = Get-GuardDesktopEpoch
+                if (!$gone -and $current -ne $epoch) {
+                    $gone = $true
+                    [Console]::WriteLine('ORIGINAL_EXIT ' + $stamp.ToString('o'))
+                }
+                if ($gone -and $current -gt $armedAt) {
+                    $atLaunch = $values
+                    $replacement = $current
+                    $window = [Diagnostics.Stopwatch]::StartNew()
+                    [Console]::WriteLine('RESTART ' + [datetime]::new($current,[DateTimeKind]::Utc).ToString('o'))
+                }
+            }
+            if ($window -and $window.Elapsed.TotalSeconds -ge 120) {
+                $Protection.EnsureHealthy()
+                if ((Get-GuardDesktopEpoch) -ne $replacement) { throw 'The replacement did not persist.' }
+                foreach ($i in 0,1,4,5) {
+                    if ($values[$i] -le $atLaunch[$i]) { throw 'Missing renewed evidence.' }
+                }
+                $confirmed = $true
+                break
+            }
+            $Protection.EnterLocal('Tick')
+            $spent = 1000.0 * ([Diagnostics.Stopwatch]::GetTimestamp() - $poll) / [Diagnostics.Stopwatch]::Frequency
+            $changed = Wait-GuardMonitorTick $watcher ([int][Math]::Max(100.0,1000.0 - $spent))
+        }
+        if (!$confirmed) { throw 'Incomplete observation window.' }
+        $Protection.FinishObservation()
+        [Console]::WriteLine('SURVIVED ' + [datetime]::UtcNow.ToString('o'))
+        New-GuardResult 'The idle observation completed.'
+    } catch {
+        [Console]::WriteLine('STOP ' + $step + ' ' + [datetime]::UtcNow.ToString('o') + ' ' + $_.Exception.GetBaseException().GetType().Name)
+        throw
+    } finally {
+        if ($watcher) { $watcher.Dispose() }
+    }
+}
+
+# This entry is bound only by the internal, isolated reader. No command-line dispatch.
+if ($Mode -eq 'WatchFirewall') {
+    try {
+        Invoke-GuardFirewallMonitor $FirewallSeed $FirewallContract $FirewallSegmented $FirewallFirst $FirewallQueued $StudioStopRequested
+    } catch {
+        if (!$Protection.FirewallStopping -and !$StudioStopRequested.Invoke()) { $Protection.RejectFirewall([bool]$_.Exception.Data['NewProgramCoverageMissing']) }
+        throw
+    }
+    return
+}
+
 try {
     switch ($Mode) {
+        'StatusMonitor' { Test-GuardLocalMonitor }
+        'StatusStartup' { Test-GuardStartupObservation }
+        'StatusEndurance' { Test-GuardStartupObservation -Sustained }
         'Status' { Get-GuardNativeStatus }
         'StatusCli' { Get-GuardNativeStatus -Cli }
         'StatusOverview' { Get-GuardNativeStatus -Overview }
@@ -1812,7 +2737,8 @@ try {
         'Launch' { Invoke-GuardNativeDesktop -Zone $TimeZoneId }
         'LaunchCli' { Invoke-GuardNativeDesktop -Cli -Zone $TimeZoneId -Arguments $CliArguments -StudioStopRequested $StudioStopRequested }
         'Adopt' { Invoke-GuardNativeDesktop -Adopt }
-        'Refresh' { Set-GuardNativeProtection -Refresh }
+        'Refresh' { Set-GuardNativeProtection -Refresh -Background:$ScheduledMaintenance }
+        'RequestRefresh' { Request-GuardImmediateRefresh $RefreshConsolePath $StudioStopRequested }
         'RemoveRules' { Remove-GuardNativeProtection }
         'StopClaude' { Stop-GuardClaudeSessions }
         'VerifyFirewall' { Get-GuardNativeFirewallVerification }
@@ -1820,7 +2746,7 @@ try {
 } catch {
     $answer = New-GuardResult $_.Exception.Message
     $answer.Ok = $false
-    $answer.Firewall = 'Unverified'
+    if ($Mode -ne 'RequestRefresh') { $answer.Firewall = 'Unverified' }
     Set-GuardFailureDetails $answer $_.Exception
     $answer
 }

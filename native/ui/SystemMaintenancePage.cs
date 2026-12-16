@@ -87,7 +87,6 @@ namespace ClaudeGuardNative
             BuildMaintenanceCard();
             BuildDock();
 
-            PopulateTimeZones();
             ApplyLocalization();
         }
 
@@ -121,11 +120,12 @@ namespace ClaudeGuardNative
             var stack = new StackPanel();
 
             // Row 1: Firewall rules
-            var fwBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            var fwBtns = new WrapPanel();
             fwRefreshBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
-            fwRefreshBtn.Margin = new Thickness(0, 0, 8, 0);
+            fwRefreshBtn.Margin = new Thickness(0, 3, 8, 3);
             fwRefreshBtn.Click += delegate { if (RefreshFirewallRequested != null) RefreshFirewallRequested(); };
             fwRemoveBtn.SetResourceReference(StyleProperty, "SmallDangerOutlineButtonStyle");
+            fwRemoveBtn.Margin = new Thickness(0, 3, 0, 3);
             fwRemoveBtn.Click += delegate { if (RemoveFirewallRulesRequested != null) RemoveFirewallRulesRequested(); };
             fwBtns.Children.Add(fwRefreshBtn);
             fwBtns.Children.Add(fwRemoveBtn);
@@ -137,22 +137,23 @@ namespace ClaudeGuardNative
             stack.Children.Add(BuildActionRow(2, shortcutTitle, shortcutSub, shortcutBtn, false));
 
             // Row 3: Scheduled refresh task
-            var taskBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            var taskBtns = new WrapPanel();
             taskInstallBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
-            taskInstallBtn.Margin = new Thickness(0, 0, 8, 0);
+            taskInstallBtn.Margin = new Thickness(0, 3, 8, 3);
             taskInstallBtn.Click += delegate { if (InstallRefreshTaskRequested != null) InstallRefreshTaskRequested(); };
             taskDisableBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
+            taskDisableBtn.Margin = new Thickness(0, 3, 0, 3);
             taskDisableBtn.Click += delegate { if (DisableRefreshTaskRequested != null) DisableRefreshTaskRequested(); };
             taskBtns.Children.Add(taskInstallBtn);
             taskBtns.Children.Add(taskDisableBtn);
             stack.Children.Add(BuildActionRow(3, taskTitle, taskSub, taskBtns, false));
 
             // Row 4: Session timezone + Region + Encrypted DNS
-            var netControls = new WrapPanel { Orientation = Orientation.Horizontal, MaxWidth = 396 };
+            var netControls = new WrapPanel();
             zoneCombo.SetResourceReference(StyleProperty, "CleanComboBoxStyle");
-            AutomationProperties.SetLabeledBy(zoneCombo, netTitle);
             zoneCombo.Width = 172;
-            zoneCombo.Margin = new Thickness(0, 0, 8, 0);
+            zoneCombo.Margin = new Thickness(0, 3, 8, 3);
+            zoneCombo.SetBinding(ToolTipProperty, new System.Windows.Data.Binding("SelectedItem") { Source = zoneCombo });
             zoneCombo.SelectionChanged += delegate
             {
                 if (suppressZoneEvent)
@@ -163,9 +164,10 @@ namespace ClaudeGuardNative
                     SessionTimeZoneChanged(selectedZoneId);
             };
             regionBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
-            regionBtn.Margin = new Thickness(0, 0, 8, 0);
+            regionBtn.Margin = new Thickness(0, 3, 8, 3);
             regionBtn.Click += delegate { if (OpenRegionalRequested != null) OpenRegionalRequested(); };
             dnsBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
+            dnsBtn.Margin = new Thickness(0, 3, 0, 3);
             dnsBtn.Click += delegate { if (OpenDnsRequested != null) OpenDnsRequested(); };
             netControls.Children.Add(zoneCombo);
             netControls.Children.Add(regionBtn);
@@ -173,14 +175,15 @@ namespace ClaudeGuardNative
             stack.Children.Add(BuildActionRow(4, netTitle, netSub, netControls, false));
 
             // Row 5: Diagnostics & Package verification
-            var diagBtns = new WrapPanel { Orientation = Orientation.Horizontal, MaxWidth = 396 };
+            var diagBtns = new WrapPanel();
             verifyPkgBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
-            verifyPkgBtn.Margin = new Thickness(0, 0, 8, 0);
+            verifyPkgBtn.Margin = new Thickness(0, 3, 8, 3);
             verifyPkgBtn.Click += delegate { if (VerifyPackageRequested != null) VerifyPackageRequested(); };
             openLogsBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
-            openLogsBtn.Margin = new Thickness(0, 0, 8, 0);
+            openLogsBtn.Margin = new Thickness(0, 3, 8, 3);
             openLogsBtn.Click += delegate { if (OpenLogsFolderRequested != null) OpenLogsFolderRequested(); };
             exportDiagBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
+            exportDiagBtn.Margin = new Thickness(0, 3, 0, 3);
             exportDiagBtn.Click += delegate { if (ExportDiagnosticsRequested != null) ExportDiagnosticsRequested(); };
             diagBtns.Children.Add(verifyPkgBtn);
             diagBtns.Children.Add(openLogsBtn);
@@ -208,13 +211,12 @@ namespace ClaudeGuardNative
                 BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1)
             };
             var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(54, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46, GridUnitType.Star) });
 
             grid.Children.Add(PageLayout.Number(index));
             var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(33, 0, 14, 0) };
             title.FontSize = 14.5;
-            title.TextWrapping = TextWrapping.Wrap;
             title.FontWeight = FontWeights.SemiBold;
             title.Foreground = BrushFrom("#171A1A");
             sub.FontSize = 12;
@@ -226,7 +228,12 @@ namespace ClaudeGuardNative
             Grid.SetColumn(left, 0);
             grid.Children.Add(left);
 
-            var wrap = new ContentPresenter { Content = rightActions, VerticalAlignment = VerticalAlignment.Center };
+            var wrap = new ContentPresenter
+            {
+                Content = rightActions,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center
+            };
             Grid.SetColumn(wrap, 1);
             grid.Children.Add(wrap);
 
@@ -250,6 +257,7 @@ namespace ClaudeGuardNative
             footerMeta.FontSize = 12;
             footerMeta.Foreground = BrushFrom("#5E6363");
             footerMeta.VerticalAlignment = VerticalAlignment.Center;
+            footerMeta.Margin = new Thickness(0, 0, 16, 0);
             Grid.SetColumn(footerMeta, 0);
             grid.Children.Add(footerMeta);
 
@@ -275,7 +283,7 @@ namespace ClaudeGuardNative
         {
             suppressZoneEvent = true;
             zoneCombo.Items.Clear();
-            zoneCombo.Items.Add(new ZoneChoice(null, UiStrings.T("Keep current TZ", "时区保持当前")));
+            zoneCombo.Items.Add(new ZoneChoice(null, UiStrings.T("Keep current zone", "保持当前时区")));
             int autoIdx = zoneCombo.Items.Add(new ZoneChoice("Auto", UiStrings.T("Auto-match exit", "自动匹配出口时区")));
             int selectedIdx = selectedZoneId == "Auto" ? autoIdx : 0;
             foreach (TimeZoneInfo tz in TimeZoneInfo.GetSystemTimeZones())
@@ -290,13 +298,16 @@ namespace ClaudeGuardNative
 
         internal void SetBusy(bool busy)
         {
-            fwRefreshBtn.IsEnabled = !busy;
+            fwRefreshBtn.IsEnabled = !busy && (lastResult == null || lastResult.Firewall != "Setup required" ||
+                lastResult.CanConfigure || GuardEngine.NeedsFirewallApproval(lastResult));
+            bool portable = String.Equals(System.IO.Path.GetFileName(GuardEngine.FindSiblingConsole()),
+                "ClaudeGuardNativeConsole-" + GuardEngine.VersionText + "-x64.exe", StringComparison.OrdinalIgnoreCase);
             fwRemoveBtn.IsEnabled = !busy;
             shortcutBtn.IsEnabled = !busy;
-            taskInstallBtn.IsEnabled = !busy;
+            taskInstallBtn.IsEnabled = !busy && portable;
             taskDisableBtn.IsEnabled = !busy;
             zoneCombo.IsEnabled = !busy;
-            uninstallBtn.IsEnabled = !busy;
+            uninstallBtn.IsEnabled = !busy && portable;
         }
 
         internal void UpdateStatus(GuardResult result)
@@ -307,31 +318,31 @@ namespace ClaudeGuardNative
 
         internal void ApplyLocalization()
         {
-            titleText.Text = UiStrings.T("System firewall & daily maintenance", "系统防火墙与日常维护");
+            titleText.Text = UiStrings.T("System and maintenance", "系统与维护");
             subtitleText.Text = UiStrings.T(
-                "Manage Windows Firewall rules, guarded desktop shortcut, scheduled refresh, and sanitized diagnostics.",
-                "集中管理 Windows 防火墙锁定规则、受守卫快捷方式、计划任务与脱敏诊断报告");
+                "Manage firewall rules, startup and maintenance. Use the portable copy to install or uninstall.",
+                "管理防火墙规则、启动项目和维护选项。请使用便携版安装或卸载。");
 
-            fwTitle.Text = UiStrings.T("Windows Firewall outbound lock", "Windows 防火墙出站锁定");
-            fwRefreshBtn.Content = UiStrings.T("Apply / Refresh", "配置 / 刷新");
-            fwRemoveBtn.Content = UiStrings.T("Remove rules", "卸载规则");
+            fwTitle.Text = UiStrings.T("Windows Firewall outbound rules", "Windows 防火墙出站规则");
+            fwRemoveBtn.Content = UiStrings.T("Remove rules…", "移除规则…");
 
-            shortcutTitle.Text = UiStrings.T("Guarded Desktop shortcut", "受守卫桌面快捷方式");
+            shortcutTitle.Text = UiStrings.T("Guarded Desktop shortcut", "Claude Desktop 受保护的启动捷径");
             shortcutSub.Text = UiStrings.T(
-                "Create 'Claude (Native Guard).lnk' to verify route & exit before opening Desktop.",
-                "创建「Claude (Native Guard).lnk」，双击自动先核验再启动 Claude Desktop");
-            shortcutBtn.Content = UiStrings.T("Create shortcut", "创建桌面快捷方式");
+                "The shortcut checks the VPN route and exit before starting Claude Desktop.",
+                "使用此快捷方式时，Guard 会先核验 VPN 路由和公网出口，再启动 Claude Desktop。");
+            shortcutBtn.Content = UiStrings.T("Create shortcut", "建立捷径");
 
-            taskTitle.Text = UiStrings.T("Scheduled background refresh", "后台计划任务自动刷新");
+            taskTitle.Text = UiStrings.T("Scheduled background refresh", "后台定时刷新");
             taskInstallBtn.Content = UiStrings.T("Install & enable", "安装并启用");
             taskDisableBtn.Content = UiStrings.T("Disable task", "关闭任务");
 
             netTitle.Text = UiStrings.T("Session time zone & system network", "会话临时时区与系统网络");
+            AutomationProperties.SetName(zoneCombo, UiStrings.T("Session time zone", "会话时区"));
             netSub.Text = UiStrings.T(
                 "Auto-match uses the verified exit time zone while Claude runs, then restores your previous zone.",
                 "自动匹配会在 Claude 运行时使用已核验的出口时区，并在会话结束后恢复原时区。");
             regionBtn.Content = UiStrings.T("Region", "区域语言");
-            dnsBtn.Content = UiStrings.T("DoH DNS", "加密 DNS");
+            dnsBtn.Content = UiStrings.T("Encrypted DNS", "加密 DNS");
 
             diagTitle.Text = UiStrings.T("Package verification & sanitized report", "安装包校验与脱敏诊断报告");
             diagSub.Text = UiStrings.T(
@@ -341,9 +352,7 @@ namespace ClaudeGuardNative
             openLogsBtn.Content = UiStrings.T("Logs folder", "日志目录");
             exportDiagBtn.Content = UiStrings.T("Export report", "导出诊断报告");
 
-            footerMeta.Text = UiStrings.T(
-                "Claude Guard Native " + GuardEngine.VersionText + " · Zero-SDK Windows Inbox WPF",
-                "Claude Guard Native " + GuardEngine.VersionText + " · 零外部运行库依赖 (Windows Inbox WPF)");
+            footerMeta.Text = "Claude Guard Native " + GuardEngine.DisplayVersion;
             uninstallBtn.Content = UiStrings.T("Uninstall...", "卸载程序");
             limitationsBtn.Content = UiStrings.T("Known scope & limits", "查看安全边界说明");
 
@@ -353,10 +362,16 @@ namespace ClaudeGuardNative
 
         private void RefreshDynamicSubtitles()
         {
+            bool adapterChanged = lastResult != null && lastResult.Firewall == "Setup required" &&
+                lastResult.FirewallSetupReason == "AdapterChanged";
+            bool approval = GuardEngine.NeedsFirewallApproval(lastResult);
+            fwRefreshBtn.Content = approval ? UiStrings.T("Approve check…", "授权核验…")
+                : adapterChanged ? UiStrings.T("Confirm VPN adapter…", "确认 VPN 网卡…")
+                : UiStrings.T("Apply / Refresh…", "配置或刷新…");
             if (lastResult == null)
             {
                 fwSub.Text = UiStrings.T("Blocks non-VPN adapters and public IPv6 for signed Claude binaries.", "为官方签名 Claude 程序封锁非 VPN 网卡 IPv4 及全部公网 IPv6");
-                taskSub.Text = UiStrings.T("Syncs newly connected adapters every 5 minutes in background.", "开机及网络变更时自动同步新网卡封锁列表");
+                taskSub.Text = UiStrings.T("Syncs adapter blocklists at sign-in and every five minutes.", "登录时及每五分钟自动同步网卡封锁列表。");
                 return;
             }
 
@@ -366,15 +381,18 @@ namespace ClaudeGuardNative
                     "Active · covering " + lastResult.BlockedAdapterCount + " non-VPN adapters + IPv6 (" + lastResult.ProtectedTargetCount + " targets).",
                     "已生效 · 覆盖 " + lastResult.BlockedAdapterCount + " 个非 VPN 网卡 IPv4 及全部公网 IPv6（" + lastResult.ProtectedTargetCount + " 个目标）");
             }
+            else if (adapterChanged)
+                fwSub.Text = UiStrings.T("The active VPN adapter differs from the saved adapter.",
+                    "当前 VPN 网卡与 Guard 保存的网卡标识不同。");
+            else if (approval)
+                fwSub.Text = UiStrings.T("Windows approval is needed to read the rules.", "需要 Windows 授权才能读取规则。");
             else
-            {
                 fwSub.Text = UiStrings.TranslateStatus(lastResult.Firewall);
-            }
 
             string taskStatus = UiStrings.TranslateStatus(lastResult.RefreshTaskState);
             taskSub.Text = UiStrings.T(
-                "Syncs adapter blocklists automatically in background (Current: " + taskStatus + ").",
-                "开机及网络变更时自动同步新网卡封锁列表（当前：" + taskStatus + "）");
+                "Syncs adapter blocklists at sign-in and every five minutes (current: " + taskStatus + ").",
+                "登录时及每五分钟自动同步网卡封锁列表（当前：" + taskStatus + "）。");
         }
 
         private static SolidColorBrush BrushFrom(string hex)

@@ -1,83 +1,46 @@
-# Claude Guard
+# Claude Guard Native 2.1.2.16
 
-**Version 2.1.2** reorganizes the four native pages under one navigation bar. The overview separates Guard session status, exit connectivity and verification, VPN / TUN, system proxy and firewall. A reachable exit or launch-ready state does not imply active monitoring. The region and DNS dialogs keep the existing Windows approval flows.
+An **unsigned Windows x64 prerelease** for launching an Anthropic-signed Claude Desktop or native Claude Code client through a verified VPN or TUN connection. This independent project is unaffiliated with Anthropic. It contains no account, client, VPN subscription, proxy profile or approved exit.
 
-**Version 2.1.1** keeps workspace selection working after Claude Desktop replaces its bundled Claude Code. Guard still verifies the firewall blocks for each active interface and for IPv6.
+Guard may stop a running client if the observed public exit changes, an effective firewall rule fails, or a required check cannot be refreshed in time. Save work frequently. A successful dashboard check only describes the last observation. Check the session indicator after launch.
 
-**Version 2.1.0** lets you open several guarded Claude Code terminals while using Claude Desktop. Start another CLI from the Overview or tray. Use New chat inside Desktop to open another conversation. With Studio 0.8.1, Guard runs each Claude conversation in its own Windows job. A live test verified four Studio conversations running concurrently and closing independently.
+## Changes in this build
 
-**Version 2.0.17** overlaps independent Windows signature checks and looks up recorded firewall rules by generation. Each guarded launch still verifies the current rules, VPN route, and public exit. A Studio handoff can interrupt the old session's pending firewall read and start closing its Windows job immediately.
+- The process inventory, exit probe and firewall monitor run independently.
+- The firewall reader groups the seven types of filters according to the cost of reading them under an ordinary account. After an unavailable reader reply, a complete local check can establish a separate rule map. Further checks use that map to validate each group independently without repeatedly waiting for the same worker.
+- The local reader checks how much time the other group has left. When 15 seconds or less remain for that group, the next check covers both groups. Only a successful read can renew the evidence.
+- The monitor binds both sides of a read to the verified application inventory, network interfaces, rule identifiers and enforcement requirements. Every confirmation retains the start time of the underlying read.
+- Trip records distinguish the interrupted check from the time spent waiting, reading filters and validating results. The window, taskbar and notification area show guard status.
 
-**Version 2.0.15** keeps the Guard window visible while Claude Desktop starts. If you enable automatic minimization, Guard moves to the tray after it confirms monitoring. After a temporary connection failure, Guard can try another server address for the same exit-check website through the verified VPN. Every response must still satisfy the saved exit policy. Diagnostic events record the outcome of each attempt. Guard also verifies shutdown of CLI children owned by its Desktop session.
+## Install and configure
 
-**Version 2.0.14** fixes a Claude Desktop launch failure when Windows starts the signed Cowork background service during activation. Guard rechecks the service identity and identifies process verification failures in the Overview.
+1. Use a 64-bit Windows desktop with the .NET Framework, Windows PowerShell 5.1, Windows Firewall, and a local account that can approve elevation. Install the supported client separately. Connect a full-tunnel VPN or TUN adapter carrying public IPv4 traffic. A browser proxy alone cannot meet these requirements.
+2. Compare the setup file's SHA-256 digest with the published checksums. Run the installer with `--verify-only` to check the embedded package without installing. A matching hash alone cannot identify a publisher.
+3. Save work and exit all Claude and Guard sessions. Start setup and approve elevation as the same Windows user. Setup installs a matching GUI and console under `%ProgramFiles%\Claude Guard Native\2.1.2.16` and registers a background reader for sign-in. The optional rule refresh runs at sign-in and every five minutes. Leaving this option clear preserves a previously installed task.
+4. Open Guard as an ordinary user. Choose **Configure firewall** and approve the request. Verify the intended VPN and review which client identities receive blocks on other interfaces and over IPv6.
+5. Under **Exit Policy**, enable exit verification. Enter trusted public IPv4 addresses, two-letter country codes or both. When both lists are present, both must match. The default HTTPS probe contacts `claude.ai`. A country alone allows different addresses at admission. During a session, the opening address and country must remain unchanged.
+6. Review the Windows language, home region and time zone checks. A temporary time zone change affects the whole Windows session. Start Desktop or select a local project folder for CLI. Close protected sessions before intentionally changing exits.
 
-**Version 2.0.13** lets Studio request a stop for its own guarded Claude Code run and receive a structured result. Studio can verify when the guarded process tree has stopped and continue reading Claude's output from the usual stream.
+## Console
 
-**Version 2.0.12** fixes an unwanted Claude Desktop shutdown when a process exits between discovery and verification. Guard identifies the original process by its Windows creation time, skips confirmed exits, and still trips if it cannot verify a live process.
-
-**Version 2.0.11** closes the entire guarded Claude Code process tree on VPN loss, including nested PowerShell tools. Guard reports a confirmed shutdown only after Windows verifies that the tracked processes have exited.
-
-Version 2.0.10 was held before public release after two Windows CI runs exposed a timing issue in the disconnect test. Version 2.0.11 corrects the test ordering and includes the process-tree fix verified in signed-out Windows trials.
-
-**Version 2.0.9** updates the Windows Overview. It selects the verified native Claude Code CLI on computers without Desktop. Refreshing the screen or switching languages preserves the check time. A failed check shows its completion time and the last ready time. The Overview also offers a retry for an exit probe failure. When Windows omits a tunnel metric, Guard checks the numeric route preference reported by Windows IP Helper.
-
-If Windows denies a stop request while a guarded process is exiting, Guard waits up to two seconds for Windows to confirm that the same process exited. A process that is still running leaves shutdown unconfirmed.
-
-**Version 2.0.8** added support for the official MSIX's verified Cowork background service during firewall setup. The service stays covered by the app's firewall rules. That version added support for official MSIX installs on other Windows drives, interface-bound exit probes, eight exit time zones, and timestamps for route and exit checks. See [comparison and validation scope](docs/windows-local-improvements.md).
-
-[English](README.md) · [简体中文](README.zh-CN.md)
-
-**Claude Guard Native** is an open-source, zero-external-SDK Windows x64 launch guard for **Claude Desktop** and native **Claude Code CLI**. It verifies that Windows routes public IPv4 traffic through a single recognized full-tunnel VPN/TUN adapter, enforces scoped Windows Defender Firewall outbound blocks on non-VPN interfaces and IPv6 for discovered Anthropic-signed binaries and verified packages, monitors sessions via Windows IP Helper change notifications, and provides optional fail-closed IPv4 TLS exit verification, MCP-safe Claude Desktop hygiene, and reversible Windows locale/timezone/DoH controls.
-
-> **Important scope note**: Claude Guard is a local Windows routing, firewall, and settings hygiene tool. It does **not** change Anthropic's [Supported Regions policy](https://www.anthropic.com/legal/supported-regions) and does **not** guarantee against account restrictions. Read [Known Limitations](native/LIMITATIONS.md) before use.
-
-## Major Release: Native Guard 2.0.0
-
-- **Redesigned Native WPF Desktop UI (~313 KB, Zero External SDK)**: Built directly with Windows inbox `.NET Framework` WPF (`PresentationFramework.dll` + `WindowChrome`), featuring a custom frameless rounded window, a slim 4-tab navigation rail (**Overview / Exit Policy / Desktop Hygiene / System**), a live **4-node Conduit Schematic** that pinpoints exact route or proxy breaks, modular XAML styling (`native/ui/Theme.xaml`), and a custom multi-resolution **Aperture Gate** `.ico` + 3-state system tray LED (Ready / Warning / Blocked).
-- **Optional Fail-Closed Public Exit Verification (with Weak-Network Jitter Tolerance)**: Directly probes `https://<host>/cdn-cgi/trace` (default `claude.ai`) over IPv4 TLS (bypassing system proxies) against user-configured allowed ISO country codes and/or dedicated VPS IPv4 allowlists, before launch and during sessions. Explicit IP/country mismatch blocks immediately (0 retries), while transient packet loss/timeouts (e.g., HY2/CDN jitter) support configurable retry tolerance (default 3 attempts). IPv4 addresses are masked (`203.0.*.*`) by default.
-- **Event-Driven + Tiered Session Monitor**: Registers Windows IP Helper notifications (`NotifyRouteChange2` / `NotifyIpInterfaceChange`) to wake verification immediately on route or interface changes while caching expensive disk/Store inventory scans across quiet ticks.
-- **Claude Desktop Hygiene, MCP-Safe Quarantine & Daily Guardian UX**: Audits Classic and Microsoft Store MSIX Claude Desktop data directories plus Windows auto-start entries (`HKCU\...\Run` / Store `StartupTask`), archives old cache/cookies/session/logs to a 1-click restorable backup while **strictly protecting `claude_desktop_config.json` (MCP config)**, and supports auto-minimize-to-tray guarding with balloon alerts, safe Claude process-tree stop (`--stop-claude`), and guarded Desktop shortcut creation (`--launch-desktop`).
-- **Granular Proxy / WPAD Diagnostics**: Distinguishes process proxy environment variables, Windows manual proxy, PAC scripts, Windows WPAD (`Automatically detect settings`), and WinHTTP proxy, with an inline repair prompt and one-click link to Windows Proxy Settings.
-- **Bilingual UI (English / 简体中文) & Full Console Companion**: Live segmented `中 | EN` language switcher, Windows region/input tool (`--region`), session time-zone rollback, encrypted DNS (DoH) controls, SHA-256 package verification (`--verify-package`), and masked diagnostic report export.
-
-👉 **[Native Guard 2.1.2 documentation, CLI reference, build & verification steps](native/README.md)** · **[Known limitations](native/LIMITATIONS.md)** · **[Releases](https://github.com/jamesmendax/claude-guard/releases)**
-
-Native Guard 2.1.2 records where exit verification failed and whether Windows confirmed the guarded processes exited. Guarded startup checks the Windows system time zone against the verified exit. The current mapping covers JP, SG, KR, TW, HK, GB, DE and FR when their Windows time zones are installed.
-
-### Quick build and offline verification (Windows x64)
+From a normal PowerShell window in your local project folder, run
 
 ```powershell
-.\native\Build-NativeGuard.ps1
-.\native\Test-NetworkAdapters.ps1
-.\native\Test-FirewallPolicy.ps1
-powershell.exe -NoProfile -File .\native\Test-DesktopCodeInventory.ps1
-.\native\Test-NativeGuard.ps1
-.\native\Test-ExitAndMonitor.ps1
-.\native\Test-GuardShutdown.ps1
-.\native\Test-CliProcessTree.ps1
-.\native\Test-EvidenceFreshness.ps1
+$guard = Join-Path $env:ProgramFiles 'Claude Guard Native\2.1.2.16\ClaudeGuardNativeConsole.exe'
+& $guard --status --cli
+& $guard --cli --workspace $PWD.Path -- --continue
 ```
 
-For read-only live host diagnostics and the manual live-acceptance checklist:
+Omit `-- --continue` to start a new conversation. Arguments after `--` go to Claude Code. This distribution retains the client's own permission settings. An existing local directory without redirected components is required. Use `--desktop` to start Desktop. Diagnostic output from `--check-exit` includes the observed public IP. Keep it private.
 
-```powershell
-.\native\Verify-LiveGuard.ps1
-```
+## Maintenance and removal
 
----
+Update management is optional. Close both clients and use the installed console's `--protect-updates` command to request the Desktop update policy, protect existing worker versions and disable the CLI updater in Guard-launched processes. Inspect the result with `--update-state`. Leave the console open during a `--manual-desktop-update` session. Run `--restore-updates` before removing Guard if you enabled this feature.
 
-## Historical Public Source Archive: Claude Guard 1.0.1–1.0.4 (Bettbox / WFP)
+For removal, close the clients and Guard, extract the portable release with its checksums, and run the **matching portable** `ClaudeGuardNativeConsole-2.1.2.16-x64.exe --uninstall` from an elevated terminal under the same account. Add `--remove-rules` if you also want to remove Guard firewall rules.
 
-The directories `package/`, `release/`, `runtime/`, `tests/`, and `tools/` preserve the original public source components and test fixtures for the earlier **Claude Guard 1.0.4** Bettbox/WFP/AppContainer architecture.
+## Build and inspect
 
-- Because the complete 1.0.4 installer depended on eight inherited scripts from `gruskry/claude-vpn-guard` (whose pinned revision lacks a published redistribution license), those omitted scripts and the full 1.0.4 installer remain private. Building the full 1.0.4 installer from this public checkout is **not** supported; use **Native Guard 2.1.2** in [`native/`](native/) for a complete, self-contained public build.
-- See [Third-party notices](NOTICE.md), [1.0.4 checksums](checksums/ClaudeGuardSetup-1.0.4-SHA256.txt), and [legacy test instructions](tests/README.md).
+Run `native\Build-Setup.ps1` from Windows PowerShell 5.1 to compile the GUI, console and setup program in `native\.build`. For just the portable pair, use `native\Build-NativeGuard.ps1`. Every build creates a fresh shared identifier. Keep the GUI, console and manifest from the same build together.
 
-## Repository layout
-
-- `native/` — **Active mainline**: complete source (`ui/`, `assets/`, `ExitProbe.cs`, `NetworkMonitor.cs`, `DesktopHygiene.cs`), offline tests covering the firewall, routing and Desktop Code worker inventory, live verification helper, Inno Setup script, and limitations doc for **Native Guard 2.1.2**.
-- `.github/workflows/native-guard-ci.yml` — Automated Windows CI building and testing Native Guard under both Windows PowerShell 5.1 and PowerShell 7.
-- `package/`, `release/`, `runtime/`, `tests/`, `tools/` — Historical 1.0.4 Bettbox/WFP public source snapshot and fixtures.
-
-Original project components are licensed under [GPL-3.0](LICENSE). Third-party notices are documented in [NOTICE.md](NOTICE.md).
+See [limitations and testing](native/LIMITATIONS.md) before relying on a guarded session. Review any output for personal information before sharing. This project is distributed under the [GNU General Public License](LICENSE).

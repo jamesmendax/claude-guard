@@ -1,13 +1,18 @@
+# Documentation addresses in the fixtures are synthetic and do not identify a live exit.
 #Requires -Version 5.1
 [CmdletBinding()]
-param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.2-x64.exe'))
+param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.2.16-x64.exe'), [switch]$Isolated)
 
 $ErrorActionPreference = 'Stop'
 
 # The compiled Guard uses .NET Framework and its WPF controls need an STA thread.
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    & $windowsPowerShell -NoProfile -NonInteractive -STA -ExecutionPolicy RemoteSigned -File $PSCommandPath -ConsoleExe $ConsoleExe
+    # Keep a real argument array even when -Isolated is the only optional switch.
+    $options = @('-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'RemoteSigned',
+        '-File', $PSCommandPath, '-ConsoleExe', $ConsoleExe)
+    if ($Isolated) { $options += '-Isolated' }
+    & $windowsPowerShell @options
     if ($LASTEXITCODE -ne 0) { throw "The Windows PowerShell tests exited with code $LASTEXITCODE." }
     return
 }
@@ -92,8 +97,8 @@ $countryPolicy.AllowedCountries = @('US', 'JP')
 $evalCountryOk = [ClaudeGuardNative.ExitProbe]::Evaluate([ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', $validTrace, 50), $countryPolicy)
 Assert-Case ($evalCountryOk.PolicyAllowed) 'Country allowlist permits matching country code (JP).'
 
-$cnTrace = "ip=203.0.113.99`nloc=CN`ncolo=PVG`n"
-$evalCountryDeny = [ClaudeGuardNative.ExitProbe]::Evaluate([ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', $cnTrace, 50), $countryPolicy)
+$outsideTrace = "ip=203.0.113.99`nloc=SG`ncolo=SIN`n"
+$evalCountryDeny = [ClaudeGuardNative.ExitProbe]::Evaluate([ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', $outsideTrace, 50), $countryPolicy)
 Assert-Case (-not $evalCountryDeny.PolicyAllowed -and $evalCountryDeny.Message -like '*outside allowed countries*') 'Country allowlist blocks non-allowlisted country.'
 
 $ipPolicy = [ClaudeGuardNative.ExitPolicy]::CreateDefault()
@@ -102,7 +107,7 @@ $ipPolicy.AllowedIpv4s = @('203.0.113.42')
 $evalIpOk = [ClaudeGuardNative.ExitProbe]::Evaluate([ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', $validTrace, 50), $ipPolicy)
 Assert-Case ($evalIpOk.PolicyAllowed) 'IPv4 allowlist permits exact IPv4 match.'
 
-$evalIpDeny = [ClaudeGuardNative.ExitProbe]::Evaluate([ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', $cnTrace, 50), $ipPolicy)
+$evalIpDeny = [ClaudeGuardNative.ExitProbe]::Evaluate([ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', $outsideTrace, 50), $ipPolicy)
 Assert-Case (-not $evalIpDeny.PolicyAllowed -and $evalIpDeny.Message -like '*not in the allowlist*') 'IPv4 allowlist blocks non-matching IPv4.'
 
 $bothPolicy = [ClaudeGuardNative.ExitPolicy]::CreateDefault()
@@ -207,7 +212,7 @@ $mismatchCalls = 0
 $mismatchProbe = [Func[int, ClaudeGuardNative.ExitProbeResult]]{
     param([int]$attempt)
     $script:mismatchCalls = $attempt
-    return [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', "ip=203.0.113.99`nloc=CN`ncolo=PVG`n", 40)
+    return [ClaudeGuardNative.ExitProbe]::ParseTrace('claude.ai', "ip=203.0.113.99`nloc=SG`ncolo=SIN`n", 40)
 }
 $mismatchRes = [ClaudeGuardNative.ExitProbe]::CheckWithProbe($retryPolicy, $true, 0, $mismatchProbe)
 Assert-Case ($mismatchRes.Ok -and -not $mismatchRes.PolicyAllowed -and $script:mismatchCalls -eq 1 -and
@@ -364,27 +369,31 @@ try {
     Assert-Case (-not $testSocket.IsBound) 'Rejected interface bindings leave the socket unbound without sending traffic.'
 } finally { $testSocket.Dispose() }
 
-# Exercise real Windows socket interface pinning without connecting or sending a packet.
-$sourceInterface = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {
-    $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback' -and
-    @($_.GetIPProperties().UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' }).Count
-}) | Select-Object -First 1
-if ($sourceInterface) {
-    $sourceIp = @($sourceInterface.GetIPProperties().UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' })[0].Address
-    $sourceIndex = $sourceInterface.GetIPProperties().GetIPv4Properties().Index
-    $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,
-        [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
-    try {
-        Assert-Throws { $bindToInterface.Invoke($null, [object[]]@($socket, $sourceIp, ($sourceIndex + 1), $sourceInterface.Id)) } 'identity changed'
-        Assert-Throws { $bindToInterface.Invoke($null, [object[]]@($socket, $sourceIp, $sourceIndex, ([guid]::NewGuid().ToString()))) } 'identity changed'
-        $null = $bindToInterface.Invoke($null, [object[]]@($socket, $sourceIp, $sourceIndex, $sourceInterface.Id))
-        $pinnedIndex = $socket.GetSocketOption([Net.Sockets.SocketOptionLevel]::IP, [Net.Sockets.SocketOptionName]31)
-        Assert-Case (
-            $pinnedIndex -eq $sourceIndex -and $socket.IsBound -and
-            $socket.LocalEndPoint.Address.Equals($sourceIp) -and -not $socket.Connected
-        ) 'Windows reports the exact verified interface index and source bind without an external connection.'
-    } finally { $socket.Dispose() }
-} else { Write-Output 'SKIP: No active non-loopback IPv4 interface for the socket binding check.' }
+if ($Isolated) {
+    Write-Output 'SKIP: Isolated mode does not bind to a host network interface.'
+} else {
+    # Exercise real Windows socket interface pinning without connecting or sending a packet.
+    $sourceInterface = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {
+        $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback' -and
+        @($_.GetIPProperties().UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' }).Count
+    }) | Select-Object -First 1
+    if ($sourceInterface) {
+        $sourceIp = @($sourceInterface.GetIPProperties().UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' })[0].Address
+        $sourceIndex = $sourceInterface.GetIPProperties().GetIPv4Properties().Index
+        $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,
+            [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
+        try {
+            Assert-Throws { $bindToInterface.Invoke($null, [object[]]@($socket, $sourceIp, ($sourceIndex + 1), $sourceInterface.Id)) } 'identity changed'
+            Assert-Throws { $bindToInterface.Invoke($null, [object[]]@($socket, $sourceIp, $sourceIndex, ([guid]::NewGuid().ToString()))) } 'identity changed'
+            $null = $bindToInterface.Invoke($null, [object[]]@($socket, $sourceIp, $sourceIndex, $sourceInterface.Id))
+            $pinnedIndex = $socket.GetSocketOption([Net.Sockets.SocketOptionLevel]::IP, [Net.Sockets.SocketOptionName]31)
+            Assert-Case (
+                $pinnedIndex -eq $sourceIndex -and $socket.IsBound -and
+                $socket.LocalEndPoint.Address.Equals($sourceIp) -and -not $socket.Connected
+            ) 'Windows reports the exact verified interface index and source bind without an external connection.'
+        } finally { $socket.Dispose() }
+    } else { Write-Output 'SKIP: No active non-loopback IPv4 interface for the socket binding check.' }
+}
 
 # --- 4c. DesktopHygiene scan, MCP-safe quarantine, restore, and shortcut creation ---
 $hygieneRoot = Join-Path ([IO.Path]::GetTempPath()) ('desktop-hygiene-fixture-' + [guid]::NewGuid().ToString('N'))
@@ -408,7 +417,7 @@ try {
     $storeEnabled = $startupType.GetMethod('IsStoreStartupEnabled', $staticNonPublic)
     $programFiles = [Environment]::GetFolderPath('ProgramFiles')
     $localApps = [Environment]::GetFolderPath('LocalApplicationData')
-    $tray = '"' + (Join-Path $programFiles 'Claude Guard Native\2.1.2\ClaudeGuardNative.exe') + '"'
+    $tray = '"' + (Join-Path $programFiles 'Claude Guard Native\2.1.2.16\ClaudeGuardNative.exe') + '"'
     $prewarm = $tray + ' --prewarm'
     $migrate = [ClaudeGuardNative.DesktopHygiene].Assembly.GetType('ClaudeGuardNative.GuardEngine').GetMethod('ShouldMigrateTray', $staticNonPublic)
     $installRoot = [IO.Path]::Combine($programFiles, 'Claude Guard Native')
@@ -628,8 +637,12 @@ try {
         [IO.File]::ReadAllText((Join-Path $interruptedCache 'blob.bin')) -ceq 'published-cache-data'
     ) 'An interrupted manifest recovers a published payload even before finalization.'
 
-    $createdLnk = [ClaudeGuardNative.DesktopHygiene]::CreateGuardedShortcut($consoleExe, $shortcutOut)
-    Assert-Case ([IO.File]::Exists($createdLnk) -and (Get-Item -LiteralPath $createdLnk).Length -gt 0) 'CreateGuardedShortcut creates a valid Windows .lnk shortcut.'
+    if ($Isolated) {
+        Write-Output 'SKIP: Isolated mode does not create Windows shortcuts.'
+    } else {
+        $createdLnk = [ClaudeGuardNative.DesktopHygiene]::CreateGuardedShortcut($consoleExe, $shortcutOut)
+        Assert-Case ([IO.File]::Exists($createdLnk) -and (Get-Item -LiteralPath $createdLnk).Length -gt 0) 'CreateGuardedShortcut creates a valid Windows .lnk shortcut.'
+    }
 } finally {
     if ([IO.Directory]::Exists($hygieneRoot)) { [IO.Directory]::Delete($hygieneRoot, $true) }
 }
@@ -675,7 +688,7 @@ try {
 Add-Type -AssemblyName PresentationFramework
 $instanceNonPublic = [Reflection.BindingFlags]::Instance -bor [Reflection.BindingFlags]::NonPublic
 $windowType = $guardAssembly.GetType('ClaudeGuardNative.GuardMainWindow', $true)
-$windowConstructor = $windowType.GetConstructor($instanceNonPublic, $null, [type[]]@([bool]), $null)
+. (Join-Path $PSScriptRoot 'SwissUiFixture.ps1')
 $recordCheck = $windowType.GetMethod('RecordCheckCompletion', $instanceNonPublic)
 $redraw = $windowType.GetMethod('SyncVisualState', $instanceNonPublic)
 $localize = $windowType.GetMethod('ApplyLocalization', $instanceNonPublic)
@@ -689,7 +702,8 @@ $prefs.Language = 'en'
 $window = $null
 try {
     # Keep the window unloaded, so no session polling or host checks run.
-    $window = $windowConstructor.Invoke([object[]]@($false))
+    $ui = New-SwissFixture -Assembly $guardAssembly -ConsoleExe $consoleExe
+    $window = $ui.Window
     $overview = $windowType.GetField('overviewPage', $instanceNonPublic).GetValue($window)
     $timestamp = $overview.GetType().GetField('lastCheckedText', $instanceNonPublic).GetValue($overview)
     $makeResult = $guardAssembly.GetType('ClaudeGuardNative.GuardResult').GetMethod('Failure', $staticNonPublic)
@@ -700,6 +714,10 @@ try {
     $blocked.Ok = $true
     $monitor = $makeResult.Invoke($null, [object[]]@('Fixture monitored'))
     $monitor.SessionMonitored = $true
+    $monitor.Ok = $true
+    $monitor.Route = 'VPN route verified'
+    $monitor.Firewall = 'Effective blocks verified'
+    $monitor.ExitStatus = 'Verified'
     $first = [DateTime]::new(2026, 1, 1, 4, 5, 6, [DateTimeKind]::Utc)
     $second = $first.AddMinutes(3)
     $third = $second.AddMinutes(3)
@@ -760,6 +778,9 @@ try {
     $headline = $pageType.GetField('headline', $instanceNonPublic).GetValue($overview)
     $subtitle = $pageType.GetField('subtitle', $instanceNonPublic).GetValue($overview)
     $cliHint = $pageType.GetField('cliHint', $instanceNonPublic).GetValue($overview)
+    $details = $pageType.GetField('diagnosticText', $instanceNonPublic).GetValue($overview)
+    $regionalSummary = $pageType.GetField('regionalSummary', $instanceNonPublic).GetValue($overview)
+    $checkButton = $pageType.GetField('checkBtn', $instanceNonPublic).GetValue($overview)
     $desktopButton = $pageType.GetField('openDesktopBtn', $instanceNonPublic).GetValue($overview)
     $cliButton = $pageType.GetField('openCliBtn', $instanceNonPublic).GetValue($overview)
     $configureButton = $pageType.GetField('configureBtn', $instanceNonPublic).GetValue($overview)
@@ -790,8 +811,7 @@ try {
             $clientResult.Message = 'No running Claude Desktop or CLI sessions were found.'
             $lastResult.SetValue($window, $clientResult)
             $null = $redraw.Invoke($window, $null)
-            $findSibling = $guardAssembly.GetType('ClaudeGuardNative.GuardEngine').GetMethod('FindSiblingConsole', $staticNonPublic)
-            $hasConsole = $null -ne $findSibling.Invoke($null, $null)
+            $hasConsole = [IO.File]::Exists($ui.Data.ConsolePath)
             $cachedHeadline = if ($hasConsole) { 'Ready to launch Claude Code' } else { 'Guard console required' }
             Assert-Case ($cliButton.IsEnabled -eq $hasConsole -and -not $desktopButton.IsEnabled -and $headline.Text -ceq $cachedHeadline) 'A cached stop result preserves CLI-only readiness subject to the Guard console being present.'
         }
@@ -800,6 +820,23 @@ try {
     $null = $pageLocalize.Invoke($overview, $null)
     Assert-Case ($cliHint.Text -like '*claude.exe*' -and $cliHint.Text -notlike '*could not be verified*') 'Overview renders PATH rejection guidance in Chinese.'
     $prefs.Language = 'en'
+    $null = $pageLocalize.Invoke($overview, $null)
+
+    $compatibleStatus = [pscustomobject]@{
+        Ok = $true; Ready = $true; CanRepair = $false; CanConfigure = $true; ExitCode = 0
+        Route = 'VPN route verified'; Firewall = 'Effective blocks verified'; Claude = 'Not checked'
+        ExitStatus = 'Verified'; TimeZoneStatus = 'Matched'; Message = 'Fixture Overview status'
+        DesktopReady = $true; CliReady = $true; CliDiscovery = 'Verified'; RegionalStatus = 'Allowed'
+        WindowsDisplayLanguage = 'zh-SG'; WindowsUiResourceLanguage = 'zh-SG'
+        RegionalMessage = 'Windows uses the Singapore Chinese display language.'
+    }
+    $compatibleResult = $readResult.Invoke($null, [System.Management.Automation.PSObject[]]@($compatibleStatus))
+    $null = $update.Invoke($overview, [object[]]@($compatibleResult, $null, $null, $true, $null, $null, $false))
+    Assert-Case (
+        $desktopButton.IsEnabled -and $cliButton.IsEnabled -and
+        $regionalSummary.Text -like '*Singapore Chinese*zh-SG*' -and
+        $details.Text -like '*Windows uses the Singapore Chinese display language.*'
+    ) 'Overview shows the actual display language when Singapore compatibility allows a verified launch.'
 
     $ready.DesktopReady = $false
     $ready.CliReady = $true
@@ -822,12 +859,12 @@ try {
     Assert-Case ($alertButton.Content -ceq 'Open exit policy') 'A policy mismatch offers the configured policy.'
     $ready.ExitStatus = 'Probe failed'
     $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null, $false))
-    Assert-Case ($headline.Text -like '*public exit probe failed*' -and $alertButton.Content -ceq 'Re-check') 'A probe failure offers a retry in the same Overview.'
+    Assert-Case ($headline.Text -like '*public exit probe failed*' -and $checkButton.IsEnabled -and $checkButton.Content -ceq 'Re-check') 'A probe failure offers a retry in the same Overview.'
 
     $launchFailure = $makeResult.Invoke($null, [object[]]@('Windows could not create process in job: Access is denied.'))
     $launchFailure.GuardReason = 'unavailable'
     $null = $update.Invoke($overview,[object[]]@($launchFailure,$null,$null,$true,$null,$null, $false))
-    Assert-Case ($headline.Text -ceq 'Windows could not start the guarded application' -and $subtitle.Text -like '*Access is denied*' -and -not $desktopButton.IsEnabled) 'An OS launch rejection shows its real reason rather than claiming the VPN is down.'
+    Assert-Case ($headline.Text -ceq 'Windows could not start the guarded application' -and $details.Text -like '*Access is denied*' -and $subtitle.Text -like '*Windows error*' -and -not $desktopButton.IsEnabled) 'An OS launch rejection shows its real reason rather than claiming the VPN is down.'
     $launchFailure.GuardReason = 'capacity'
     $null = $update.Invoke($overview,[object[]]@($launchFailure,$null,$null,$true,$null,$null, $false))
     $adapterStatus = $pageType.GetField('valAdapterMain', $instanceNonPublic).GetValue($overview)
@@ -845,10 +882,9 @@ try {
     $observed.ExitStatus = 'Verified'
     $observed.TimeZoneStatus = 'Matched'
     $null = $update.Invoke($overview, [object[]]@($observed,$null,$null,$true,$null,$null, $false))
-    $alertStrip = $pageType.GetField('alertStrip', $instanceNonPublic).GetValue($overview)
     Assert-Case ($headline.Text -ceq 'Claude Desktop is guarded by another Guard instance' -and $desktopButton.IsEnabled -and
         $desktopButton.Content -ceq 'Show Claude Desktop' -and $cliButton.IsEnabled -and
-        $alertStrip.Visibility.ToString() -ceq 'Collapsed') 'An authenticated peer Desktop can be focused and does not block new CLI terminals.'
+        $alertButton.Visibility.ToString() -ceq 'Collapsed') 'An authenticated peer Desktop can be focused and does not block new CLI terminals.'
 
     $observed.SessionMonitored = $true
     $lastResult.SetValue($window, $observed)
@@ -856,8 +892,7 @@ try {
     $null = $redraw.Invoke($window, $null)
     $trayDesktop = $windowType.GetField('trayOpenDesktopItem', $instanceNonPublic).GetValue($window)
     $trayCli = $windowType.GetField('trayOpenCliItem', $instanceNonPublic).GetValue($window)
-    $findSibling = $guardAssembly.GetType('ClaudeGuardNative.GuardEngine').GetMethod('FindSiblingConsole', $staticNonPublic)
-    $hasConsole = $null -ne $findSibling.Invoke($null, $null)
+    $hasConsole = [IO.File]::Exists($ui.Data.ConsolePath)
     Assert-Case ($desktopButton.IsEnabled -and $trayDesktop.Enabled -and $trayDesktop.Text -ceq 'Show Claude Desktop' -and
         $cliButton.IsEnabled -eq $hasConsole -and $trayCli.Enabled -eq $hasConsole) 'The active Desktop monitor and its tray allow the same verified actions.'
 
@@ -892,27 +927,60 @@ try {
     $identityFailure.ProcessIdentityFailure = $true
     $identityFailure.ShutdownStatus = 'Unconfirmed'
     $routeLabel = $pageType.GetField('valAdapterMain', $instanceNonPublic).GetValue($overview)
+    $cells = $pageType.GetField('cells', $instanceNonPublic).GetValue($overview)
+    $tunnelReading = $cells[3].GetType().GetField('value', $instanceNonPublic).GetValue($cells[3])
     $null = $update.Invoke($overview, [object[]]@($identityFailure, $null, $null, $true, $null, $null, $false))
     Assert-Case ($headline.Text -ceq 'Claude process identity could not be verified' -and
         $subtitle.Text -like '*whether every Claude process stopped*' -and $routeLabel.Text -ceq 'Unchecked' -and
-        $alertButton.Content -ceq 'Re-check' -and -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) `
+        $checkButton.IsEnabled -and $checkButton.Content -ceq 'Re-check' -and -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) `
         'Overview shows a process identity failure and unconfirmed shutdown without claiming the VPN disconnected.'
+
+    $firewallMessage = 'The recorded Windows Firewall rules no longer cover every required application and interface.'
+    $firewallFailure = $makeResult.Invoke($null, [object[]]@($firewallMessage))
+    $firewallFailure.GuardReason = 'firewall-coverage'
+    $firewallFailure.Route = 'VPN route verified'
+    $firewallFailure.VpnName = 'Fixture Tunnel'
+    $firewallFailure.ShutdownStatus = 'Confirmed'
+    $firewallLabel = $cells[5].GetType().GetField('value', $instanceNonPublic).GetValue($cells[5])
+    $null = $update.Invoke($overview, [object[]]@($firewallFailure, $null, $null, $true, $null, $null, $false))
+    Assert-Case ($headline.Text -like '*firewall coverage incomplete*' -and $firewallLabel.Text -ceq 'Coverage incomplete' -and
+        $tunnelReading.Text -ceq 'Full tunnel verified' -and $adapterStatus.Text -ceq 'Fixture Tunnel' -and
+        $pageType.GetField('detailsButton', $instanceNonPublic).GetValue($overview).Visibility.ToString() -ceq 'Visible' -and
+        $details.Text.Contains($firewallMessage) -and
+        -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) `
+        'Overview shows the firewall cutoff and the verified VPN while both launch controls stay blocked.'
+
+    $firewallFailure.Route = 'Not checked'
+    $firewallFailure.VpnName = ''
+    $null = $update.Invoke($overview, [object[]]@($firewallFailure, $null, $null, $true, $null, $null, $false))
+    Assert-Case ($headline.Text -like '*firewall coverage incomplete*' -and $tunnelReading.Text -ceq 'Unchecked' -and
+        $adapterStatus.Text -ceq 'Unchecked' -and -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) `
+        'An unchecked route stays neutral when firewall coverage failed.'
+
+    $routeFailure = $makeResult.Invoke($null, [object[]]@('The Internet route no longer uses the saved VPN.'))
+    $routeFailure.Route = 'Unverified'
+    $null = $update.Invoke($overview, [object[]]@($routeFailure, $null, $null, $true, $null, $null, $false))
+    Assert-Case ($headline.Text -like '*VPN / TUN route could not be verified*' -and $routeLabel.Text -ceq 'Route unverified' -and
+        $details.Text.Contains($routeFailure.Message) -and $tunnelReading.Text -ceq 'Route unverified' -and -not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled) `
+        'A failed VPN check keeps its own blocked status and exact route error.'
 
     $ready.DesktopReady = $true
     $ready.CanRepair = $true
     $ready.Firewall = 'Repair required'
     $faultCases = @(
-        @{ Name = 'a known route fault'; Route = 'Unverified'; Proxy = 'None'; Exit = 'Not checked' }
-        @{ Name = 'an explicit proxy conflict'; Route = 'VPN route verified'; Proxy = 'AutoDetect'; Exit = 'Not checked' }
-        @{ Name = 'a policy rejection'; Route = 'VPN route verified'; Proxy = 'None'; Exit = 'Policy mismatch' }
-        @{ Name = 'a failed exit probe'; Route = 'VPN route verified'; Proxy = 'None'; Exit = 'Probe failed' }
+        @{ Name = 'a known route fault'; Route = 'Unverified'; Proxy = 'None'; Exit = 'Not checked'; Title = 'VPN / TUN route could not be verified' }
+        @{ Name = 'an explicit proxy conflict'; Route = 'VPN route verified'; Proxy = 'AutoDetect'; Exit = 'Not checked'; Title = 'Windows system proxy conflict' }
+        @{ Name = 'a policy rejection'; Route = 'VPN route verified'; Proxy = 'None'; Exit = 'Policy mismatch'; Title = 'Public exit policy mismatch' }
+        @{ Name = 'a failed exit probe'; Route = 'VPN route verified'; Proxy = 'None'; Exit = 'Probe failed'; Title = 'Public exit probe failed' }
     )
     foreach ($fault in $faultCases) {
         $ready.Route = $fault.Route
         $ready.ProxyIssue = $fault.Proxy
         $ready.ExitStatus = $fault.Exit
         $null = $update.Invoke($overview, [object[]]@($ready, $null, $null, $true, $null, $null, $false))
-        Assert-Case (-not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled -and $headline.Text -like 'Launch blocked*') "Overview blocks both launch controls with CanRepair and $($fault.Name)."
+        $verdict = $pageType.GetField('statusChipText', $instanceNonPublic).GetValue($overview)
+        Assert-Case (-not $desktopButton.IsEnabled -and -not $cliButton.IsEnabled -and $verdict.Text -ceq 'Launch blocked' -and
+            $headline.Text -ceq $fault.Title) "Overview names the fault and blocks both launch controls with CanRepair and $($fault.Name)."
     }
     $ready.ExitStatus = 'Not checked'
     $ready.Firewall = 'Unverified'

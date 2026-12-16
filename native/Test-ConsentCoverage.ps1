@@ -1,3 +1,4 @@
+# Documentation addresses in the fixtures are synthetic and do not identify a live exit.
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $parseErrors = $null

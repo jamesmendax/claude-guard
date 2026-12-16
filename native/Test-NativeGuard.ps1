@@ -1,6 +1,7 @@
+# Documentation addresses in the fixtures are synthetic and do not identify a live exit.
 #Requires -Version 5.1
 [CmdletBinding()]
-param()
+param([string]$BuildDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
 if (-not ('ClaudeGuardNative.GuardMutex' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'GuardMutex.cs') }
@@ -43,6 +44,7 @@ function Reset-Fixture {
     $script:Rules[$script:OldRule] = 'Outbound Block'
     $script:RulePrograms = @{ $script:OldRule = $script:FixtureExe }
     $script:ExistingProgram = $null
+    $script:HiddenInstalledProgram = $null
     $script:FailStagedVerification = $false
     $script:DailyPresent = $false
     $script:Started = $false
@@ -125,7 +127,7 @@ function Invoke-GuardExitCheck($Policy, [bool]$AllowRetry, [string]$LocalIpv4) {
     if ($script:FailExitDuringSession -and $script:ExitChecks -ge 2) {
         return [pscustomobject]@{
             Ok = $true; PolicyAllowed = $false; Ip = '203.0.113.99'; MaskedIp = '203.0.*.*'
-            Country = 'CN'; Colo = 'PVG'; Message = 'Blocked: observed country drifted.'
+            Country = 'SG'; Colo = 'SIN'; Message = 'Blocked: observed country drifted.'
             FailureStage = 'Policy'; Attempts = 1
         }
     }
@@ -179,25 +181,28 @@ function Get-GuardInventory {
 }
 
 function Test-GuardAnthropicSignature([string]$Path) { $Path -eq $script:FixtureExe }
+function Test-GuardRecordedProgramExists([string]$Path) { $Path -eq $script:HiddenInstalledProgram }
 
 function Get-GuardFirewallKey([string]$Alias, [string]$Program, [string]$Package, [string]$RemoteAddress) {
     "$Alias|$Program|$Package|$RemoteAddress"
 }
 
 function Get-GuardReusableRules($Specifications, [string[]]$CandidateNames) {
-    if (!$script:FailSecondCreate -and $CandidateNames -contains $script:OldRule -and
-        $script:Rules[$script:OldRule] -eq 'Outbound Block') {
-        [pscustomobject]@{
-            Name = $script:OldRule
-            Key = Get-GuardFirewallKey 'Fixture Ethernet' $script:FixtureExe '' 'Any'
+    if ($script:FailSecondCreate) { return }
+    foreach ($name in $CandidateNames) {
+        $program = $script:RulePrograms[$name]
+        if ($program -and $program -in $Specifications.Program -and $script:Rules[$name] -eq 'Outbound Block') {
+            [pscustomobject]@{
+                Name = $name
+                Key = Get-GuardFirewallKey 'Fixture Ethernet' $program '' 'Any'
+            }
         }
     }
 }
 
 function Get-GuardSpecifications($Inventory, $Adapters) {
-    [pscustomobject]@{ Alias = 'Fixture Ethernet'; Program = $script:FixtureExe }
-    if ($script:NewProgram) {
-        [pscustomobject]@{ Alias = 'Fixture Ethernet'; Program = $script:NewProgram }
+    foreach ($program in (@($Inventory.Programs) + $script:NewProgram | Where-Object { $_ } | Select-Object -Unique)) {
+        [pscustomobject]@{ Alias = 'Fixture Ethernet'; Program = $program }
     }
     if ($script:FailSecondCreate) {
         [pscustomobject]@{ Alias = 'Any'; Program = $script:FixtureExe; RemoteAddress = '::/0' }
@@ -484,7 +489,21 @@ Assert-Check (-not $status.Ready -and $status.TimeZoneStatus -ceq 'Mismatch') 'C
 Reset-Fixture
 $script:FixtureState = $null
 $status = Get-GuardNativeStatus
-Assert-Check (-not $status.Ready -and $status.CanConfigure) 'Missing state requires setup before launch.'
+Assert-Check (-not $status.Ready -and $status.CanConfigure -and $status.FirewallSetupReason -ceq 'FirstSetup') 'Missing state requires setup before launch.'
+
+Reset-Fixture
+$script:FixtureState.VpnGuid = 'e66722c7-d6e4-460c-b254-22c1abb25e45'
+foreach ($checkMode in 'StatusOverview', 'StatusCli') {
+    $status = & { $Mode = $checkMode; & $statusDispatch }
+    Assert-Check (
+        $status.Firewall -ceq 'Setup required' -and $status.FirewallSetupReason -ceq 'AdapterChanged' -and
+        $status.Route -ceq 'VPN route verified' -and $status.ProxyIssue -ceq 'None' -and
+        $status.VpnName -ceq 'Fixture Wintun VPN' -and $status.RegionalStatus -ceq 'Allowed' -and
+        $status.CanConfigure -and -not $status.CanRepair -and -not $status.Ready -and
+        $status.RunningClaudeCount -eq 0 -and $status.ExitStatus -ceq 'Not checked' -and
+        $script:ExitChecks -eq 0 -and $script:WriteCount -eq 0 -and $script:CreateCount -eq 0
+    ) "$checkMode distinguishes a different adapter ID from first setup without trusting its name or probing the exit."
+}
 
 Reset-Fixture
 $script:Rules.Remove($script:OldRule)
@@ -791,9 +810,20 @@ Assert-Check (
     $script:CreateCount -eq 0 -and $script:WriteCount -eq 0
 ) 'Launch-time repair cannot silently switch to another VPN.'
 
-$core = Join-Path $PSScriptRoot '.build\NetworkCore.ps1'
+$core = Join-Path $BuildDirectory 'NetworkCore.ps1'
 $coreErrors = $null
-$coreAst = [System.Management.Automation.Language.Parser]::ParseFile($core, [ref]$tokens, [ref]$coreErrors)
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    # The distributable pair contains the generated core. Inspect it without
+    # activating any compiled Guard types in this fixture's runspace.
+    $package = Join-Path $BuildDirectory 'ClaudeGuardNativeConsole-2.1.2.16-x64.exe'
+    $image = [Reflection.Assembly]::ReflectionOnlyLoadFrom((Resolve-Path -LiteralPath $package).Path)
+    $reader = [IO.StreamReader]::new($image.GetManifestResourceStream('NetworkCore.ps1'))
+    try { $coreSource = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    $coreAst = [System.Management.Automation.Language.Parser]::ParseInput($coreSource, [ref]$tokens, [ref]$coreErrors)
+} else {
+    # PowerShell 7 runs against the matching generated script in the build directory.
+    $coreAst = [System.Management.Automation.Language.Parser]::ParseFile($core, [ref]$tokens, [ref]$coreErrors)
+}
 if ($coreErrors.Count) { throw ($coreErrors | Out-String) }
 $escaping = $coreAst.Find({
     param($node)
@@ -836,6 +866,19 @@ Assert-Check (
 
 Reset-Fixture
 $script:NewProgram = 'C:\NativeGuardFixture\Updated\Claude.exe'
+$script:HiddenInstalledProgram = 'C:\NativeGuardFixture\Cli\claude.exe'
+$script:FixtureState.Rules += $obsoleteRule
+$script:Rules[$obsoleteRule] = 'Outbound Block'
+$script:RulePrograms[$obsoleteRule] = $script:HiddenInstalledProgram
+$retained = Set-GuardNativeProtection -Refresh
+Assert-Check (
+    $retained.Ok -and $script:CreateCount -eq 1 -and $script:FixtureState.Rules.Count -eq 3 -and
+    $script:FixtureState.Rules -contains $obsoleteRule -and $script:RemovedRules.Count -eq 0 -and
+    $script:HiddenInstalledProgram -notin (Get-GuardInventory).Programs
+) 'Refresh retains recorded protection for an installed CLI that is missing from its PATH.'
+
+Reset-Fixture
+$script:NewProgram = 'C:\NativeGuardFixture\Updated\Claude.exe'
 $script:ExistingProgram = 'E:\NativeGuardFixture\Previous\Claude.exe'
 $script:Rules[$obsoleteRule] = 'Outbound Block'
 $script:RulePrograms[$obsoleteRule] = $script:ExistingProgram
@@ -873,6 +916,10 @@ $script:Rules[$obsoleteRule] = 'Outbound Block'
     }
     Assert-Throws { Set-GuardNativeProtection } 'A guarded session is already running'
     Assert-Throws { Remove-GuardNativeProtection } 'A guarded session is already running'
+    $deferred = Set-GuardNativeProtection -Refresh -Background
+    Assert-Check ($deferred.Ok -and -not $deferred.Ready -and $deferred.GuardReason -eq 'maintenance-deferred' -and
+        $script:WriteCount -eq 0 -and $script:CreateCount -eq 0 -and $script:RemovedRules.Count -eq 0
+    ) 'A scheduled refresh defers under a session lock without changing rules or issuing evidence.'
     $refreshed = Set-GuardNativeProtection -Refresh
     Assert-Check (
         $refreshed.Ok -and $script:WriteCount -eq 1 -and $script:CreateCount -eq 1 -and
@@ -1115,12 +1162,12 @@ Reset-Fixture
 $script:MockExitPolicy = [pscustomobject]@{ Enabled = $true; MonitorIntervalSeconds = 45 }
 $script:MockExitResult = [pscustomobject]@{
     Ok = $true; PolicyAllowed = $false; Ip = '203.0.113.99'; MaskedIp = '203.0.*.*'
-    Country = 'CN'; Colo = 'PVG'; Message = 'Blocked: country outside allowlist.'
+    Country = 'SG'; Colo = 'SIN'; Message = 'Blocked: country outside allowlist.'
 }
 $status = Get-GuardNativeStatus
 Assert-Check (
     -not $status.Ready -and $status.ExitStatus -ceq 'Policy mismatch' -and
-    $status.ExitMaskedIp -ceq '203.0.*.*' -and $status.ExitCountry -ceq 'CN'
+    $status.ExitMaskedIp -ceq '203.0.*.*' -and $status.ExitCountry -ceq 'SG'
 ) 'Enabled exit policy mismatch blocks launch readiness and reports masked IPv4.'
 Assert-Throws { Invoke-GuardNativeDesktop } 'country outside allowlist'
 Assert-Check (-not $script:Started) 'Launch refuses to start Claude when pre-launch exit policy fails.'
@@ -1495,6 +1542,27 @@ $script:Started = $true
         Assert-Throws { Stop-GuardClaudeSessions } 'Fixture shutdown failed.'
         Assert-Check $script:ManualRootHandle.Disposed 'Manual stop disposes the verified handle when shutdown fails.'
     }
+}
+
+& {
+    Reset-Fixture
+    $script:AdmissionCoverageChecks = 0
+    function Assert-GuardNativeCoverage {
+        $script:AdmissionCoverageChecks++
+        if ($script:AdmissionCoverageChecks -eq 2) {
+            $failure = [InvalidOperationException]::new('A new Claude program appeared during admission.')
+            $failure.Data['NewProgramCoverageMissing'] = $true
+            throw $failure
+        }
+    }
+    $failure = $null
+    try { $null = Invoke-GuardNativeDesktop }
+    catch { $failure = $_.Exception }
+    Assert-Check (
+        $failure -and $failure.Data['CanRepair'] -and $failure.Data['RetryAfterRepair'] -and
+        $failure.Data['GuardReason'] -ceq 'firewall-coverage' -and $failure.Data['Route'] -ceq 'VPN route verified' -and
+        $failure.Data['ShutdownStatus'] -ceq 'NotAttempted' -and -not $script:Started
+    ) 'A new program during the final admission check requests repair before starting Claude and preserves the verified route.'
 }
 
 Write-Output "$script:Passed offline Native Guard checks passed."

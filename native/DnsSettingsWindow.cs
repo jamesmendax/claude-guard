@@ -48,7 +48,6 @@ namespace ClaudeGuardNative
         {
             Text = UiStrings.T(Title, "加密 DNS");
             SwissDialog.Style(this, 426);
-            AutoScaleMode = AutoScaleMode.Font;
             StartPosition = FormStartPosition.CenterParent;
             MinimumSize = SizeFromClientSize(new Size(552, 395));
             MaximizeBox = false;
@@ -59,47 +58,67 @@ namespace ClaudeGuardNative
                 Dock = DockStyle.Fill,
                 Padding = new Padding(24),
                 ColumnCount = 1,
-                RowCount = 8
+                RowCount = 4
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.Controls.Add(SwissDialog.Section(Text, this), 0, 0);
+
+            var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
+            var content = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 6
+            };
+            content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            scroll.Controls.Add(content);
+            layout.Controls.Add(scroll, 0, 1);
+            layout.Controls.Add(SwissDialog.FooterRule(), 0, 2);
+
             var intro = new Label
             {
-                Dock = DockStyle.Fill,
+                ForeColor = SwissDialog.Muted,
+                Margin = new Padding(3, 0, 3, 15),
                 Text = UiStrings.T("Use DNS-over-HTTPS for a resolver already assigned to a Windows network adapter. " +
                     "The change applies wherever Windows uses that resolver.",
                     "为 Windows 网卡已分配的解析器启用 DNS-over-HTTPS。所有使用该解析器的 Windows 连接都会受到影响。")
             };
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 55));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.Controls.Add(SwissDialog.Section(Text, this), 0, 0);
-            layout.Controls.Add(intro, 0, 1);
-            layout.Controls.Add(new Label { Text = UiStrings.T("Windows &resolver", "Windows 解析器(&R)"), AutoSize = true }, 0, 2);
+            SwissDialog.WrapText(intro, scroll);
+            content.Controls.Add(intro, 0, 0);
+            content.Controls.Add(new Label { Text = UiStrings.T("Windows &resolver", "Windows 解析器(&R)"), AutoSize = true }, 0, 1);
 
             resolvers.Dock = DockStyle.Fill;
             resolvers.DropDownStyle = ComboBoxStyle.DropDownList;
+            SwissDialog.StyleChoice(resolvers);
             resolvers.AccessibleName = UiStrings.T("Windows resolver", "Windows 解析器");
             resolvers.SelectedIndexChanged += delegate
             {
                 var resolver = resolvers.SelectedItem as Resolver;
                 fallback.Checked = resolver != null && resolver.AllowFallback;
+                if (!busy && resolver != null && String.IsNullOrEmpty(backupAddress))
+                    status.Text = SelectedResolverMessage(resolver);
                 UpdateControls();
             };
-            layout.Controls.Add(resolvers, 0, 3);
-            detail.Dock = DockStyle.Fill;
-            detail.AutoEllipsis = true;
-            layout.Controls.Add(detail, 0, 4);
+            content.Controls.Add(resolvers, 0, 2);
+            detail.AccessibleName = UiStrings.T("Resolver encryption details", "解析器加密详情");
+            detail.ForeColor = SwissDialog.Muted;
+            detail.Margin = new Padding(3, 6, 3, 8);
+            detail.MinimumSize = new Size(0, 40);
+            SwissDialog.WrapText(detail, scroll);
+            content.Controls.Add(detail, 0, 3);
             fallback.Text = UiStrings.T("Allow &unencrypted DNS if HTTPS fails", "HTTPS 失败时允许使用未加密的 DNS(&U)");
             fallback.AutoSize = true;
-            layout.Controls.Add(fallback, 0, 5);
-            status.Dock = DockStyle.Fill;
-            status.AutoEllipsis = true;
-            layout.Controls.Add(status, 0, 6);
+            content.Controls.Add(fallback, 0, 4);
+            status.AccessibleName = UiStrings.T("DNS settings status", "DNS 设置状态");
+            status.Margin = new Padding(3, 10, 3, 6);
+            SwissDialog.WrapText(status, scroll);
+            content.Controls.Add(status, 0, 5);
 
             var buttons = new FlowLayoutPanel
             {
@@ -111,8 +130,10 @@ namespace ClaudeGuardNative
             ConfigureButton(networkSettings, UiStrings.T("Open Windows &network settings", "打开 Windows 网络设置(&N)"), delegate { OpenNetworkSettings(); });
             SwissDialog.StyleButton(apply, true);
             buttons.Controls.AddRange(new Control[] { apply, restore, refresh, networkSettings });
-            layout.Controls.Add(buttons, 0, 7);
+            layout.Controls.Add(buttons, 0, 3);
             Controls.Add(layout);
+            ResumeLayout(false);
+            PerformLayout();
             UpdateControls();
             Shown += delegate { RefreshSettings(null); };
         }
@@ -123,6 +144,11 @@ namespace ClaudeGuardNative
             button.AutoSize = true;
             SwissDialog.StyleButton(button, false);
             button.Click += onClick;
+        }
+
+        private static string SelectedResolverMessage(Resolver resolver)
+        {
+            return UiStrings.T("Selected resolver  ", "已选解析器  ") + resolver.Address;
         }
 
         private void UpdateControls()
@@ -149,38 +175,43 @@ namespace ClaudeGuardNative
             if (preferredAddress == null && resolvers.SelectedItem != null)
                 preferredAddress = ((Resolver)resolvers.SelectedItem).Address;
             status.Text = UiStrings.T("Reading Windows DNS settings...", "正在读取 Windows DNS 设置…");
-            RunBackground(delegate { return RunDns("Read", null, null); }, delegate(Collection<PSObject> rows)
+            RunBackground(delegate { return RunDns("Read", null, null); },
+                delegate(Collection<PSObject> rows) { PresentResolvers(rows, preferredAddress); });
+        }
+
+        internal void PresentResolvers(Collection<PSObject> rows, string preferredAddress)
+        {
+            resolvers.Items.Clear();
+            backupAddress = null;
+            int selected = -1;
+            foreach (PSObject row in rows)
             {
-                resolvers.Items.Clear();
-                backupAddress = null;
-                int selected = -1;
-                foreach (PSObject row in rows)
+                string address = GetProperty<string>(row, "Address");
+                if (GetProperty<string>(row, "Kind") == "Backup")
                 {
-                    string address = GetProperty<string>(row, "Address");
-                    if (GetProperty<string>(row, "Kind") == "Backup")
-                    {
-                        backupAddress = address;
-                        continue;
-                    }
-                    var resolver = new Resolver
-                    {
-                        Address = address,
-                        Interfaces = GetProperty<string>(row, "Interfaces"),
-                        Template = GetProperty<string>(row, "Template"),
-                        AutoUpgrade = GetProperty<bool>(row, "AutoUpgrade"),
-                        AllowFallback = GetProperty<bool>(row, "AllowFallback")
-                    };
-                    int index = resolvers.Items.Add(resolver);
-                    if (address == preferredAddress)
-                        selected = index;
+                    backupAddress = address;
+                    continue;
                 }
-                resolvers.SelectedIndex = selected;
-                status.Text = !String.IsNullOrEmpty(backupAddress)
-                    ? UiStrings.T("Original settings saved for ", "已保存以下解析器的原始设置：") + backupAddress + "."
-                    : (resolvers.Items.Count > 0
-                        ? UiStrings.T("Select a resolver to review its settings.", "选择解析器以查看其设置。")
-                        : UiStrings.T("No assigned Windows resolver has a known HTTPS template. Choose a resolver in Windows network settings.", "当前分配的解析器均无已知的 HTTPS 模板。请在 Windows 网络设置中选择解析器。"));
-            });
+                var resolver = new Resolver
+                {
+                    Address = address,
+                    Interfaces = GetProperty<string>(row, "Interfaces"),
+                    Template = GetProperty<string>(row, "Template"),
+                    AutoUpgrade = GetProperty<bool>(row, "AutoUpgrade"),
+                    AllowFallback = GetProperty<bool>(row, "AllowFallback")
+                };
+                int index = resolvers.Items.Add(resolver);
+                if (address == preferredAddress)
+                    selected = index;
+            }
+            resolvers.SelectedIndex = selected;
+            status.Text = !String.IsNullOrEmpty(backupAddress)
+                ? UiStrings.T("Original settings saved for ", "已保存以下解析器的原始设置：") + backupAddress + "."
+                : selected >= 0 ? SelectedResolverMessage((Resolver)resolvers.SelectedItem)
+                : (resolvers.Items.Count > 0
+                    ? UiStrings.T("Select a resolver to review its settings.", "选择解析器以查看其设置。")
+                    : UiStrings.T("No assigned Windows resolver has a known HTTPS template. Choose a resolver in Windows network settings.", "当前分配的解析器均无已知的 HTTPS 模板。请在 Windows 网络设置中选择解析器。"));
+            UpdateControls();
         }
 
         private void RunBackground<T>(Func<T> work, Action<T> completed)
@@ -217,10 +248,12 @@ namespace ClaudeGuardNative
             var resolver = resolvers.SelectedItem as Resolver;
             if (resolver == null || !IsCanonicalAddress(resolver.Address))
                 return;
-            string message = "Enable DNS-over-HTTPS for " + resolver.Address + "?" + Environment.NewLine +
-                (fallback.Checked ? "Windows can use unencrypted DNS if HTTPS fails."
-                    : "DNS queries to this resolver can fail if its HTTPS service is unavailable.");
-            if (MessageBox.Show(this, message, Title, MessageBoxButtons.OKCancel, MessageBoxIcon.Question)
+            string message = UiStrings.T("Enable DNS-over-HTTPS for " + resolver.Address + "?",
+                "为 " + resolver.Address + " 启用 DNS-over-HTTPS？") + Environment.NewLine +
+                (fallback.Checked
+                    ? UiStrings.T("Windows can use unencrypted DNS if HTTPS fails.", "HTTPS 失败时，Windows 可以使用未加密的 DNS。")
+                    : UiStrings.T("DNS queries to this resolver can fail if its HTTPS service is unavailable.", "如果此解析器的 HTTPS 服务不可用，发往它的 DNS 查询可能失败。"));
+            if (MessageBox.Show(this, message, Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question)
                 != DialogResult.OK)
                 return;
             RequestAdmin("apply " + resolver.Address + (fallback.Checked ? " fallback" : " strict"));
@@ -228,8 +261,9 @@ namespace ClaudeGuardNative
 
         private void Restore()
         {
-            if (MessageBox.Show(this, "Restore the original encryption settings for " + backupAddress + "?",
-                Title, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
+            string message = UiStrings.T("Restore the original encryption settings for " + backupAddress + "?",
+                "还原 " + backupAddress + " 的原始加密设置？");
+            if (MessageBox.Show(this, message, Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
                 RequestAdmin("restore");
         }
 

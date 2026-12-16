@@ -7,9 +7,11 @@ using System.Management.Automation;
 using System.Management.Automation.Runspaces;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace ClaudeGuardNative
@@ -18,8 +20,10 @@ namespace ClaudeGuardNative
     public static class PreparedFirewallReader
     {
         private const byte Ping = 1, Profiles = 2, Coverage = 3, Shutdown = 4;
+        private const byte CoverageFirst = 5, CoverageSecond = 6, RebuildCoverage = 7;
         private const int MaxBytes = 1024 * 1024, MaxRows = 16384;
-        private const int RequestMs = 90000, TransferMs = 3000;
+        private const int RequestMs = 90000, TransferMs = 3000, SegmentRequestMs = 15000;
+        private const int DataPipeInstances = 8, StandardReplyBytes = 49, SegmentReplyBytes = 57;
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
         private static readonly Lazy<byte[]> Stamp = new Lazy<byte[]>(ReadStamp);
         private static int starting;
@@ -36,7 +40,7 @@ namespace ClaudeGuardNative
         private static string Installed(string leaf)
         {
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                "Claude Guard Native", GuardEngine.VersionText, leaf);
+                "Claude Guard Native", GuardEngine.DisplayVersion, leaf);
         }
 
         private sealed class Scope
@@ -227,6 +231,128 @@ namespace ClaudeGuardNative
             catch (Exception) { return false; }
         }
 
+        public static PendingCoverage BeginCoverage(string[] names, string[] aliases, string[] programs,
+            string[] packages, string[] remotes, bool[] enforced, Func<bool> monitorStopRequested)
+        {
+            return BeginCoverage(names, aliases, programs, packages, remotes, enforced, monitorStopRequested, 0);
+        }
+
+        public static PendingCoverage BeginCoverage(string[] names, string[] aliases, string[] programs,
+            string[] packages, string[] remotes, bool[] enforced, Func<bool> monitorStopRequested, int segment)
+        {
+            if (segment < 0 || segment > 2) return null;
+            try
+            {
+                if (monitorStopRequested != null && monitorStopRequested()) return null;
+                return new PendingCoverage(Pack(names, aliases, programs, packages, remotes, enforced), segment);
+            }
+            catch (Exception) { return null; }
+        }
+
+        public sealed class PendingCoverage
+        {
+            private const int LifetimeMs = SegmentRequestMs;
+            private int completeWaitMs;
+            private long liveDeadline = -1;
+            public int Segment { get; private set; }
+            public string Outcome { get; private set; }
+            public int ElapsedMs { get { return (int)Math.Min(999999L, age.ElapsedMilliseconds); } }
+            public int BudgetMs { get { return completeWaitMs; } }
+            public void ReserveFallback(int budgetMs)
+            {
+                // The live budget starts here, not when Complete starts polling.
+                // Time already spent in the queue counts against the original lifetime.
+                long elapsed = age.ElapsedMilliseconds;
+                long due = Math.Min(LifetimeMs, elapsed + Math.Max(0, budgetMs));
+                liveDeadline = liveDeadline < 0 ? due : Math.Min(liveDeadline, due);
+                completeWaitMs = (int)Math.Max(0L, liveDeadline - elapsed);
+            }
+            private bool Reject(string reason) { Outcome = reason; return false; }
+            private const int StopPollMs = 100;
+
+            private readonly byte[] snapshot;
+            private readonly Stopwatch age;
+            private readonly Task<bool> response;
+            private int consumed;
+            private long responseStart;
+            private bool policyRejected;
+            private long verifiedStart;
+
+            public long VerifiedStart { get { return Interlocked.Read(ref verifiedStart); } }
+
+            internal PendingCoverage(byte[] snapshot) : this(snapshot, 0) { }
+
+            internal PendingCoverage(byte[] snapshot, int segment)
+            {
+                byte op;
+                switch (segment)
+                {
+                    case 0: op = RebuildCoverage; break;
+                    case 1: op = CoverageFirst; break;
+                    case 2: op = CoverageSecond; break;
+                    default: throw new ArgumentOutOfRangeException("segment");
+                }
+                this.snapshot = snapshot;
+                Segment = segment;
+                Outcome = "Pending";
+                // Do not duplicate a slow in-flight segment with an immediate full scan.
+                completeWaitMs = segment == 0 ? 6000 : 12000;
+                age = Stopwatch.StartNew();
+                response = Task.Factory.StartNew(() =>
+                {
+                    long remaining = LifetimeMs - age.ElapsedMilliseconds;
+                    if (remaining <= 0) return false;
+                    long workerStarted;
+                    if (!Request(op, snapshot, out workerStarted, requestBudgetMs: (int)remaining,
+                        onRejected: delegate { policyRejected = true; })) return false;
+                    if (workerStarted <= 0) return false;
+                    responseStart = workerStarted;
+                    return true;
+                }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+            }
+
+            public bool Complete(string[] names, string[] aliases, string[] programs, string[] packages,
+                string[] remotes, bool[] enforced, Func<bool> monitorStopRequested)
+            {
+                if (Interlocked.Exchange(ref consumed, 1) != 0) return false;
+
+                var wait = Stopwatch.StartNew();
+                try
+                {
+                    if (monitorStopRequested != null && monitorStopRequested()) return Reject("Stopped");
+                    byte[] independent = Pack(names, aliases, programs, packages, remotes, enforced);
+                    if (independent.Length != snapshot.Length || !Matches(independent, 0, snapshot)) return Reject("Changed");
+                    long due = liveDeadline < 0 ? LifetimeMs : liveDeadline;
+
+                    while (!response.IsCompleted)
+                    {
+                        if (monitorStopRequested != null && monitorStopRequested()) return Reject("Stopped");
+                        long remaining = Math.Min(completeWaitMs - wait.ElapsedMilliseconds, due - age.ElapsedMilliseconds);
+                        if (remaining <= 0) return Reject("Timeout");
+                        response.Wait((int)Math.Min(StopPollMs, remaining));
+                    }
+
+                    if (monitorStopRequested != null && monitorStopRequested()) return Reject("Stopped");
+                    if (response.Status == TaskStatus.RanToCompletion && policyRejected) return Reject("Rejected");
+                    if (wait.ElapsedMilliseconds >= completeWaitMs || age.ElapsedMilliseconds >= due) return Reject("Timeout");
+                    if (response.Status != TaskStatus.RanToCompletion || !response.Result) return Reject("Unavailable");
+                    Interlocked.Exchange(ref verifiedStart, responseStart);
+                    Outcome = "Verified";
+                    return true;
+                }
+                catch (Exception) { return Reject("Unavailable"); }
+            }
+        }
+
+        // Bind the local worker to the exact same ordered rule and enforcement
+        // requirements as the cross-process reader. A digest is never a verdict.
+        public static string ScopeDigest(string[] names, string[] aliases, string[] programs, string[] packages,
+            string[] remotes, bool[] enforced)
+        {
+            using (var hash = SHA256.Create())
+                return BitConverter.ToString(hash.ComputeHash(Pack(names, aliases, programs, packages, remotes, enforced))).Replace("-", "");
+        }
+
         internal static byte[] Pack(string[] names, string[] aliases, string[] programs, string[] packages,
             string[] remotes, bool[] enforced)
         {
@@ -238,9 +364,23 @@ namespace ClaudeGuardNative
             using (var writer = new BinaryWriter(data, Utf8))
             {
                 writer.Write(names.Length);
-                foreach (string name in names) WriteValue(writer, name, 128);
+                // A provider can reorder rows without changing the rule contract.
+                // Keep duplicates and exact column values. Never sort columns separately.
+                string[] ids = (string[])names.Clone();
+                Array.Sort(ids, StringComparer.Ordinal);
+                foreach (string name in ids) WriteValue(writer, name, 128);
                 writer.Write(aliases.Length);
-                for (int i = 0; i < aliases.Length; i++)
+                int[] indices = new int[aliases.Length];
+                for (int j = 0; j < indices.Length; j++) indices[j] = j;
+                Array.Sort(indices, delegate(int a, int b)
+                {
+                    int order = String.CompareOrdinal(aliases[a], aliases[b]);
+                    if (order == 0) order = String.CompareOrdinal(programs[a], programs[b]);
+                    if (order == 0) order = String.CompareOrdinal(packages[a], packages[b]);
+                    if (order == 0) order = String.CompareOrdinal(remotes[a], remotes[b]);
+                    return order == 0 ? enforced[a].CompareTo(enforced[b]) : order;
+                });
+                foreach (int i in indices)
                 {
                     WriteValue(writer, aliases[i], 512);
                     WriteValue(writer, programs[i], 32767);
@@ -298,6 +438,14 @@ namespace ClaudeGuardNative
 
         private static bool Request(byte op, byte[] payload, Func<bool> monitorStopRequested = null)
         {
+            long unusedStart;
+            return Request(op, payload, out unusedStart, monitorStopRequested);
+        }
+
+        private static bool Request(byte op, byte[] payload, out long verifiedStart,
+            Func<bool> monitorStopRequested = null, int requestBudgetMs = RequestMs, Action onRejected = null)
+        {
+            verifiedStart = 0;
             try
             {
                 var scope = new Scope(false, op == Shutdown);
@@ -310,7 +458,7 @@ namespace ClaudeGuardNative
                     using (SafeProcessHandle process = scope.Peer(pipe, true, false, out high))
                     {
                         var clock = Stopwatch.StartNew();
-                        int budget = op == Ping || op == Shutdown ? 200 : RequestMs;
+                        int budget = op == Ping || op == Shutdown ? 200 : requestBudgetMs;
                         byte[] nonce = Guid.NewGuid().ToByteArray();
                         byte[] header = new byte[53];
                         header[0] = op;
@@ -319,12 +467,22 @@ namespace ClaudeGuardNative
                         Buffer.BlockCopy(BitConverter.GetBytes(payload == null ? 0 : payload.Length), 0, header, 49, 4);
                         Transfer(pipe, header, true, clock, budget);
                         if (payload != null) Transfer(pipe, payload, true, clock, budget);
-                        byte[] reply = new byte[49];
+                        bool timedCoverage = IsCoverageOperation(op);
+                        byte[] reply = new byte[timedCoverage ? SegmentReplyBytes : StandardReplyBytes];
                         Transfer(pipe, reply, false, clock, budget, monitorStopRequested);
-                        bool verified = reply[0] == 1 && Matches(reply, 1, Stamp.Value) && Matches(reply, 33, nonce);
+                        bool bound = Matches(reply, 1, Stamp.Value) && Matches(reply, 33, nonce);
+                        bool verified = reply[0] == 1 && bound;
+                        if (bound && timedCoverage && reply[0] == 2 && onRejected != null) onRejected();
                         Transfer(pipe, new byte[] { 1 }, true, clock, budget);
                         if (op == Shutdown) return verified && WaitForSingleObject(process, 2500) == 0;
-                        return verified && WaitForSingleObject(process, 0) == 258;
+                        if (!verified || WaitForSingleObject(process, 0) != 258) return false;
+                        if (timedCoverage)
+                        {
+                            long started = BitConverter.ToInt64(reply, StandardReplyBytes);
+                            if (started <= 0 || started > Stopwatch.GetTimestamp()) return false;
+                            verifiedStart = started;
+                        }
+                        return true;
                     }
                 }
             }
@@ -378,6 +536,16 @@ namespace ClaudeGuardNative
             }
         }
 
+        private static bool IsSegmentOperation(byte op)
+        {
+            return op == CoverageFirst || op == CoverageSecond;
+        }
+
+        private static bool IsCoverageOperation(byte op)
+        {
+            return op == Coverage || op == RebuildCoverage || IsSegmentOperation(op);
+        }
+
         private static bool Verify(Runspace session, byte op, byte[] payload)
         {
             using (var shell = PowerShell.Create())
@@ -385,17 +553,223 @@ namespace ClaudeGuardNative
                 shell.Runspace = session;
                 shell.AddCommand("Assert-GuardProfiles");
                 GuardEngine.Invoke(shell);
-                if (op == Coverage)
+                if (IsCoverageOperation(op))
                 {
                     string[] names;
                     PSObject[] specs;
                     Unpack(payload, out names, out specs);
+                    int segment = op == CoverageFirst ? 1 : op == CoverageSecond ? 2 : 0;
+                    string contract;
+                    using (var sha = SHA256.Create())
+                        contract = BitConverter.ToString(sha.ComputeHash(payload)).Replace("-", "");
                     shell.Commands.Clear();
-                    shell.AddCommand("Assert-GuardCoverage").AddParameter("Specifications", specs).AddParameter("RuleNames", names);
+                    shell.AddCommand("Assert-GuardCoverage").AddParameter("Specifications", specs)
+                        .AddParameter("RuleNames", names).AddParameter("Segment", segment).AddParameter("Contract", contract);
                     GuardEngine.Invoke(shell);
                 }
                 return true;
             }
+        }
+
+        // Pipe handling is concurrent, but all verification and its runspace stay on one worker thread.
+        private sealed class CoverageQueue
+        {
+            private const int SegmentIdleMs = 150;
+            private const int RecentSegmentMs = 2000;
+            private readonly object gate = new object();
+            private readonly LinkedList<Read> pending = new LinkedList<Read>();
+            private Read running;
+            private long segmentFinished;
+            private byte[] recentSegmentDigest;
+
+            private sealed class Read
+            {
+                internal readonly byte Operation;
+                internal readonly byte[] Payload;
+                internal int Waiters;
+                internal long Started;
+                internal bool Finished;
+                internal bool Passed;
+                internal bool Rejected;
+
+                internal Read(byte operation, byte[] payload)
+                {
+                    Operation = operation;
+                    Payload = payload;
+                }
+
+                internal bool MatchesRequest(byte op, byte[] payload)
+                {
+                    return Operation == op && SamePayload(payload);
+                }
+
+                internal bool SamePayload(byte[] payload)
+                {
+                    return Payload.Length == payload.Length && Matches(Payload, 0, payload);
+                }
+            }
+
+            private static long SinceMilliseconds(long timestamp)
+            {
+                return (long)((Stopwatch.GetTimestamp() - timestamp) * 1000.0 / Stopwatch.Frequency);
+            }
+
+            private Read Join(byte operation, byte[] payload)
+            {
+                if (running != null && running.MatchesRequest(operation, payload))
+                {
+                    running.Waiters++;
+                    return running;
+                }
+
+                LinkedListNode<Read> entry = pending.First;
+                LinkedListNode<Read> afterSegments = null;
+                while (entry != null)
+                {
+                    if (entry.Value.MatchesRequest(operation, payload))
+                    {
+                        entry.Value.Waiters++;
+                        return entry.Value;
+                    }
+                    if (afterSegments == null && !IsSegmentOperation(entry.Value.Operation))
+                        afterSegments = entry;
+                    entry = entry.Next;
+                }
+
+                var item = new Read(operation, payload);
+                item.Waiters = 1;
+                if (IsSegmentOperation(operation) && afterSegments != null)
+                    pending.AddBefore(afterSegments, item);
+                else
+                    pending.AddLast(item);
+                Monitor.PulseAll(gate);
+                return item;
+            }
+
+            internal bool Check(byte op, byte[] payload, out long started, out bool rejected)
+            {
+                started = 0;
+                rejected = false;
+                int budget = IsSegmentOperation(op) || op == RebuildCoverage ? SegmentRequestMs : RequestMs;
+                var deadline = Stopwatch.StartNew();
+                lock (gate)
+                {
+                    Read first, second = null;
+                    if (op == Coverage && ShouldSplitFullRead(payload))
+                    {
+                        // The existing segment is usable only while running. The other segment must
+                        // be pending or a fresh read, even if its previous result was affirmative.
+                        first = Join(CoverageFirst, payload);
+                        second = Join(CoverageSecond, payload);
+                    }
+                    else first = Join(op, payload);
+
+                    try
+                    {
+                        while (!first.Finished || (second != null && !second.Finished))
+                        {
+                            if (first.Rejected || (second != null && second.Rejected)) { rejected = true; return false; }
+                            long remaining = budget - deadline.ElapsedMilliseconds;
+                            if (remaining <= 0) return false;
+                            Monitor.Wait(gate, (int)remaining);
+                        }
+
+                        rejected = first.Rejected || (second != null && second.Rejected);
+                        if (deadline.ElapsedMilliseconds >= budget || !first.Passed || (second != null && !second.Passed))
+                            return false;
+                        started = second == null ? first.Started : Math.Min(first.Started, second.Started);
+                        return started > 0;
+                    }
+                    finally
+                    {
+                        Release(first);
+                        if (second != null) Release(second);
+                    }
+                }
+            }
+
+            private bool ShouldSplitFullRead(byte[] payload)
+            {
+                if (running != null && IsSegmentOperation(running.Operation) && running.SamePayload(payload))
+                    return true;
+
+                // This digest is only a scheduling hint. It contains no completed verdict.
+                if (recentSegmentDigest == null || SinceMilliseconds(segmentFinished) >= RecentSegmentMs)
+                    return false;
+                using (var sha = SHA256.Create())
+                    return Matches(recentSegmentDigest, 0, sha.ComputeHash(payload));
+            }
+
+            private void Release(Read item)
+            {
+                if (--item.Waiters == 0 && item != running && !item.Finished)
+                    pending.Remove(item);
+            }
+
+            internal void Run(Runspace session)
+            {
+                while (true)
+                {
+                    Read item;
+                    lock (gate)
+                    {
+                        while (true)
+                        {
+                            if (pending.Count == 0)
+                            {
+                                Monitor.Wait(gate);
+                                continue;
+                            }
+
+                            long idle = segmentFinished == 0 ? 0 : SegmentIdleMs - SinceMilliseconds(segmentFinished);
+                            if (idle <= 0) break;
+                            Monitor.Wait(gate, (int)idle);
+                        }
+                        item = pending.First.Value;
+                        pending.RemoveFirst();
+                        item.Started = Stopwatch.GetTimestamp();
+                        running = item;
+                    }
+
+                    bool passed = false, rejected = false;
+                    byte[] digest = null;
+                    try
+                    {
+                        passed = Verify(session, item.Operation, item.Payload);
+                        if (passed && IsSegmentOperation(item.Operation))
+                            using (var sha = SHA256.Create()) digest = sha.ComputeHash(item.Payload);
+                    }
+                    catch (RuntimeException ex)
+                    {
+                        // Explicit policy failures are distinct from provider or transport failure.
+                        rejected = IsPolicyRejection(ex);
+                        passed = false;
+                    }
+                    catch (Exception) { passed = false; }
+                    finally
+                    {
+                        lock (gate)
+                        {
+                            if (IsSegmentOperation(item.Operation))
+                            {
+                                recentSegmentDigest = digest;
+                                segmentFinished = Stopwatch.GetTimestamp();
+                            }
+                            item.Passed = passed;
+                            item.Rejected = rejected;
+                            item.Finished = true;
+                            running = null;
+                            Monitor.PulseAll(gate);
+                        }
+                    }
+                }
+            }
+        }
+
+        private static bool IsPolicyRejection(RuntimeException failure)
+        {
+            return failure.InnerException is InvalidDataException ||
+                (failure.ErrorRecord != null && failure.ErrorRecord.Exception is InvalidDataException);
         }
 
         public static int RunWorker()
@@ -430,8 +804,19 @@ namespace ClaudeGuardNative
                             shell.AddScript(GuardEngine.ReadResource("NetworkCore.ps1"), false);
                             GuardEngine.Invoke(shell);
                         }
+                        var queue = new CoverageQueue();
+                        for (int i = 0; i < DataPipeInstances; ++i)
+                        {
+                            var data = new Thread(delegate()
+                            {
+                                try { Serve(scope, acl, queue, initialized); }
+                                catch (Exception) { Environment.Exit(1); }
+                            });
+                            data.IsBackground = true;
+                            data.Start();
+                        }
                         initialized.Set();
-                        Serve(scope, acl, session, initialized);
+                        queue.Run(session);
                         return 0;
                     }
                 }
@@ -439,48 +824,53 @@ namespace ClaudeGuardNative
             catch (Exception) { return 1; }
         }
 
-        private static void Serve(Scope scope, PipeSecurity acl, Runspace session, ManualResetEvent initialized)
+        private static void Serve(Scope scope, PipeSecurity acl, CoverageQueue queue, ManualResetEvent initialized)
         {
-            bool control = session == null;
-            using (var pipe = new NamedPipeServerStream(scope.Pipe + (control ? ".Control" : ""), PipeDirection.InOut, 1,
-                PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, acl))
+            bool control = queue == null;
+            using (var pipe = new NamedPipeServerStream(scope.Pipe + (control ? ".Control" : ""), PipeDirection.InOut,
+                control ? 1 : DataPipeInstances, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, acl))
             {
                 while (true)
                 {
                     pipe.WaitForConnection();
-                    try { if (Handle(scope, pipe, session, initialized)) Environment.Exit(0); }
+                    try { if (Handle(scope, pipe, queue, initialized)) Environment.Exit(0); }
                     catch (Exception) { /* A failed client never produces affirmative evidence. */ }
                     finally { pipe.Disconnect(); }
                 }
             }
         }
 
-        private static bool Handle(Scope scope, NamedPipeServerStream pipe, Runspace session, ManualResetEvent initialized)
+        private static bool Handle(Scope scope, NamedPipeServerStream pipe, CoverageQueue queue, ManualResetEvent initialized)
         {
             bool high;
-            using (SafeProcessHandle peer = scope.Peer(pipe, false, session == null, out high))
+            using (SafeProcessHandle peer = scope.Peer(pipe, false, queue == null, out high))
             {
                 var clock = Stopwatch.StartNew();
                 var header = new byte[53];
                 Transfer(pipe, header, false, clock, TransferMs);
                 byte op = header[0];
                 int length = BitConverter.ToInt32(header, 49);
-                if (!Matches(header, 1, Stamp.Value) || op < Ping || op > Shutdown || length < 0 || length > MaxBytes ||
-                    (op == Coverage) != (length > 0) || (session == null) != (op == Shutdown || op == Ping) ||
+                bool coverage = IsCoverageOperation(op);
+                bool control = op == Shutdown || op == Ping;
+                if (!Matches(header, 1, Stamp.Value) || !(coverage || control || op == Profiles) || length < 0 || length > MaxBytes ||
+                    coverage != (length > 0) || (queue == null) != control ||
                     (high && op != Shutdown))
                     throw new InvalidDataException();
                 byte[] payload = new byte[length];
                 Transfer(pipe, payload, false, clock, TransferMs);
                 bool ok = WaitForSingleObject(peer, 0) == 258 && (op == Shutdown || initialized.WaitOne(0));
-                if (ok && (op == Coverage || op == Profiles))
-                {
-                    try { ok = Verify(session, op, payload); }
-                    catch (Exception) { ok = false; }
-                }
-                byte[] reply = new byte[49];
-                reply[0] = (byte)(ok && WaitForSingleObject(peer, 0) == 258 ? 1 : 0);
+                long started = 0;
+                bool rejected = false;
+                if (ok && (coverage || op == Profiles))
+                    ok = queue.Check(op, payload, out started, out rejected);
+
+                bool timedCoverage = IsCoverageOperation(op);
+                byte[] reply = new byte[timedCoverage ? SegmentReplyBytes : StandardReplyBytes];
+                reply[0] = (byte)(ok && WaitForSingleObject(peer, 0) == 258 ? 1 : rejected ? 2 : 0);
                 Buffer.BlockCopy(Stamp.Value, 0, reply, 1, 32);
                 Buffer.BlockCopy(header, 33, reply, 33, 16);
+                if (timedCoverage && reply[0] == 1)
+                    Buffer.BlockCopy(BitConverter.GetBytes(started), 0, reply, StandardReplyBytes, sizeof(long));
                 Transfer(pipe, reply, true, Stopwatch.StartNew(), TransferMs);
                 // Disconnect discards unread Windows pipe data. Keep this instance until the client has the reply.
                 byte[] received = new byte[1];
@@ -512,6 +902,7 @@ namespace ClaudeGuardNative
             env["APPDATA"] = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             env["LOCALAPPDATA"] = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             env["TEMP"] = env["TMP"] = env["TMPDIR"] = Path.GetTempPath();
+            env["PSModuleAnalysisCachePath"] = "NUL";
             var block = new StringBuilder();
             foreach (var pair in env) block.Append(pair.Key).Append('=').Append(pair.Value).Append('\0');
             block.Append('\0');

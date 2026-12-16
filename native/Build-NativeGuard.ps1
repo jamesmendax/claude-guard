@@ -3,7 +3,7 @@
 param([string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
-$version = '2.1.2'
+$version = '2.1.2.16'
 $buildFolder = [IO.Path]::GetFullPath($OutputDirectory)
 $corePath = Join-Path $buildFolder 'NetworkCore.ps1'
 $coreFiles = @(
@@ -50,11 +50,19 @@ $compilerArguments = @(
     "/resource:$(Join-Path $PSScriptRoot 'ui\Theme.xaml'),Theme.xaml",
     (Join-Path $PSScriptRoot 'Program.cs'),
     (Join-Path $PSScriptRoot 'GuardMutex.cs'),
+    (Join-Path $PSScriptRoot 'WorkerVersionLock.cs'),
+    (Join-Path $PSScriptRoot 'DesktopUpdatePolicy.cs'),
+    (Join-Path $PSScriptRoot 'GuardUpdates.cs'),
+    (Join-Path $PSScriptRoot 'GuardAlert.cs'),
     (Join-Path $PSScriptRoot 'FirewallVerification.cs'),
     (Join-Path $PSScriptRoot 'PreparedFirewallReader.cs'),
     (Join-Path $PSScriptRoot 'GuardStateFile.cs'),
     (Join-Path $PSScriptRoot 'ConsentProofFiles.cs'),
     (Join-Path $PSScriptRoot 'CliProcessJob.cs'),
+    (Join-Path $PSScriptRoot 'CliWorkspace.cs'),
+    (Join-Path $PSScriptRoot 'NetworkPrivacyCheck.cs'),
+    (Join-Path $PSScriptRoot 'SessionProtection.cs'),
+    (Join-Path $PSScriptRoot 'SessionFirewall.cs'),
     (Join-Path $PSScriptRoot 'ParallelRun.cs'),
     (Join-Path $PSScriptRoot 'GuardedDesktopWindow.cs'),
     (Join-Path $PSScriptRoot 'StudioCliRun.cs'),
@@ -72,7 +80,8 @@ $compilerArguments = @(
     (Join-Path $PSScriptRoot 'RegionalSettingsWindow.cs'),
     (Join-Path $PSScriptRoot 'WindowsStartupRegion.cs'),
     (Join-Path $PSScriptRoot 'DnsSettingsWindow.cs'),
-    (Join-Path $PSScriptRoot 'GuardDiagnostics.cs')
+    (Join-Path $PSScriptRoot 'GuardDiagnostics.cs'),
+    (Join-Path $PSScriptRoot 'TripHistory.cs')
 )
 $appName = "ClaudeGuardNative-$version-x64.exe"
 $consoleName = "ClaudeGuardNativeConsole-$version-x64.exe"

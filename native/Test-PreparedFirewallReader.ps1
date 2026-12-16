@@ -7,6 +7,15 @@ $flags = [Reflection.BindingFlags]'NonPublic, Static'
 $pack = $type.GetMethod('Pack', $flags)
 $verify = $type.GetMethod('Verify', $flags)
 
+$reject = $type.GetMethod('IsPolicyRejection', $flags)
+function Test-WorkerRejection([Exception]$errorObject) {
+    while ($errorObject) {
+        if ($errorObject -is [Management.Automation.RuntimeException] -and $reject.Invoke($null, @($errorObject))) { return $true }
+        $errorObject = $errorObject.InnerException
+    }
+    return $false
+}
+
 # Exercise the production coverage checker using controlled data at the Windows provider boundary.
 $session = [RunspaceFactory]::CreateRunspace()
 $session.Open()
@@ -72,7 +81,7 @@ foreach ($family in 'Application','Address','Interface','InterfaceType','Port','
     Invoke-Fixture '$global:negated = $true'
     $denied = $false
     try { $null = $verify.Invoke($null, $argsForVerify) } catch {
-        $denied = $_.Exception.ToString() -like '*unambiguous associated filter*'
+        $denied = $_.Exception.ToString() -like '*unambiguous associated filter*' -and (Test-WorkerRejection $_.Exception)
     }
     if (-not $denied) { throw 'A second request did not recheck a newly negated association.' }
     Invoke-Fixture '$global:negated = $false; $global:enabled = $false'
@@ -80,7 +89,7 @@ foreach ($family in 'Application','Address','Interface','InterfaceType','Port','
     $argsForVerify[2] = [byte[]]@()
     $denied = $false
     try { $null = $verify.Invoke($null, $argsForVerify) } catch {
-        $denied = $_.Exception.ToString() -like '*must be enabled*'
+        $denied = $_.Exception.ToString() -like '*must be enabled*' -and (Test-WorkerRejection $_.Exception)
     }
     if (-not $denied -or (Invoke-Fixture '$global:reads') -ne 3) { throw 'A changed profile was not freshly rejected.' }
     $argsForVerify[1] = [byte]3
@@ -91,6 +100,14 @@ foreach ($family in 'Application','Address','Interface','InterfaceType','Port','
         $denied = $_.Exception.ToString() -like '*InvalidDataException*'
     }
     if (-not $denied) { throw 'The coverage decoder accepted trailing bytes.' }
+    $argsForVerify[1] = [byte]5
+    $argsForVerify[2] = $payload
+    Invoke-Fixture '$script:GuardVerifiedRuleMap = $null'
+    $cold = $false
+    try { $null = $verify.Invoke($null, $argsForVerify) } catch {
+        $cold = $_.Exception.ToString() -like '*No full verified rule mapping*' -and !(Test-WorkerRejection $_.Exception)
+    }
+    if (!$cold) { throw 'Missing worker context must be eligible for a full check.' }
     if ($type::Ready() -or $type::TryProfiles()) { throw 'A non-installed host was accepted as a prepared reader client.' }
     'PASS prepared firewall reader: complete coverage, fresh negation, fresh profiles, strict payload, untrusted host.'
 } finally { $session.Dispose() }

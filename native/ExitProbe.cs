@@ -12,6 +12,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 namespace ClaudeGuardNative
@@ -51,6 +52,9 @@ namespace ClaudeGuardNative
         public string AttemptHistory = "";
         public string AttemptTiming = "";
         public int Attempts;
+        [ScriptIgnore] public long AttemptStartedTicks;
+        internal long AttemptFinishedTicks;
+        internal bool AttemptBudgetCanceled;
         public string Host;
         public string Ip;
         public string MaskedIp;
@@ -546,6 +550,90 @@ namespace ClaudeGuardNative
             return CheckWithPolicyCore(policy, timeoutMs, allowRetryOnTransient, localBindIpv4, 2000, null, interfaceIndex, interfaceId);
         }
 
+        // Runtime and overview use the same six-second per-attempt allowance.
+        // At most 3 * 6 s + 2 * 0.5 s = 19 s of network waits. A slow first
+        // attempt must not consume the third attempt's TLS or HTTP allowance.
+        // The independent session clock still includes scheduling and retries.
+        internal const int MonitorAttemptMs = 6000;
+        private const int MonitorRetryMs = 500;
+        internal const int PendingTlsMs = 2000;
+
+        internal delegate ExitProbeResult MonitorTransport(string host, int timeoutMs, IPAddress bindIp,
+            int interfaceIndex, string interfaceId, HashSet<IPAddress> triedAddresses, CancellationToken budget,
+            Progress progress, IPAddress fixedRemoteIp, Action<IPAddress, Task> onHandshake);
+
+        internal static bool RecoverableTls(ExitProbeResult result)
+        {
+            return result != null && !result.Ok && result.TransientFailure && result.FailureStage == "TLS" &&
+                (result.FailureReason == "Timeout" || result.FailureReason == "Transport" || result.FailureReason == "Reset");
+        }
+
+        internal sealed class PendingTls
+        {
+            internal long Started, AttemptStarted;
+            internal Task Handshake;
+            internal Func<CancellationToken, ExitProbeResult> Probe;
+        }
+
+        // The deadline thread never waits for a probe lock. Each checkpoint is
+        // immutable after publication and deliberately contains no endpoint or IP.
+        internal sealed class Progress
+        {
+            internal sealed class Frame
+            {
+                internal long Start;
+                internal int Number;
+                internal string Stage, History, Timings;
+                internal string Token(long at)
+                {
+                    if (Start <= 0 || at < Start) return "";
+                    long age = Math.Min(999999L, (at - Start) * 1000 / Stopwatch.Frequency);
+                    return String.Format(CultureInfo.InvariantCulture, "{0}/{1}/{2}", Number, Stage, age);
+                }
+            }
+            internal volatile Frame Current;
+            internal volatile PendingTls Pending;
+            internal bool CompanionScheduled = false;
+            internal readonly Func<long> Clock;
+            internal Progress() : this(Stopwatch.GetTimestamp) { }
+            internal Progress(Func<long> clock) { Clock = clock; }
+            internal int Number;
+            internal string History = "", Timings = "";
+            internal void Enter(string stage)
+            {
+                if (stage != "TLS") Pending = null;
+                Current = new Frame { Start = Clock(), Number = Number,
+                    Stage = stage, History = History, Timings = Timings };
+            }
+        }
+
+        // The independent deadline must run even if a platform call stalls.
+        public static Task<ExitProbeResult> CheckMonitorAsync(ExitPolicy policy, string localBindIpv4,
+            int interfaceIndex, string interfaceId, CancellationToken cancellationToken)
+        {
+            return StartTrackedMonitor(policy, localBindIpv4, interfaceIndex, interfaceId, cancellationToken, null);
+        }
+
+        internal static Task<ExitProbeResult> StartTrackedMonitor(ExitPolicy policy, string localBindIpv4,
+            int interfaceIndex, string interfaceId, CancellationToken cancellationToken, Progress progress,
+            MonitorTransport transport = null)
+        {
+            Guid guid;
+            if (interfaceIndex <= 0 || !Guid.TryParse(interfaceId, out guid) || guid == Guid.Empty ||
+                ParseOptionalIpv4(localBindIpv4) == null)
+                throw new InvalidOperationException("The verified VPN interface identity is required.");
+            if (policy == null || !policy.Enabled)
+                throw new InvalidOperationException("An enabled exit policy is required for monitoring.");
+            ExitPolicy snapshot = ExitPolicyStore.NormalizeAndValidate(policy);
+            // Do not occupy a shared pool worker while waiting for DNS, socket
+            // completions, or TLS. Those completions may themselves need the pool.
+            return Task.Factory.StartNew(delegate
+            {
+                return CheckWithProgress(snapshot, MonitorAttemptMs, true, localBindIpv4, MonitorRetryMs,
+                    null, interfaceIndex, guid.ToString("D"), true, cancellationToken, progress, transport);
+            }, cancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+
         public static ExitProbeResult CheckWithProbe(
             ExitPolicy policy,
             bool allowRetryOnTransient,
@@ -563,11 +651,22 @@ namespace ClaudeGuardNative
             bool allowRetryOnTransient,
             string localBindIpv4,
             int retryDelayMs,
-            Func<int, ExitProbeResult> customProbe, int interfaceIndex = 0, string interfaceId = null)
+            Func<int, ExitProbeResult> customProbe, int interfaceIndex = 0, string interfaceId = null,
+            bool monitor = false, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return CheckWithProgress(policy, timeoutMs, allowRetryOnTransient, localBindIpv4, retryDelayMs,
+                customProbe, interfaceIndex, interfaceId, monitor, cancellationToken, null);
+        }
+
+        private static ExitProbeResult CheckWithProgress(ExitPolicy policy, int timeoutMs, bool allowRetryOnTransient,
+            string localBindIpv4, int retryDelayMs, Func<int, ExitProbeResult> customProbe, int interfaceIndex,
+            string interfaceId, bool monitor, CancellationToken cancellationToken, Progress progress,
+            MonitorTransport transport = null)
         {
             ExitPolicy clean = policy == null ? ExitPolicy.CreateDefault() : ExitPolicyStore.NormalizeAndValidate(policy);
             IPAddress bindIp = ParseOptionalIpv4(localBindIpv4);
             int maxAttempts = allowRetryOnTransient ? clean.TransientFailureTolerance : 1;
+            if (monitor) maxAttempts = Math.Min(3, maxAttempts);
             if (maxAttempts < 1)
                 maxAttempts = 1;
             if (retryDelayMs < 0)
@@ -577,31 +676,111 @@ namespace ClaudeGuardNative
             var history = new List<string>(maxAttempts);
             var timings = new List<string>(maxAttempts);
             ExitProbeResult last = null;
+            int recoverableTls = 0;
+            Func<long> clock = progress == null ? (Func<long>)Stopwatch.GetTimestamp : progress.Clock;
+            MonitorTransport runProbe = transport ?? (MonitorTransport)ProbeAddressOnInterface;
             for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                ExitProbeResult sample = customProbe != null
-                    ? customProbe(attempt)
-                    : ProbeOnInterface(clean.TargetHost, timeoutMs, bindIp, interfaceIndex, interfaceId, triedAddresses);
+                cancellationToken.ThrowIfCancellationRequested();
+                long attemptStarted = clock();
+                if (progress != null) { progress.Number = attempt; progress.Enter("Start"); }
+                int attemptMs = timeoutMs;
+                ExitProbeResult sample;
+                if (customProbe != null)
+                    sample = customProbe(attempt);
+                else if (monitor)
+                {
+                    using (var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, CancellationToken.None))
+                    {
+                        budget.CancelAfter(attemptMs);
+                        Action<IPAddress, Task> onHandshake = null;
+                        if (attempt == 3 && recoverableTls == 2 && progress != null)
+                        {
+                            onHandshake = delegate(IPAddress remote, Task handshake) {
+                                if (remote == null || remote.AddressFamily != AddressFamily.InterNetwork || handshake.IsCompleted)
+                                    return;
+                                progress.Pending = new PendingTls {
+                                    Started = clock(), AttemptStarted = attemptStarted, Handshake = handshake,
+                                    Probe = token => ProbeCompanion(runProbe, clean, bindIp, interfaceIndex,
+                                        interfaceId, remote, clock, token)
+                                };
+                            };
+                        }
+                        sample = runProbe(clean.TargetHost, attemptMs, bindIp, interfaceIndex,
+                            interfaceId, triedAddresses, budget.Token, progress, null, onHandshake);
+                    }
+                }
+                else
+                    sample = ProbeOnInterface(clean.TargetHost, timeoutMs, bindIp, interfaceIndex, interfaceId, triedAddresses);
+                cancellationToken.ThrowIfCancellationRequested();
                 if (sample != null && !String.IsNullOrEmpty(sample.AttemptTiming))
                     timings.Add(sample.AttemptTiming);
                 last = Evaluate(sample, clean);
+                if (RecoverableTls(last)) ++recoverableTls;
+                long finished = clock();
+                // Never accept a late success. Preserve a completed mismatch as terminal.
+                if (monitor && last.Ok && last.PolicyAllowed &&
+                    (last.LatencyMs >= attemptMs ||
+                     finished - attemptStarted >= Stopwatch.Frequency * attemptMs / 1000))
+                    last = ProbeFailure(new TimeoutException("Exit proof arrived too late."), false,
+                        "HTTP", clean.TargetHost, last.LatencyMs, last.AttemptTiming);
+                last.AttemptStartedTicks = attemptStarted;
+                last.AttemptFinishedTicks = finished;
                 last.Attempts = attempt;
                 history.Add(DescribeAttempt(last, clean.Enabled));
                 last.AttemptHistory = String.Join(",", history.ToArray());
                 last.AttemptTiming = String.Join(",", timings.ToArray());
+                if (progress != null)
+                {
+                    progress.History = last.AttemptHistory;
+                    progress.Timings = last.AttemptTiming;
+                    progress.Enter(!last.Ok && last.TransientFailure && attempt < maxAttempts ? "Retry" : "Result");
+                }
 
-                // Explicit policy verdict (allowed or disallowed) and non-transient failures (e.g., TLS errors)
-                // never retry: only transient network timeouts/packet loss consume jitter tolerance.
+                // Never retry explicit policy verdicts, certificate failures or lost source bindings.
                 if (last.Ok || !last.TransientFailure)
                     return last;
 
                 if (attempt < maxAttempts && retryDelayMs > 0)
-                    Thread.Sleep(retryDelayMs);
+                {
+                    if (cancellationToken.CanBeCanceled)
+                    {
+                        if (cancellationToken.WaitHandle.WaitOne(retryDelayMs))
+                            cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    else Thread.Sleep(retryDelayMs);
+                }
             }
 
             if (last != null && maxAttempts > 1 && !String.IsNullOrEmpty(last.Message))
                 last.Message = last.Message + " (confirmed after " + maxAttempts + " attempts)";
             return last;
+        }
+
+        private static ExitProbeResult ProbeCompanion(MonitorTransport transport, ExitPolicy policy,
+            IPAddress bindIp, int index, string id, IPAddress remote, Func<long> clock, CancellationToken stop)
+        {
+            stop.ThrowIfCancellationRequested();
+            long started = clock();
+            using (var budget = CancellationTokenSource.CreateLinkedTokenSource(stop, CancellationToken.None))
+            {
+                budget.CancelAfter(MonitorAttemptMs);
+                ExitProbeResult result = Evaluate(transport(policy.TargetHost, MonitorAttemptMs,
+                    bindIp, index, id, new HashSet<IPAddress>(), budget.Token, null, remote, null), policy);
+                result.AttemptStartedTicks = started;
+                result.AttemptFinishedTicks = clock();
+                result.AttemptBudgetCanceled = budget.IsCancellationRequested;
+                result.Attempts = 1;
+                result.AttemptHistory = DescribeAttempt(result, policy.Enabled);
+                return result;
+            }
+        }
+
+        internal static bool ValidCompanionTiming(ExitProbeResult result)
+        {
+            return !result.AttemptBudgetCanceled && result.LatencyMs >= 0 && result.LatencyMs < MonitorAttemptMs &&
+                result.AttemptFinishedTicks >= result.AttemptStartedTicks &&
+                result.AttemptFinishedTicks - result.AttemptStartedTicks < Stopwatch.Frequency * MonitorAttemptMs / 1000;
         }
 
         private static string DescribeAttempt(ExitProbeResult sample, bool policyEnabled)
@@ -624,12 +803,16 @@ namespace ClaudeGuardNative
 
         public static ExitProbeResult Probe(string host, int timeoutMs, IPAddress localBindIpv4)
         {
-            return ProbeOnInterface(host, timeoutMs, localBindIpv4, 0, null, new HashSet<IPAddress>());
+            long started = Stopwatch.GetTimestamp();
+            ExitProbeResult sample = ProbeOnInterface(host, timeoutMs, localBindIpv4, 0, null, new HashSet<IPAddress>());
+            sample.AttemptStartedTicks = started;
+            return sample;
         }
 
         private sealed class ProbeTiming
         {
             internal string Stage = "";
+            internal Progress Observer;
             internal int Ordinal;
             internal int Count;
             internal int TlsTimeout = -1;
@@ -650,6 +833,7 @@ namespace ClaudeGuardNative
                     case "HTTP": http = duration; break;
                 }
                 Stage = stage;
+                if (Observer != null && !String.IsNullOrEmpty(stage)) Observer.Enter(stage);
                 started = elapsed;
             }
 
@@ -664,7 +848,16 @@ namespace ClaudeGuardNative
         }
 
         private static ExitProbeResult ProbeOnInterface(string host, int timeoutMs, IPAddress localBindIpv4,
-            int interfaceIndex, string interfaceId, HashSet<IPAddress> triedAddresses)
+            int interfaceIndex, string interfaceId, HashSet<IPAddress> triedAddresses,
+            CancellationToken budget = default(CancellationToken), Progress observer = null)
+        {
+            return ProbeAddressOnInterface(host, timeoutMs, localBindIpv4, interfaceIndex, interfaceId,
+                triedAddresses, budget, observer, null, null);
+        }
+
+        internal static ExitProbeResult ProbeAddressOnInterface(string host, int timeoutMs, IPAddress localBindIpv4,
+            int interfaceIndex, string interfaceId, HashSet<IPAddress> triedAddresses, CancellationToken budget,
+            Progress observer, IPAddress fixedRemoteIp, Action<IPAddress, Task> onHandshake)
         {
             string targetHost;
             try { targetHost = ExitPolicyStore.NormalizeHost(host); }
@@ -688,8 +881,8 @@ namespace ClaudeGuardNative
                 timeoutMs = 15000;
 
             var sw = Stopwatch.StartNew();
-            var timing = new ProbeTiming();
-            bool certificateRejected = false;
+            var timing = new ProbeTiming { Observer = observer };
+            int rejectedCertificate = 0;
             try
             {
                 if (localBindIpv4 != null)
@@ -698,14 +891,22 @@ namespace ClaudeGuardNative
                     FindSourceInterface(localBindIpv4, interfaceIndex, interfaceId);
                 }
                 timing.Enter("DNS", sw.ElapsedMilliseconds);
-                IPAddress remoteIp = ResolveIpv4(targetHost, timeoutMs, triedAddresses, out timing.Ordinal, out timing.Count);
+                budget.ThrowIfCancellationRequested();
+                IPAddress remoteIp = fixedRemoteIp;
+                if (remoteIp == null)
+                    remoteIp = ResolveIpv4(targetHost, timeoutMs, triedAddresses, out timing.Ordinal, out timing.Count, budget);
+                else
+                    timing.Ordinal = timing.Count = 1;
+                budget.ThrowIfCancellationRequested();
                 int remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
                 if (remaining < 500)
                     throw new TimeoutException("Exit probe timed out during IPv4 name resolution.");
 
                 timing.Enter("TCP", sw.ElapsedMilliseconds);
                 using (var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                using (budget.Register(delegate { socket.Close(0); }))
                 {
+                    budget.ThrowIfCancellationRequested();
                     socket.ReceiveTimeout = remaining;
                     socket.SendTimeout = remaining;
                     if (localBindIpv4 != null && localBindIpv4.AddressFamily == AddressFamily.InterNetwork)
@@ -715,31 +916,47 @@ namespace ClaudeGuardNative
                         timing.Enter("TCP", sw.ElapsedMilliseconds);
                     }
 
-                    IAsyncResult connect = socket.BeginConnect(remoteIp, 443, null, null);
-                    if (!connect.AsyncWaitHandle.WaitOne(remaining, false))
-                    {
-                        socket.Close();
-                        throw new TimeoutException("Exit probe timed out connecting over IPv4 to " + targetHost + ".");
-                    }
-                    socket.EndConnect(connect);
+                    budget.ThrowIfCancellationRequested();
+                    Task connect = Task.Factory.FromAsync(
+                        (callback, state) => socket.BeginConnect(remoteIp, 443, callback, state),
+                        socket.EndConnect, null);
+                    WaitForNetwork(connect, remaining, budget, "Exit probe timed out connecting over IPv4 to " + targetHost + ".");
 
                     timing.Enter("TLS", sw.ElapsedMilliseconds);
-                    using (var network = new NetworkStream(socket, false))
-                    using (var tls = new SslStream(network, false, delegate(object sender, X509Certificate certificate,
-                        X509Chain chain, SslPolicyErrors errors) {
-                            certificateRejected = errors != SslPolicyErrors.None;
-                            return !certificateRejected;
-                        }))
+                    int handshakeMs = timeoutMs - (int)sw.ElapsedMilliseconds;
+                    if (handshakeMs <= 0) throw new TimeoutException("The TLS budget was exhausted before connection.");
+                    var network = new NetworkStream(socket, false);
+                    SslStream tls = null;
+                    Task handshake = null;
+                    try
                     {
-                        tls.ReadTimeout = Math.Max(500, timeoutMs - (int)sw.ElapsedMilliseconds);
+                        tls = new SslStream(network, false, delegate(object sender, X509Certificate certificate,
+                            X509Chain chain, SslPolicyErrors errors) {
+                                if (errors != SslPolicyErrors.None) Interlocked.Exchange(ref rejectedCertificate, 1);
+                                return errors == SslPolicyErrors.None;
+                            });
+                        tls.ReadTimeout = handshakeMs;
                         timing.TlsTimeout = tls.ReadTimeout;
                         tls.WriteTimeout = timing.TlsTimeout;
-                        tls.AuthenticateAsClient(targetHost, null, SslProtocols.Tls12, true);
-
+                        // A socket timeout cannot interrupt Windows certificate work.
+                        // This task can only authenticate. Only the waiting caller may
+                        // ever send HTTP or accept evidence, and only before the cutoff.
+                        handshake = Task.Run(delegate {
+                            Task authentication = tls.AuthenticateAsClientAsync(targetHost, null, SslProtocols.Tls12, true);
+                            if (onHandshake != null) onHandshake(remoteIp, authentication);
+                            return authentication;
+                        }, budget);
+                        WaitForNetwork(handshake, handshakeMs, budget, "TLS authentication took too long.");
+                        if (Volatile.Read(ref rejectedCertificate) != 0 || !tls.IsAuthenticated || !tls.IsEncrypted)
+                            throw new AuthenticationException("The exit server could not be verified.");
+                        int httpMs = timeoutMs - (int)sw.ElapsedMilliseconds;
+                        if (httpMs <= 0) throw new TimeoutException("TLS authentication finished too late.");
+                        tls.ReadTimeout = tls.WriteTimeout = httpMs;
+                        budget.ThrowIfCancellationRequested();
                         timing.Enter("HTTP", sw.ElapsedMilliseconds);
                         string request = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                             "Host: " + targetHost + "\r\n" +
-                            "User-Agent: ClaudeGuardNative/2.1.2\r\n" +
+                            "User-Agent: ClaudeGuardNative/2.1.2.16\r\n" +
                             "Accept: text/plain\r\n" +
                             "Connection: close\r\n\r\n";
                         byte[] payload = Encoding.ASCII.GetBytes(request);
@@ -755,29 +972,60 @@ namespace ClaudeGuardNative
                         result.AttemptTiming = timing.Finish(sw.ElapsedMilliseconds);
                         return result;
                     }
+                    finally
+                    {
+                        if (handshake != null && !handshake.IsCompleted)
+                        {
+                            // Close transport now. Disposing a stream in the middle
+                            // of a provider callback may wait for that callback.
+                            try { socket.Close(0); } catch { }
+                            handshake.ContinueWith(delegate(Task completed) {
+                                if (completed.IsFaulted) GC.KeepAlive(completed.Exception);
+                                try { tls.Dispose(); } catch { }
+                                try { network.Dispose(); } catch { }
+                            }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                        }
+                        else
+                        {
+                            try { if (tls != null) tls.Dispose(); }
+                            finally { network.Dispose(); }
+                        }
+                    }
                 }
             }
             catch (Exception error)
             {
                 sw.Stop();
-                string reason = ClassifyProbeError(error, certificateRejected);
-                bool authenticationFailed = reason == "Authentication" || reason == "Certificate";
-                return new ExitProbeResult
-                {
-                    Ok = false,
-                    PolicyAllowed = false,
-                    TransientFailure = !authenticationFailed,
-                    FailureStage = timing.Stage,
-                    FailureReason = reason,
-                    AttemptTiming = timing.Finish(sw.ElapsedMilliseconds),
-                    Attempts = 1,
-                    Host = targetHost,
-                    LatencyMs = (int)sw.ElapsedMilliseconds,
-                    CheckedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
-                    Message = (authenticationFailed ? "Exit probe TLS verification failed: " :
-                        "Exit probe failed for " + targetHost + ": ") + error.Message
-                };
+                bool certificateRejected = Volatile.Read(ref rejectedCertificate) != 0;
+                if (budget.IsCancellationRequested && timing.Stage != "Bind" &&
+                    !certificateRejected && ClassifyProbeError(error, false) != "Authentication")
+                    error = new TimeoutException("Exit probe exceeded its monitoring budget.", error);
+                return ProbeFailure(error, certificateRejected, timing.Stage, targetHost,
+                    (int)sw.ElapsedMilliseconds, timing.Finish(sw.ElapsedMilliseconds));
             }
+        }
+
+        private static ExitProbeResult ProbeFailure(Exception error, bool certificateRejected, string stage,
+            string targetHost, int elapsedMs, string attemptTiming)
+        {
+            string reason = ClassifyProbeError(error, certificateRejected);
+            bool authenticationFailed = reason == "Authentication" || reason == "Certificate";
+            return new ExitProbeResult
+            {
+                Ok = false,
+                PolicyAllowed = false,
+                // A lost source interface invalidates the checked route immediately.
+                TransientFailure = stage != "Bind" && !authenticationFailed,
+                FailureStage = stage,
+                FailureReason = reason,
+                AttemptTiming = attemptTiming,
+                Attempts = 1,
+                Host = targetHost,
+                LatencyMs = elapsedMs,
+                CheckedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                Message = (authenticationFailed ? "Exit probe TLS verification failed: " :
+                    "Exit probe failed for " + targetHost + ": ") + error.Message
+            };
         }
 
         private static IPAddress ParseOptionalIpv4(string text)
@@ -791,7 +1039,7 @@ namespace ClaudeGuardNative
         }
 
         private static IPAddress ResolveIpv4(string host, int timeoutMs, HashSet<IPAddress> triedAddresses,
-            out int ordinal, out int count)
+            out int ordinal, out int count, CancellationToken budget)
         {
             IPAddress literal;
             if (IPAddress.TryParse(host, out literal))
@@ -802,10 +1050,33 @@ namespace ClaudeGuardNative
                 return literal;
             }
 
-            IAsyncResult lookup = Dns.BeginGetHostAddresses(host, null, null);
-            if (!lookup.AsyncWaitHandle.WaitOne(timeoutMs, false))
-                throw new TimeoutException("DNS lookup timed out for " + host + ".");
-            return SelectProbeAddress(Dns.EndGetHostAddresses(lookup), triedAddresses, out ordinal, out count);
+            // The Windows resolver may outlive the wait. No continuation starts
+            // a connection after cancellation or after the DNS budget expires.
+            Task<IPAddress[]> lookup = Dns.GetHostAddressesAsync(host);
+            WaitForNetwork(lookup, timeoutMs, budget, "DNS lookup timed out for " + host + ".");
+            return SelectProbeAddress(lookup.Result, triedAddresses, out ordinal, out count);
+        }
+
+        private static void WaitForNetwork(Task operation, int timeoutMs, CancellationToken budget, string message)
+        {
+            try
+            {
+                if (!operation.Wait(timeoutMs, budget))
+                    throw new TimeoutException(message);
+            }
+            catch (AggregateException)
+            {
+                // Unwrap the original socket error for the attempt history.
+                operation.GetAwaiter().GetResult();
+                throw;
+            }
+            catch
+            {
+                // Observe late OS errors without waiting for them or starting another request.
+                operation.ContinueWith(t => { var ignored = t.Exception; },
+                    CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                throw;
+            }
         }
 
         private static IPAddress SelectProbeAddress(IPAddress[] addresses, HashSet<IPAddress> triedAddresses,
@@ -842,10 +1113,14 @@ namespace ClaudeGuardNative
         {
             if (certificateRejected)
                 return "Certificate";
+            // SslStream can wrap interrupted transport in an authentication exception.
+            // Only an explicit timeout or reset below that wrapper warrants another
+            // fully verified handshake. A rejected certificate always wins above.
+            bool authenticationFailed = false;
             for (Exception cause = error; cause != null; cause = cause.InnerException)
             {
                 if (cause is AuthenticationException)
-                    return "Authentication";
+                    authenticationFailed = true;
                 if (cause is TimeoutException)
                     return "Timeout";
                 var socket = cause as SocketException;
@@ -856,6 +1131,8 @@ namespace ClaudeGuardNative
                 if (socket.SocketErrorCode == SocketError.ConnectionReset)
                     return "Reset";
             }
+            if (authenticationFailed)
+                return "Authentication";
             return error is IOException || error is SocketException ? "Transport" : "Other";
         }
 
