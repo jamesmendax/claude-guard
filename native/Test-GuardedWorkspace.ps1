@@ -2,7 +2,7 @@
 #Requires -Version 5.1
 # Run in a fresh Windows PowerShell process. Only the inert fixture is launched.
 [CmdletBinding()]
-param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.2.16-x64.exe'))
+param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.3-x64.exe'))
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -ne 'Desktop') { throw 'Use Windows PowerShell 5.1.' }
 $env:TEMP = $env:TMP = $env:TMPDIR = $env:DOTNET_CLI_HOME = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName

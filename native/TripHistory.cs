@@ -15,12 +15,45 @@ namespace ClaudeGuardNative
             internal DateTime When;
             internal string Mode, Cause, Shutdown, Key, Stage, History, Timing;
             internal string[] Ages;
-            internal string Admission, Interrupted;
+            internal string Admission, Interrupted, Startup;
             internal bool Legacy, BeforeLaunch;
         }
 
         private static readonly Regex TripIdentity = new Regex(@"\A[a-f0-9]{32}\z", RegexOptions.CultureInvariant);
         private static readonly Regex TripStage = new Regex(@"\A(?:DNS|TCP|TLS|HTTP|Trace|Bind|Configuration|Route|Deadline|Policy)\z", RegexOptions.CultureInvariant);
+        internal static string StartupLabel(string stage, bool zh)
+        {
+            switch (stage)
+            {
+                case "Admission": return zh ? "\u53d6\u5f97\u542f\u52a8\u6743\u9650" : "Guard startup lock";
+                case "Region": return zh ? "Windows \u8bed\u8a00\u548c\u5730\u533a" : "Windows language and region";
+                case "Policy": return zh ? "\u8bfb\u53d6\u9632\u62a4\u8bbe\u7f6e" : "Saved protection policy";
+                case "Inventory": return zh ? "\u6838\u5bf9\u5e94\u7528\u548c\u7f51\u7edc" : "Application and network details";
+                case "Ownership": return zh ? "\u6838\u5bf9\u8fdb\u7a0b\u5f52\u5c5e" : "Process ownership";
+                case "Firewall": return zh ? "\u6838\u5bf9\u9632\u706b\u5899\u89c4\u5219" : "Firewall coverage";
+                case "Exit": return zh ? "\u6838\u5bf9\u7f51\u7edc\u51fa\u53e3" : "Exit verification";
+                case "TimeZone": return zh ? "\u6838\u5bf9\u65f6\u533a" : "Session time zone";
+                case "Local": return zh ? "\u68c0\u67e5\u672c\u673a\u7f51\u7edc\u548c\u5e94\u7528" : "Local network and applications";
+                case "Binding": return zh ? "\u6838\u5bf9\u7f51\u5361\u548c\u5730\u5740" : "Network adapter and address";
+                case "Creation": return zh ? "Windows \u5efa\u7acb\u8fdb\u7a0b" : "Windows process creation";
+                case "Identity": return zh ? "\u6838\u5bf9\u5e94\u7528\u8eab\u4efd" : "Application identity";
+                case "Package": return zh ? "\u6838\u5bf9\u5b89\u88c5\u5305\u548c\u8fdb\u7a0b\u5f52\u5c5e" : "Windows app registration and job membership";
+                case "Freshness": return zh ? "\u6838\u5bf9\u672c\u673a\u548c\u51fa\u53e3\u68c0\u67e5\u662f\u5426\u4ecd\u7136\u6709\u6548" : "Age of local and exit checks";
+                case "FirewallAge": return zh ? "\u6838\u5bf9\u9632\u706b\u5899\u68c0\u67e5\u662f\u5426\u4ecd\u7136\u6709\u6548" : "Age of firewall checks";
+                case "Monitor": return zh ? "\u542f\u52a8\u9632\u62a4\u76d1\u63a7" : "Starting the protection monitor";
+                case "Resume": return zh ? "\u653e\u884c\u53d7\u4fdd\u62a4\u7684\u5e94\u7528" : "Resuming the protected application";
+                case "RenewPolicy": return zh ? "\u590d\u6838\u9632\u62a4\u8bbe\u7f6e" : "Rechecking the protection policy";
+                case "RenewLocal": return zh ? "\u590d\u6838\u7f51\u7edc\u548c\u5e94\u7528" : "Rechecking the network and applications";
+                case "RenewExit": return zh ? "\u590d\u6838\u7f51\u7edc\u51fa\u53e3" : "Rechecking the exit";
+                case "RenewFirewall1": return zh ? "\u590d\u6838\u7b2c 1 \u7ec4\u9632\u706b\u5899\u89c4\u5219" : "Rechecking firewall group 1";
+                case "RenewFirewall2": return zh ? "\u590d\u6838\u7b2c 2 \u7ec4\u9632\u706b\u5899\u89c4\u5219" : "Rechecking firewall group 2";
+                case "RenewFirewall": return zh ? "\u590d\u6838\u9632\u706b\u5899\u89c4\u5219" : "Rechecking firewall coverage";
+                case "RenewOwnership": return zh ? "\u590d\u6838\u7b49\u5019\u653e\u884c\u7684\u8fdb\u7a0b" : "Rechecking the suspended process";
+                case "RenewTimeZone": return zh ? "\u590d\u6838\u65f6\u533a" : "Rechecking the time zone";
+                default: return "";
+            }
+        }
+
         private static string TripField(string line, string field)
         {
             string prefix = " " + field + "=";
@@ -46,10 +79,13 @@ namespace ClaudeGuardNative
             string live = TripField(line, "live");
             string admission = TripField(line, "admissionMs");
             bool measured = Regex.IsMatch(admission, @"\A(?:(?:-|[0-9]{1,6})/){3}[0-9]{1,6}\z", RegexOptions.CultureInvariant);
-            bool legacy = live == "" && key == "" && trip == "" && !measured &&
+            string startup = TripField(line, "startupStage");
+            bool hasStartup = parts[1] != "Adopt" && live == "" && key == "" && StartupLabel(startup, false).Length > 0 &&
+                (shutdown == "" || shutdown == "NotAttempted" || shutdown == "Confirmed" || shutdown == "Unconfirmed");
+            bool legacy = !hasStartup && live == "" && key == "" && trip == "" && !measured &&
                 (shutdown == "Confirmed" || shutdown == "Unconfirmed") &&
                 (line + " ").IndexOf(" exit=Probe failed ", StringComparison.Ordinal) >= 0;
-            bool before = live == "" && key == "" && trip == "" &&
+            bool before = hasStartup || live == "" && key == "" && trip == "" &&
                 ((measured && (shutdown == "Confirmed" || shutdown == "Unconfirmed")) ||
                  (shutdown == "NotAttempted" && (measured || (line + " ").IndexOf(" exit=Probe failed ", StringComparison.Ordinal) >= 0 ||
                   (line + " ").IndexOf(" exit=Policy mismatch ", StringComparison.Ordinal) >= 0 ||
@@ -62,6 +98,7 @@ namespace ClaudeGuardNative
             return new TripEntry
             {
                 When = timestamp, Mode = parts[1], Cause = trip, Shutdown = shutdown, Legacy = legacy, BeforeLaunch = before, Key = key,
+                Startup = hasStartup ? startup : "",
                 Stage = TripStage.IsMatch(stage) ? stage : "",
                 History = ExitHistoryPattern.IsMatch(history) ? history : "",
                 Timing = ExitAttemptTimingPattern.IsMatch(timing) ? timing : "",
@@ -148,14 +185,16 @@ namespace ClaudeGuardNative
             if (e.BeforeLaunch)
             {
                 string heading = zh ? "\u542f\u52a8\u88ab\u62e6\u622a" : "Launch blocked before session start";
-                stop = e.Shutdown == "NotAttempted" ? heading : heading + "   " + stop;
+                stop = e.Shutdown == "NotAttempted" || String.IsNullOrEmpty(e.Shutdown) ? heading : heading + "   " + stop;
             }
             output.Append(e.When.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture))
                   .Append("   ").Append(mode).Append("   ").AppendLine(stop);
             if (e.BeforeLaunch)
             {
+                if (e.Startup.Length != 0)
+                    output.Append(zh ? "\u542f\u52a8\u5931\u8d25\u73af\u8282    " : "Startup step    ").AppendLine(StartupLabel(e.Startup, zh));
                 if (e.Stage == "Deadline") output.AppendLine(zh ? "\u542f\u52a8\u524d\u672a\u80fd\u53ca\u65f6\u83b7\u5f97\u6700\u65b0\u6838\u9a8c\u7ed3\u679c\u3002" : "Guard could not obtain fresh evidence before launch.");
-                else if (e.Stage.Length == 0) output.AppendLine(zh ? "\u542f\u52a8\u524d\u68c0\u67e5\u672a\u901a\u8fc7\uff0c\u5177\u4f53\u73af\u8282\u672a\u8bb0\u5f55\u3002" : "Preflight check failed. The failed stage was not recorded.");
+                else if (e.Stage.Length == 0 && e.Startup.Length == 0) output.AppendLine(zh ? "\u542f\u52a8\u524d\u68c0\u67e5\u672a\u901a\u8fc7\uff0c\u5177\u4f53\u73af\u8282\u672a\u8bb0\u5f55\u3002" : "Preflight check failed. The failed stage was not recorded.");
             }
             else if (e.Legacy)
             {

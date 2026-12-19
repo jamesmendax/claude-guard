@@ -61,6 +61,19 @@ namespace ClaudeGuardNative
                 " --workspace " + QuoteArgument(workspace);
         }
 
+        // A workspace is validated again at launch. Only an explicit choice
+        // from the native window may request a different interactive mode.
+        internal static string BuildOrbitArguments(string directory, string zone, string permission, bool resume)
+        {
+            if (permission != "default" && permission != "plan" &&
+                permission != "acceptEdits" && permission != "bypassPermissions")
+                throw new ArgumentException("Unknown local permission mode.", "permission");
+            string launch = BuildLaunchArguments(directory, zone);
+            if (launch == null) throw new ArgumentNullException("directory");
+            if (permission == "default") return resume ? launch + " -- --continue" : launch;
+            return launch + " -- --permission-mode " + permission + (resume ? " --continue" : "");
+        }
+
         internal static string QuoteArgument(string argument)
         {
             // Windows argv parsing doubles trailing backslashes and those immediately before a quote.

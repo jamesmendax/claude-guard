@@ -417,7 +417,7 @@ namespace ClaudeGuardNative
 
             hostLabel.Text = UiStrings.T("Probe target host", "探测目标域名");
             countriesLabel.Text = UiStrings.T("Allowed countries (ISO)", "允许国家码 (ISO)");
-            ipv4Label.Text = UiStrings.T("Dedicated IPv4 allowlist", "独享 VPS IPv4 白名单");
+            ipv4Label.Text = UiStrings.T("Approved IPv4 addresses", "获准的 IPv4 地址");
             timingLabel.Text = UiStrings.T("Session protection", "会话防护");
 
             intervalPrefix.Text = UiStrings.T("Every 4 s", "每 4 秒复查");
@@ -553,7 +553,7 @@ namespace ClaudeGuardNative
         {
             string[] tokens = ExitPolicyStore.ParseCsvTokens(rawIpv4Input);
             ipv4CountBadge.Text = tokens.Length == 0
-                ? UiStrings.T("Optional with country allowlist", "填写国家名单时可留空")
+                ? UiStrings.T("Required for launch", "启动前必须填写")
                 : UiStrings.T(tokens.Length + " locked", "已锁定 " + tokens.Length + " 个地址");
         }
 
@@ -590,12 +590,12 @@ namespace ClaudeGuardNative
             try
             {
                 ExitPolicy clean = BuildDraftPolicy();
-                if (clean.Enabled && clean.AllowedCountries.Length == 0 && clean.AllowedIpv4s.Length == 0)
+                if (clean.Enabled && clean.AllowedIpv4s.Length == 0)
                 {
                     MessageBox.Show(
                         UiStrings.T(
-                            "When exit verification is enabled, configure at least one allowed country code or IPv4 address.",
-                            "启用出口核验时，请至少填写一个允许的国家码或独享 IPv4 地址。"),
+                            "Approve at least one exact IPv4 address. A country alone can be used for diagnostics only.",
+                            "请先确认至少一个完整的 IPv4 地址。只填国家代码可用于检查，不能启动应用。"),
                         "Claude Guard",
                         MessageBoxButton.OK,
                         MessageBoxImage.Warning);
@@ -710,6 +710,13 @@ namespace ClaudeGuardNative
 
             if (lastProbe == null)
             {
+                if (savedPolicy != null && savedPolicy.Enabled && savedPolicy.AllowedIpv4s.Length == 0)
+                {
+                    SetProbeBanner("#B9620E", UiStrings.T("IPv4 approval required", "请确认 IPv4 地址"),
+                        UiStrings.T("The saved policy has no approved address. Check the exit and save an approved IPv4 address before launch.",
+                            "已保存的规则没有获准的地址。请先核实出口，保存获准的 IPv4 地址后再启动。"));
+                    return;
+                }
                 SetProbeBanner(
                     "#787F7E",
                     UiStrings.T("Ready for live IPv4 TLS probe", "就绪 · 点击「立即探测」实测当前出口"),
@@ -726,6 +733,13 @@ namespace ClaudeGuardNative
             string geo = String.IsNullOrEmpty(lastProbe.Country)
                 ? ""
                 : (" (" + lastProbe.Country + (String.IsNullOrEmpty(lastProbe.Colo) ? ")" : " / " + lastProbe.Colo + ")"));
+            if (lastProbe.PolicyAllowed && (draftEdited || !ExitPolicyStore.IsApprovedSessionExit(savedPolicy, lastProbe)))
+            {
+                SetProbeBanner("#B9620E", UiStrings.T("Diagnostic only · ", "仅供检查 · ") + ipText + geo,
+                    UiStrings.T("This result does not approve an address. Review and save your IPv4 rules before launch.",
+                        "这次检查不会批准任何地址。启动前请先核对并保存 IPv4 规则。"));
+                return;
+            }
             string head = (lastProbe.PolicyAllowed ? UiStrings.T("Passed · ", "实测通过 · ") : UiStrings.T("Blocked · ", "策略拦截 · ")) + ipText + geo;
             string detail = UiStrings.T("TLS 1.2 verified · ", "TLS 1.2 证书校验通过 · ") + lastProbe.LatencyMs + " ms · " + lastProbe.Message;
             SetProbeBanner(lastProbe.PolicyAllowed ? "#166149" : "#E93821", head, detail);

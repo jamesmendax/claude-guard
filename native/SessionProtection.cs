@@ -25,13 +25,187 @@ namespace ClaudeGuardNative
         public const int FirewallEvidenceMilliseconds = 45000;
         private int firewallReadMask;
         private long firewallSlowRecoveries;
+        private bool splitFirewall;
+        private long firstLaneStart, secondLaneStart;
 
-        // Only the group actually being verified can use the final fifteen seconds.
-        // Neither a queued request nor a diagnostic stage advances a proof clock.
+        public bool FirewallLanesActive { get { lock (gate) return splitFirewall; } }
+
+        // Let an in-flight Windows query finish before competing for another
+        // turn. The wait is measured from this group's last verified START.
+        // Leave at least nine seconds for dispatch before the idle deadline.
+        private const int LaneTurnMilliseconds = 21000;
+        private const int ProgressLimitMilliseconds = 50000;
+        private int laneProfiles, turnOwner;
+        private long turnExpires;
+        public int FirewallTurnWaitMs(int segment)
+        {
+            if (segment != 1 && segment != 2) throw new ArgumentOutOfRangeException("segment");
+            lock (gate)
+            {
+                if (!splitFirewall || !running || !live || closing || failure != null ||
+                    (firewallReadMask & segment) != 0) return 0;
+                long t = now();
+                long prior = segment == 1 ? lastFirewallFirst : lastFirewallSecond;
+                long left = prior + Ticks(LaneTurnMilliseconds) - t;
+                if (left <= 0) return 0;
+                int other = 3 - segment;
+                if ((firewallReadMask & other) != 0)
+                {
+                    // A reader already waiting gets the next turn. A stopped
+                    // waiter cannot hold the slot for more than a few polls.
+                    turnOwner = segment;
+                    turnExpires = t + Ticks(250);
+                }
+                else if (turnOwner != other || t >= turnExpires)
+                {
+                    // Keep the turn through a short preflight. A reservation
+                    // grants no credit and cannot start or renew a check.
+                    turnOwner = segment;
+                    turnExpires = t + Ticks(1000);
+                    return 0;
+                }
+                return Math.Max(1, (int)Math.Min(50L, left * 1000L / Stopwatch.Frequency));
+            }
+        }
+
+        // Only the current direct read can report freshly validated profiles.
+        // This transition does not confirm any rule or move either proof clock.
+        public void FirewallLaneProfilesChecked(int segment, long started)
+        {
+            if (segment != 1 && segment != 2) throw new ArgumentOutOfRangeException("segment");
+            Cause cause;
+            long t;
+            lock (gate)
+            {
+                if (!splitFirewall || !running || !live || closing || failure != null)
+                    throw new InvalidOperationException(failure ?? "Protection stopped.");
+                t = now();
+                cause = Timeout(t);
+                if (cause == Cause.None && ((firewallReadMask & segment) == 0 || (laneProfiles & segment) != 0 ||
+                    started != (segment == 1 ? firstLaneStart : secondLaneStart) || started > t ||
+                    Expired(started, t, FirewallIdleMilliseconds)))
+                    cause = Cause.FirewallInvalid;
+                if (cause == Cause.None)
+                {
+                    laneProfiles |= segment;
+                    return;
+                }
+            }
+            Trip(cause, null, t);
+            throw new InvalidOperationException(Describe(cause));
+        }
+
+
+        // The groups can enter their profile checks independently. Do not
+        // interleave two expensive filter walks on a busy shared provider
+        // when the earlier walk can finish first. Waiting consumes the new
+        // read's own budget and can neither start nor renew an observation.
+        private const int PeerStartupMilliseconds = 3000;
+        private const int FilterReserveMilliseconds = 20000;
+        private int filtering;
+
+        public int FirewallFilterWaitMs(int segment, long started)
+        {
+            if (segment != 1 && segment != 2) throw new ArgumentOutOfRangeException("segment");
+            lock (gate)
+            {
+                if (!splitFirewall || !running || !live || closing || failure != null ||
+                    (laneProfiles & segment) == 0 || (filtering & segment) != 0 ||
+                    started != (segment == 1 ? firstLaneStart : secondLaneStart))
+                    throw new InvalidOperationException(failure ?? "No verified profile for this filter read.");
+                long t = now();
+                int other = 3 - segment;
+                if ((filtering & other) != 0 && (segment == 1 ? secondLaneStart : firstLaneStart) < started)
+                {
+                    long proof = segment == 1 ? lastFirewallFirst : lastFirewallSecond;
+                    // Reserve the same service time against both deadlines.
+                    long release = Math.Min(started + Ticks(FirewallIdleMilliseconds),
+                        proof + Ticks(FirewallLimit(segment))) - Ticks(FilterReserveMilliseconds);
+                    if (t < release)
+                        return Math.Max(1, (int)Math.Min(50L, (release - t) * 1000L / Stopwatch.Frequency));
+                }
+                filtering |= segment;
+                return 0;
+            }
+        }
+
+        public void FirewallFiltersRead(int segment, long started)
+        {
+            if (segment != 1 && segment != 2) throw new ArgumentOutOfRangeException("segment");
+            lock (gate)
+            {
+                if ((filtering & segment) == 0 || started != (segment == 1 ? firstLaneStart : secondLaneStart))
+                    throw new InvalidOperationException("Mismatched firewall filter completion.");
+                filtering &= ~segment;
+            }
+        }
+
+        // Promote only a completed, fresh, live full pass. A handoff or a
+        // queued worker never marks either group as in progress.
+        public void EnableFirewallLanes()
+        {
+            Cause cause;
+            long t;
+            lock (gate)
+            {
+                if (splitFirewall || !running || !live || closing || failure != null ||
+                    !firewallSegmentsArmed || firewallReadMask != 0 || fullOk == 0 ||
+                    lastFirewallFirst != lastFirewallSecond)
+                    throw new InvalidOperationException(failure ?? "A live full firewall verification is required.");
+                t = now();
+                cause = Timeout(t);
+                if (cause == Cause.None) { splitFirewall = true; return; }
+            }
+            Trip(cause, null, t);
+            throw new InvalidOperationException(Describe(cause));
+        }
+
+        // Keep one outstanding provider read per group. Its actual start is
+        // also the unique receipt. The other reader owns its own bit and clock.
+        public long BeginFirewallLane(int segment)
+        {
+            if (segment != 1 && segment != 2) throw new ArgumentOutOfRangeException("segment");
+            Cause cause;
+            long t;
+            lock (gate)
+            {
+                if (!splitFirewall || !running || !live || closing || failure != null ||
+                    (firewallReadMask & segment) != 0)
+                    throw new InvalidOperationException(failure ?? "No available firewall lane.");
+                t = now();
+                cause = Timeout(t);
+                if (cause == Cause.None && t <= (segment == 1 ? lastFirewallFirst : lastFirewallSecond))
+                    cause = Cause.FirewallInvalid;
+                if (cause == Cause.None)
+                {
+                    if (turnOwner == segment) turnOwner = 0;
+                    if (segment == 1) firstLaneStart = t; else secondLaneStart = t;
+                    firewallReadMask |= segment;
+                    Monitor.Pulse(gate);
+                    return t;
+                }
+            }
+            Trip(cause, null, t);
+            throw new InvalidOperationException(Describe(cause));
+        }
+
+        public void ConfirmFirewallLane(int segment, long started)
+        {
+            if (segment != 1 && segment != 2) throw new ArgumentOutOfRangeException("segment");
+            ConfirmFirewall(segment, started, true);
+        }
+
+        // A queued check is idle. A blocked profile check, prepared request
+        // or serial read keeps its normal limit. A direct read already past
+        // profiles gets at most five more seconds, and only while a result
+        // younger than the unchanged acceptance age can still arrive.
         private int FirewallLimit(int group)
         {
-            return live && (firewallReadMask & group) != 0
-                ? FirewallEvidenceMilliseconds : FirewallIdleMilliseconds;
+            if (!live || (firewallReadMask & group) == 0) return FirewallIdleMilliseconds;
+            if (!splitFirewall || (laneProfiles & group) == 0) return FirewallEvidenceMilliseconds;
+            long gap = group == 1 ? firstLaneStart - lastFirewallFirst : secondLaneStart - lastFirewallSecond;
+            long freshUntil = FirewallIdleMilliseconds + gap * 1000L / Stopwatch.Frequency;
+            return (int)Math.Max(FirewallEvidenceMilliseconds, Math.Min(ProgressLimitMilliseconds, freshUntil));
         }
 
         private long FirewallDue()
@@ -48,7 +222,7 @@ namespace ClaudeGuardNative
             if (proposed != 1 && proposed != 2) throw new ArgumentOutOfRangeException("proposed");
             lock (gate)
             {
-                if (!running || !live || closing || failure != null || !firewallSegmentsArmed || firewallReadMask != 0)
+                if (!running || !live || closing || failure != null || !firewallSegmentsArmed || splitFirewall || firewallReadMask != 0)
                     throw new InvalidOperationException(failure ?? "No idle pair of firewall proofs.");
                 const int peerReserveMilliseconds = 15000;
                 long peerStart = proposed == 1 ? lastFirewallSecond : lastFirewallFirst;
@@ -63,8 +237,8 @@ namespace ClaudeGuardNative
             long t;
             lock (gate)
             {
-                if (!running || !live || closing || failure != null || !firewallSegmentsArmed)
-                    throw new InvalidOperationException(failure ?? "No active firewall verifier.");
+                if (splitFirewall || !running || !live || closing || failure != null || !firewallSegmentsArmed)
+                    throw new InvalidOperationException(failure ?? "No serial firewall verifier.");
                 t = now();
                 // Never start or broaden a read after an existing deadline.
                 cause = Timeout(t);
@@ -90,12 +264,19 @@ namespace ClaudeGuardNative
         private ExitProbeResult last;
         private ExitProbeResult rejected;
         private volatile ExitProbe.Progress inFlight;
-        private volatile ExitProbe.Progress.Frame localStep, firewallStep;
+        private volatile ExitProbe.Progress.Frame localStep;
         private volatile bool firewallMissing;
         private long firstOk, secondOk, fullOk;
         private int maxFirstGap, maxSecondGap, maxFirewallRead, maxProcessRead;
         private long directPasses, approvedPasses;
         private int maxPreparedWait, maxDirectCheck, maxApprovedCheck;
+
+        // A fresh peer still needs a new runspace, modules and a contract
+        // check. Keep the verified serial path when that start is too close.
+        public bool CanStartFirewallPeer()
+        {
+            return FirewallRemainingMs() > PeerStartupMilliseconds;
+        }
 
         public int FirewallRemainingMs()
         {
@@ -110,12 +291,12 @@ namespace ClaudeGuardNative
 
         // The inactive group can have a shorter deadline than a full check.
         // Budget the handoff against BOTH clocks, without arming any new read.
-        // Only BeginFirewallRead may change the mask. Neither clock is renewed.
+        // Only a reader may change its active bit. Neither clock is renewed here.
         public int PreparedWaitBudgetMs()
         {
             lock (gate)
             {
-                if (!running || !live || closing || failure != null || !firewallSegmentsArmed || firewallReadMask == 0)
+                if (!running || !live || closing || failure != null || !firewallSegmentsArmed || splitFirewall || firewallReadMask == 0)
                     return 0;
                 long t = now();
                 long fullDue = Math.Min(lastFirewallFirst, lastFirewallSecond) + Ticks(FirewallEvidenceMilliseconds);
@@ -128,8 +309,39 @@ namespace ClaudeGuardNative
 
         private string preparedResult = "";
         private long preparedLateOk, preparedFallbacks, directOnlyReads;
-        private long lastQueue, lastDirect, lastValidated, lastRecheck;
-        private int readOrdinal;
+        // A healthy peer must never overwrite the stage recorded for a
+        // slow group. These diagnostics are independent of the proof clocks.
+        private sealed class FirewallTrace
+        {
+            internal Thread Reader;
+            internal long Queue, Direct, Validated, Recheck;
+            internal int Ordinal;
+            internal ExitProbe.Progress.Frame Step;
+        }
+        private readonly FirewallTrace serialTrace = new FirewallTrace();
+        private readonly FirewallTrace firstTrace = new FirewallTrace();
+        private readonly FirewallTrace secondTrace = new FirewallTrace();
+
+        public void BindFirewallTrace(int group)
+        {
+            if (group != 1 && group != 2) throw new ArgumentOutOfRangeException("group");
+            lock (gate)
+            {
+                if (!splitFirewall || closing || failure != null) return;
+                FirewallTrace trace = group == 1 ? firstTrace : secondTrace;
+                trace.Reader = Thread.CurrentThread;
+                trace.Queue = now();
+                trace.Ordinal = 1;
+                trace.Step = new ExitProbe.Progress.Frame { Stage = "QueueRead", Start = trace.Queue };
+            }
+        }
+
+        private FirewallTrace ReaderTrace()
+        {
+            if (splitFirewall && Thread.CurrentThread == firstTrace.Reader) return firstTrace;
+            if (splitFirewall && Thread.CurrentThread == secondTrace.Reader) return secondTrace;
+            return serialTrace;
+        }
         private string interruptedFirewallTiming = "";
         internal string InterruptedFirewallTiming { get { lock (gate) return interruptedFirewallTiming; } }
         public string PreparedResult { get { lock (gate) return preparedResult; } }
@@ -178,17 +390,18 @@ namespace ClaudeGuardNative
             lock (gate)
             {
                 if (failure != null || closing) return;
-                if (stage == "QueueRead" || (lastQueue == 0 && stage == "Rules"))
+                FirewallTrace trace = ReaderTrace();
+                if (stage == "QueueRead" || (trace.Queue == 0 && stage == "Rules"))
                 {
-                    ++readOrdinal;
-                    lastQueue = stamp;
-                    lastDirect = lastValidated = lastRecheck = 0;
+                    ++trace.Ordinal;
+                    trace.Queue = stamp;
+                    trace.Direct = trace.Validated = trace.Recheck = 0;
                     preparedResult = "";
                 }
-                if (stage == "DirectProfiles") lastDirect = stamp;
-                if (stage == "DirectValidate") lastValidated = stamp;
-                if (stage == "Rules" && lastDirect != 0) lastRecheck = stamp;
-                firewallStep = new ExitProbe.Progress.Frame { Stage = stage, Start = stamp };
+                if (stage == "DirectProfiles") trace.Direct = stamp;
+                if (stage == "DirectValidate") trace.Validated = stamp;
+                if (stage == "Rules" && trace.Direct != 0) trace.Recheck = stamp;
+                trace.Step = new ExitProbe.Progress.Frame { Stage = stage, Start = stamp };
             }
         }
         // This worker can initiate shutdown even while the owner is blocked in WMI.
@@ -478,10 +691,9 @@ namespace ClaudeGuardNative
         public void Start(CliProcessJob target, ExitPolicy currentPolicy, string localAddress,
             int interfaceIndex, string id, ExitProbeResult initial, long localStart)
         {
-            if (initial == null || !initial.Ok || !initial.PolicyAllowed || String.IsNullOrEmpty(initial.Ip)
-                || currentPolicy == null || !currentPolicy.Enabled)
-                throw new InvalidOperationException("No verified initial exit for this session.");
             var snapshot = ExitPolicyStore.NormalizeAndValidate(currentPolicy);
+            if (!ExitPolicyStore.IsApprovedSessionExit(snapshot, initial))
+                throw new InvalidOperationException("The initial exit must match an approved IPv4 address and any configured country rules.");
             if (fixtureStop == null)
             {
                 Guid verify;
@@ -615,7 +827,7 @@ namespace ClaudeGuardNative
 
         public void ConfirmFirewallFull(long started) { ConfirmFirewall(0, started); }
 
-        private void ConfirmFirewall(int segment, long started)
+        private void ConfirmFirewall(int segment, long started, bool lane = false)
         {
             Cause cause;
             long t;
@@ -626,6 +838,10 @@ namespace ClaudeGuardNative
                 if (wasLive && !live) throw new InvalidOperationException("The protected session has ended.");
                 t = now();
                 cause = Timeout(t);
+                if (cause == Cause.None && (splitFirewall != lane || (lane &&
+                    ((firewallReadMask & segment) == 0 ||
+                    started != (segment == 1 ? firstLaneStart : secondLaneStart)))))
+                    cause = Cause.FirewallInvalid;
                 // A full read is indivisible. A partial result only covers its own group.
                 if (cause == Cause.None && (Expired(started, t, FirewallIdleMilliseconds) ||
                     (segment != 2 && started <= lastFirewallFirst) || (segment != 1 && started <= lastFirewallSecond)))
@@ -644,7 +860,14 @@ namespace ClaudeGuardNative
                         maxGroupGap = Math.Max(maxFirstGap, maxSecondGap);
                         maxFirewallRead = Math.Max(maxFirewallRead, GapMs(started, t));
                     }
-                    firewallReadMask = 0;
+                    if (lane)
+                    {
+                        if (segment == 1) firstLaneStart = 0; else secondLaneStart = 0;
+                        filtering &= ~segment;
+                        laneProfiles &= ~segment;
+                        firewallReadMask &= ~segment;
+                    }
+                    else firewallReadMask = 0;
                     if (segment != 2) lastFirewallFirst = started;
                     if (segment != 1) lastFirewallSecond = started;
                     Monitor.Pulse(gate);
@@ -894,12 +1117,14 @@ namespace ClaudeGuardNative
                     InterruptedProbe = pending.Current;
                 else if (cause == Cause.Firewall1Expired || cause == Cause.Firewall2Expired ||
                     cause == Cause.FirewallCoverage || cause == Cause.FirewallInvalid)
-                    {
-                    InterruptedProbe = firewallStep ?? localStep;
+                {
+                    FirewallTrace trace = splitFirewall && cause == Cause.Firewall1Expired ? firstTrace
+                        : splitFirewall && cause == Cause.Firewall2Expired ? secondTrace : ReaderTrace();
+                    InterruptedProbe = trace.Step ?? serialTrace.Step ?? localStep;
                     // Durations and counters only. Collect after emergency enforcement.
                     interruptedFirewallTiming = String.Format(CultureInfo.InvariantCulture,
-                        "{0}/{1}/{2}/{3}/{4}", Math.Min(999999, readOrdinal), AgeAtTrip(lastQueue),
-                        AgeAtTrip(lastDirect), AgeAtTrip(lastValidated), AgeAtTrip(lastRecheck));
+                        "{0}/{1}/{2}/{3}/{4}", Math.Min(999999, trace.Ordinal), AgeAtTrip(trace.Queue),
+                        AgeAtTrip(trace.Direct), AgeAtTrip(trace.Validated), AgeAtTrip(trace.Recheck));
                 }
                 else if (cause == Cause.LocalExpired ||
                     cause == Cause.BindingChanged || cause == Cause.LocalInvalid)

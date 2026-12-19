@@ -415,14 +415,19 @@ function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$Du
     }
 
     $readStarted = [Diagnostics.Stopwatch]::GetTimestamp()
+    $peerRefresh = $false
     if ($Segment -eq 2) {
         # During a session the owner maintains each group deadline independently, with a separate bound for an active read.
         # Supply recent, authenticated CIM identities to the association queries.
         # Never renew the clock for active rule metadata from this stage.
-        $elapsed = $readStarted - $script:GuardVerifiedRuleMap.ReadAt
+        $isPeer = $script:GuardVerifiedRuleMap.ContainsKey('PeerIdentityStart')
+        $identityStart = if ($isPeer) { $script:GuardVerifiedRuleMap.PeerIdentityStart }
+                         else { $script:GuardVerifiedRuleMap.ReadAt }
+        $elapsed = $readStarted - $identityStart
         if ($elapsed -lt 0) { throw 'Firewall identities require a fresh read.' }
-        if ($elapsed -ge 8 * [Diagnostics.Stopwatch]::Frequency) {
+        if (!$script:GuardVerifiedRuleMap.Identities -or $elapsed -ge 8 * [Diagnostics.Stopwatch]::Frequency) {
             # Reacquire active identities. This cannot renew the other group's metadata.
+            $peerRefresh = $isPeer
             $rules = @(Get-GuardRecordedActiveRules $names -MonitorStopRequested $MonitorStopRequested)
         } else {
             $rules = $script:GuardVerifiedRuleMap.Identities
@@ -445,6 +450,11 @@ function Assert-GuardCoverage($Specifications, [string[]]$RuleNames, [switch]$Du
         if ($Segment -eq 1) {
             $map.Identities = $rules
             $map.ReadAt = $readStarted
+        } elseif ($peerRefresh) {
+            # Cache only the association handles in this isolated runspace.
+            # A cache hit cannot reset this start or the primary proof clock.
+            $map.Identities = $rules
+            $map.PeerIdentityStart = $readStarted
         }
         return
     }

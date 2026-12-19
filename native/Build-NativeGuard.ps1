@@ -3,7 +3,7 @@
 param([string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
-$version = '2.1.2.16'
+$version = '2.1.3'
 $buildFolder = [IO.Path]::GetFullPath($OutputDirectory)
 $corePath = Join-Path $buildFolder 'NetworkCore.ps1'
 $coreFiles = @(
@@ -48,6 +48,14 @@ $compilerArguments = @(
     "/resource:$(Join-Path $PSScriptRoot 'NativeSession.ps1'),NativeSession.ps1",
     "/resource:$(Join-Path $PSScriptRoot 'NativeDns.ps1'),NativeDns.ps1",
     "/resource:$(Join-Path $PSScriptRoot 'ui\Theme.xaml'),Theme.xaml",
+    "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit0.png'),Orbit0.png",
+    "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit0.ico'),Orbit0.ico",
+    "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit1.png'),Orbit1.png",
+    "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit1.ico'),Orbit1.ico",
+    "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit2.png'),Orbit2.png",
+    "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit2.ico'),Orbit2.ico",
+    "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit3.png'),Orbit3.png",
+    "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit3.ico'),Orbit3.ico",
     (Join-Path $PSScriptRoot 'Program.cs'),
     (Join-Path $PSScriptRoot 'GuardMutex.cs'),
     (Join-Path $PSScriptRoot 'WorkerVersionLock.cs'),
@@ -77,8 +85,10 @@ $compilerArguments = @(
     (Join-Path $PSScriptRoot 'ui\DesktopHygienePage.cs'),
     (Join-Path $PSScriptRoot 'ui\SystemMaintenancePage.cs'),
     (Join-Path $PSScriptRoot 'ui\GuardMainWindow.cs'),
+    (Join-Path $PSScriptRoot 'ui\OrbitShell.cs'),
     (Join-Path $PSScriptRoot 'RegionalSettingsWindow.cs'),
     (Join-Path $PSScriptRoot 'WindowsStartupRegion.cs'),
+    (Join-Path $PSScriptRoot 'WindowsLocationGate.cs'),
     (Join-Path $PSScriptRoot 'DnsSettingsWindow.cs'),
     (Join-Path $PSScriptRoot 'GuardDiagnostics.cs'),
     (Join-Path $PSScriptRoot 'TripHistory.cs')
@@ -93,6 +103,14 @@ if ($LASTEXITCODE -ne 0) { throw 'The native guard window build failed.' }
 $management = "/resource:$(Join-Path $PSScriptRoot 'Manage-NativeGuard.ps1'),Manage-NativeGuard.ps1"
 & $compiler '/target:exe' '/define:GUARD_CONSOLE' "$management" "/out:$console" @compilerArguments
 if ($LASTEXITCODE -ne 0) { throw 'The native guard console build failed.' }
+foreach ($binary in @($app, $console)) {
+    $identity = [Reflection.AssemblyName]::GetAssemblyName($binary)
+    $file = [Diagnostics.FileVersionInfo]::GetVersionInfo($binary)
+    if ($identity.Name -ne [IO.Path]::GetFileNameWithoutExtension($binary) -or
+        $identity.Version.ToString() -ne "$version.0" -or $file.FileVersion -ne "$version.0") {
+        throw 'The compiled identity or file version does not match this release.'
+    }
+}
 $hashes = @(Get-FileHash -LiteralPath $app,$console -Algorithm SHA256)
 $lines = @($hashes | ForEach-Object { '{0}  {1}' -f $_.Hash, (Split-Path -Leaf $_.Path) })
 [IO.File]::WriteAllLines((Join-Path $buildFolder 'SHA256SUMS.txt'), $lines, [Text.Encoding]::ASCII)

@@ -120,7 +120,8 @@ namespace ClaudeGuardNative
                 if (GuardEngine.IsElevated()) return false;
                 DirectoryInfo directory = Directory.CreateDirectory(LogFolder);
                 if ((directory.Attributes & FileAttributes.ReparsePoint) != 0) return false;
-                int wait = !LiveTrip(result) ? 100 : result.ShutdownStatus == "Pending" ? 300 : 3000;
+                int wait = LiveTrip(result) ? (result.ShutdownStatus == "Pending" ? 300 : 3000) :
+                    (!result.Ok && StartupLabel(result.StartupStage, false).Length > 0 ? 1000 : 100);
                 return AppendEvent(LogFolder, FormatEvent(action, result), wait);
             }
             catch (Exception) { return false; }
@@ -182,10 +183,12 @@ namespace ClaudeGuardNative
                 case "EnvVar": case "SystemProxy": case "ManualProxy": case "AutoConfig": case "AutoDetect": case "WinHttp":
                     proxy = " proxy=" + result.ProxyIssue; break;
             }
+            string startup = !result.Ok && !LiveTrip(result) && (action == "Launch" || action == "LaunchCli") &&
+                StartupLabel(result.StartupStage, false).Length > 0 ? " startupStage=" + result.StartupStage : "";
             return DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
                 + " " + action + " " + outcome + exit + proxy
                 + (result.RegionalStatus == "Blocked" || result.RegionalStatus == "Unverified" ? " regional=" + result.RegionalStatus : "")
-                + FormatTripFields(result)
+                + startup + FormatTripFields(result)
                 + Environment.NewLine;
         }
 

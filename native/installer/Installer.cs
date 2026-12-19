@@ -18,14 +18,14 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: AssemblyTitle("Claude Guard Native Setup")]
 [assembly: AssemblyProduct("Claude Guard Native")]
-[assembly: AssemblyVersion("2.1.2.16")]
-[assembly: AssemblyFileVersion("2.1.2.16")]
+[assembly: AssemblyVersion("2.1.3.0")]
+[assembly: AssemblyFileVersion("2.1.3.0")]
 
 namespace ClaudeGuardSetup
 {
     internal static class Installer
     {
-        private const string VersionText = "2.1.2.16";
+        private const string VersionText = "2.1.3";
         private const string Title = "Claude Guard Native " + VersionText;
         private const string Gui = "ClaudeGuardNative-" + VersionText + "-x64.exe";
         private const string ConsoleFile = "ClaudeGuardNativeConsole-" + VersionText + "-x64.exe";
@@ -96,7 +96,7 @@ namespace ClaudeGuardSetup
                     BitConverter.ToUInt16(image, offset + 92) == (name == Gui ? 2 : 3), "Invalid x64 application type.");
                 AssemblyName identity = Assembly.ReflectionOnlyLoad(image).GetName();
                 Require(identity.Name == Path.GetFileNameWithoutExtension(name) &&
-                    identity.Version.ToString() == VersionText, "Application identity or version mismatch.");
+                    identity.Version.ToString() == VersionText + ".0", "Application identity or version mismatch.");
             }
             return bytes;
         }

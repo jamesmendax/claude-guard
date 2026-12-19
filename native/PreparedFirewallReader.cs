@@ -275,7 +275,7 @@ namespace ClaudeGuardNative
             private readonly Task<bool> response;
             private int consumed;
             private long responseStart;
-            private bool policyRejected;
+            private volatile bool policyRejected;
             private long verifiedStart;
 
             public long VerifiedStart { get { return Interlocked.Read(ref verifiedStart); } }
@@ -327,15 +327,17 @@ namespace ClaudeGuardNative
                     while (!response.IsCompleted)
                     {
                         if (monitorStopRequested != null && monitorStopRequested()) return Reject("Stopped");
+                        if (policyRejected) return Reject("Rejected");
                         long remaining = Math.Min(completeWaitMs - wait.ElapsedMilliseconds, due - age.ElapsedMilliseconds);
                         if (remaining <= 0) return Reject("Timeout");
                         response.Wait((int)Math.Min(StopPollMs, remaining));
                     }
 
                     if (monitorStopRequested != null && monitorStopRequested()) return Reject("Stopped");
-                    if (response.Status == TaskStatus.RanToCompletion && policyRejected) return Reject("Rejected");
+                    if (policyRejected) return Reject("Rejected");
                     if (wait.ElapsedMilliseconds >= completeWaitMs || age.ElapsedMilliseconds >= due) return Reject("Timeout");
                     if (response.Status != TaskStatus.RanToCompletion || !response.Result) return Reject("Unavailable");
+                    if (!Fresh(responseStart, LifetimeMs)) return Reject("Timeout");
                     Interlocked.Exchange(ref verifiedStart, responseStart);
                     Outcome = "Verified";
                     return true;
@@ -536,6 +538,13 @@ namespace ClaudeGuardNative
             }
         }
 
+        private static bool Fresh(long started, int limitMs)
+        {
+            long now = Stopwatch.GetTimestamp();
+            return started > 0 && started <= now &&
+                (now - started) * 1000.0 / Stopwatch.Frequency < limitMs;
+        }
+
         private static bool IsSegmentOperation(byte op)
         {
             return op == CoverageFirst || op == CoverageSecond;
@@ -584,9 +593,10 @@ namespace ClaudeGuardNative
 
             private sealed class Read
             {
-                internal readonly byte Operation;
+                internal byte Operation;
                 internal readonly byte[] Payload;
                 internal int Waiters;
+                internal int LiveWaiters;
                 internal long Started;
                 internal bool Finished;
                 internal bool Passed;
@@ -600,7 +610,7 @@ namespace ClaudeGuardNative
 
                 internal bool MatchesRequest(byte op, byte[] payload)
                 {
-                    return Operation == op && SamePayload(payload);
+                    return (Operation == op || (IsFull(Operation) && IsFull(op))) && SamePayload(payload);
                 }
 
                 internal bool SamePayload(byte[] payload)
@@ -614,53 +624,84 @@ namespace ClaudeGuardNative
                 return (long)((Stopwatch.GetTimestamp() - timestamp) * 1000.0 / Stopwatch.Frequency);
             }
 
+            private static bool IsFull(byte op)
+            {
+                return op == Coverage || op == RebuildCoverage;
+            }
+
+            private static bool IsLive(byte op)
+            {
+                return op == RebuildCoverage || IsSegmentOperation(op);
+            }
+
+            private void Enqueue(Read item)
+            {
+                // Both live segments and live rebuilds take their place at the
+                // end of the same FIFO. Only background jobs can be overtaken.
+                LinkedListNode<Read> next = pending.First;
+                if (item.LiveWaiters > 0)
+                    while (next != null && next.Value.LiveWaiters > 0) next = next.Next;
+                if (item.LiveWaiters > 0 && next != null) pending.AddBefore(next, item);
+                else pending.AddLast(item);
+                Monitor.PulseAll(gate);
+            }
+
             private Read Join(byte operation, byte[] payload)
+            {
+                return JoinRequest(operation, payload, IsLive(operation));
+            }
+
+            private Read JoinRequest(byte operation, byte[] payload, bool live)
             {
                 if (running != null && running.MatchesRequest(operation, payload))
                 {
+                    if (live) running.LiveWaiters++;
                     running.Waiters++;
                     return running;
                 }
 
-                LinkedListNode<Read> entry = pending.First;
-                LinkedListNode<Read> afterSegments = null;
-                while (entry != null)
+                for (var node = pending.First; node != null; node = node.Next)
                 {
-                    if (entry.Value.MatchesRequest(operation, payload))
+                    var item = node.Value;
+                    if (!item.MatchesRequest(operation, payload)) continue;
+                    // A split status check only gains priority when a live owner joins.
+                    if (live && ++item.LiveWaiters == 1)
                     {
-                        entry.Value.Waiters++;
-                        return entry.Value;
+                        pending.Remove(node);
+                        if (operation == RebuildCoverage) item.Operation = RebuildCoverage;
+                        Enqueue(item);
                     }
-                    if (afterSegments == null && !IsSegmentOperation(entry.Value.Operation))
-                        afterSegments = entry;
-                    entry = entry.Next;
+                    item.Waiters++;
+                    return item;
                 }
 
-                var item = new Read(operation, payload);
-                item.Waiters = 1;
-                if (IsSegmentOperation(operation) && afterSegments != null)
-                    pending.AddBefore(afterSegments, item);
-                else
-                    pending.AddLast(item);
-                Monitor.PulseAll(gate);
-                return item;
+                var added = new Read(operation, payload);
+                added.Waiters = 1;
+                added.LiveWaiters = live ? 1 : 0;
+                Enqueue(added);
+                return added;
+            }
+
+            private long DispatchDelay(Read next)
+            {
+                if (next.LiveWaiters > 0 || segmentFinished == 0) return 0;
+                return Math.Max(0L, SegmentIdleMs - SinceMilliseconds(segmentFinished));
             }
 
             internal bool Check(byte op, byte[] payload, out long started, out bool rejected)
             {
                 started = 0;
                 rejected = false;
-                int budget = IsSegmentOperation(op) || op == RebuildCoverage ? SegmentRequestMs : RequestMs;
+                int budget = IsLive(op) ? SegmentRequestMs : RequestMs;
                 var deadline = Stopwatch.StartNew();
                 lock (gate)
                 {
                     Read first, second = null;
                     if (op == Coverage && ShouldSplitFullRead(payload))
                     {
-                        // The existing segment is usable only while running. The other segment must
-                        // be pending or a fresh read, even if its previous result was affirmative.
-                        first = Join(CoverageFirst, payload);
-                        second = Join(CoverageSecond, payload);
+                        // Each half must be queued, running or new. Never reuse a completed verdict.
+                        first = JoinRequest(CoverageFirst, payload, false);
+                        second = JoinRequest(CoverageSecond, payload, false);
                     }
                     else first = Join(op, payload);
 
@@ -670,18 +711,39 @@ namespace ClaudeGuardNative
                         {
                             if (first.Rejected || (second != null && second.Rejected)) { rejected = true; return false; }
                             long remaining = budget - deadline.ElapsedMilliseconds;
+                            // A live owner may join a slower status job. Do not spend
+                            // a fresh waiting budget on a result already too old to use.
+                            // The request owner retains its own deadline. An observed
+                            // rejection above still wins over an expired timestamp.
+                            if (first.Started > 0)
+                                remaining = Math.Min(remaining, (second == null ? budget : SegmentRequestMs)
+                                    - SinceMilliseconds(first.Started));
+                            if (second != null && second.Started > 0)
+                                remaining = Math.Min(remaining, SegmentRequestMs - SinceMilliseconds(second.Started));
                             if (remaining <= 0) return false;
                             Monitor.Wait(gate, (int)remaining);
                         }
 
                         rejected = first.Rejected || (second != null && second.Rejected);
-                        if (deadline.ElapsedMilliseconds >= budget || !first.Passed || (second != null && !second.Passed))
+                        if (rejected || deadline.ElapsedMilliseconds >= budget || !first.Passed ||
+                            (second != null && !second.Passed)) return false;
+                        // A join cannot restart a proof clock. A stale rejection still applies.
+                        int maxAge = second != null ? SegmentRequestMs : budget;
+                        if (!Fresh(first.Started, maxAge) || (second != null && !Fresh(second.Started, maxAge)))
                             return false;
                         started = second == null ? first.Started : Math.Min(first.Started, second.Started);
-                        return started > 0;
+                        return true;
                     }
                     finally
                     {
+                        if (IsLive(op) && --first.LiveWaiters == 0 && first.Waiters > 1 &&
+                            first != running && !first.Finished)
+                        {
+                            // An abandoned live waiter cannot lend priority to a status job.
+                            pending.Remove(first);
+                            if (first.Operation == RebuildCoverage) first.Operation = Coverage;
+                            Enqueue(first);
+                        }
                         Release(first);
                         if (second != null) Release(second);
                     }
@@ -690,8 +752,17 @@ namespace ClaudeGuardNative
 
             private bool ShouldSplitFullRead(byte[] payload)
             {
-                if (running != null && IsSegmentOperation(running.Operation) && running.SamePayload(payload))
-                    return true;
+                // Prefer a single identical full check, even when a matching
+                // segment is also present. A live rebuild never takes this path.
+                if (running != null && running.MatchesRequest(Coverage, payload)) return false;
+                bool matchingSegment = running != null && IsSegmentOperation(running.Operation) &&
+                    running.SamePayload(payload);
+                foreach (var item in pending)
+                {
+                    if (item.MatchesRequest(Coverage, payload)) return false;
+                    if (IsSegmentOperation(item.Operation) && item.SamePayload(payload)) matchingSegment = true;
+                }
+                if (matchingSegment) return true;
 
                 // This digest is only a scheduling hint. It contains no completed verdict.
                 if (recentSegmentDigest == null || SinceMilliseconds(segmentFinished) >= RecentSegmentMs)
@@ -704,6 +775,15 @@ namespace ClaudeGuardNative
             {
                 if (--item.Waiters == 0 && item != running && !item.Finished)
                     pending.Remove(item);
+            }
+
+            private Read Dispatch()
+            {
+                running = pending.First.Value;
+                pending.RemoveFirst();
+                running.Started = Stopwatch.GetTimestamp();
+                Monitor.PulseAll(gate);
+                return running;
             }
 
             internal void Run(Runspace session)
@@ -721,14 +801,11 @@ namespace ClaudeGuardNative
                                 continue;
                             }
 
-                            long idle = segmentFinished == 0 ? 0 : SegmentIdleMs - SinceMilliseconds(segmentFinished);
+                            long idle = DispatchDelay(pending.First.Value);
                             if (idle <= 0) break;
                             Monitor.Wait(gate, (int)idle);
                         }
-                        item = pending.First.Value;
-                        pending.RemoveFirst();
-                        item.Started = Stopwatch.GetTimestamp();
-                        running = item;
+                        item = Dispatch();
                     }
 
                     bool passed = false, rejected = false;

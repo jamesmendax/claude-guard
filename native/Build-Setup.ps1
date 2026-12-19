@@ -3,7 +3,7 @@
 param([string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
-$version = '2.1.2.16'
+$version = '2.1.3'
 $destination = [IO.Path]::GetFullPath($OutputDirectory)
 $null = & (Join-Path $PSScriptRoot 'Build-NativeGuard.ps1') -OutputDirectory $destination
 $compiler = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -22,6 +22,14 @@ foreach ($name in "ClaudeGuardNative-$version-x64.exe", "ClaudeGuardNativeConsol
 $options += Join-Path $PSScriptRoot 'installer\Installer.cs'
 & $compiler @options
 if ($LASTEXITCODE -ne 0) { throw 'The setup build failed.' }
+foreach ($binary in @($setup)) {
+    $identity = [Reflection.AssemblyName]::GetAssemblyName($binary)
+    $file = [Diagnostics.FileVersionInfo]::GetVersionInfo($binary)
+    if ($identity.Name -ne [IO.Path]::GetFileNameWithoutExtension($binary) -or
+        $identity.Version.ToString() -ne "$version.0" -or $file.FileVersion -ne "$version.0") {
+        throw 'The compiled identity or file version does not match this release.'
+    }
+}
 $verification = Start-Process -FilePath $setup -ArgumentList '--verify-only' -WorkingDirectory $destination -WindowStyle Hidden -PassThru -Wait
 if ($verification.ExitCode -ne 0) { throw 'The embedded package could not be verified.' }
 Get-FileHash -Algorithm SHA256 -LiteralPath $setup

@@ -1034,6 +1034,14 @@ namespace ClaudeGuardNative
                         "Windows 尚未确认所有 Claude 进程都已退出。请先重新检查，再启动新会话。");
                     SetChip(NodeTone.Danger, UiStrings.T("Closure unconfirmed", "退出未确认"));
                 }
+                else if (!r.Ok && !sessionBusy && r.GuardReason == "unavailable" &&
+                    GuardDiagnostics.StartupLabel(r.StartupStage, false).Length != 0)
+                {
+                    headline.Text = UiStrings.T("Guard blocked startup", "Guard 已拦截启动");
+                    subtitle.Text = UiStrings.T("Failed step    ", "未通过的环节    ") +
+                        GuardDiagnostics.StartupLabel(r.StartupStage, UiStrings.IsChinese);
+                    SetChip(NodeTone.Danger, UiStrings.T("Not launched", "未能启动"));
+                }
                 else if (!r.Ok && (r.GuardReason == "unavailable" || sessionBusy))
                 {
                     headline.Text = sessionBusy
@@ -1426,6 +1434,8 @@ namespace ClaudeGuardNative
                         UiStrings.T("   Region ", "   地区 ") + ValueOrDash(result.WindowsHomeLocation);
 
                 if (!String.IsNullOrWhiteSpace(result.Message)) lines.Add(result.Message);
+                if (GuardDiagnostics.StartupLabel(result.StartupStage, false).Length > 0)
+                    lines.Add(UiStrings.T("Startup step    ", "启动环节    ") + GuardDiagnostics.StartupLabel(result.StartupStage, UiStrings.IsChinese));
                 if (!String.IsNullOrWhiteSpace(result.GuardReason)) lines.Add(UiStrings.T("Check · ", "核验项目 · ") + result.GuardReason);
                 if (!String.IsNullOrWhiteSpace(result.ProxyIssue) && result.ProxyIssue != "None")
                     lines.Add(UiStrings.T("System proxy · ", "系统代理 · ") + result.ProxyIssue);

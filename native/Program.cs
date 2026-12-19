@@ -17,8 +17,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.1.2.16")]
-[assembly: AssemblyFileVersion("2.1.2.16")]
+[assembly: AssemblyVersion("2.1.3.0")]
+[assembly: AssemblyFileVersion("2.1.3.0")]
 
 namespace ClaudeGuardNative
 {
@@ -55,6 +55,7 @@ namespace ClaudeGuardNative
         public string ExitAttemptHistory;
         public string ExitAttemptTiming;
         public string AdmissionTiming;
+        public string StartupStage;
         public bool ProcessIdentityFailure;
         public string ShutdownStatus;
         public string GuardReason;
@@ -114,7 +115,7 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.1.2.16";
+        internal const string VersionText = "2.1.3";
         internal const string DisplayVersion = VersionText;
 
         internal static ExitProbeResult CheckExit(ExitPolicy policy)
@@ -298,6 +299,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                     }
                 }
                 // Every retry uses a new admission, including the exit and firewall checks.
+                if (!result.Ok && !String.IsNullOrEmpty(result.StartupStage)) GuardDiagnostics.Record(mode, result);
                 result = RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate, studioStopRequested, workspace, manualUpdate);
             }
             GuardDiagnostics.Record(mode, result);
@@ -691,6 +693,7 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
         {
             GuardResult result = GuardResult.Failure(message);
             result.GuardReason=reason;
+            result.StartupStage = reason == "capacity" ? "Admission" : "Policy";
             if (studioStopRequested != null) result.ShutdownStatus = "NotAttempted";
             return result;
         }
@@ -728,6 +731,7 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
                 ExitAttemptHistory = ReadOptionalProperty<string>(result, "ExitAttemptHistory", ""),
                 ExitAttemptTiming = ReadOptionalProperty<string>(result, "ExitAttemptTiming", ""),
                 AdmissionTiming = ReadOptionalProperty<string>(result, "AdmissionTiming", ""),
+                StartupStage = ReadOptionalProperty<string>(result, "StartupStage", ""),
                 ProcessIdentityFailure = ReadOptionalProperty<bool>(result, "ProcessIdentityFailure", false),
                 ShutdownStatus = ReadOptionalProperty<string>(result, "ShutdownStatus", ""),
                 TimeZoneStatus = ReadOptionalProperty<string>(result, "TimeZoneStatus", ""),

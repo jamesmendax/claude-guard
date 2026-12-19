@@ -228,6 +228,23 @@ namespace ClaudeGuardNative
             };
         }
 
+        // A diagnostic may test a country alone. A protected session also
+        // needs an explicitly saved address. Never learn it from the probe.
+        public static bool IsApprovedSessionExit(ExitPolicy policy, ExitProbeResult sample)
+        {
+            if (policy == null || !policy.Enabled || sample == null || !sample.Ok ||
+                !sample.PolicyAllowed || String.IsNullOrEmpty(sample.Ip))
+                return false;
+
+            ExitPolicy clean;
+            try { clean = NormalizeAndValidate(policy); }
+            catch (InvalidOperationException) { return false; }
+            if (!clean.Enabled || Array.IndexOf(clean.AllowedIpv4s, sample.Ip) < 0)
+                return false;
+            return clean.AllowedCountries.Length == 0 ||
+                Array.IndexOf(clean.AllowedCountries, sample.Country) >= 0;
+        }
+
         public static string NormalizeHost(string host)
         {
             string trimmed = host == null ? "" : host.Trim().ToLowerInvariant();
@@ -956,7 +973,7 @@ namespace ClaudeGuardNative
                         timing.Enter("HTTP", sw.ElapsedMilliseconds);
                         string request = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                             "Host: " + targetHost + "\r\n" +
-                            "User-Agent: ClaudeGuardNative/2.1.2.16\r\n" +
+                            "User-Agent: ClaudeGuardNative/2.1.3\r\n" +
                             "Accept: text/plain\r\n" +
                             "Connection: close\r\n\r\n";
                         byte[] payload = Encoding.ASCII.GetBytes(request);
