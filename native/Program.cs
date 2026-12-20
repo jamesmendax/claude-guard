@@ -13,12 +13,18 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
+#if !GUARD_CONSOLE
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using Microsoft.Win32.SafeHandles;
+#endif
 
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.1.3.0")]
-[assembly: AssemblyFileVersion("2.1.3.0")]
+[assembly: AssemblyVersion("2.1.10.0")]
+[assembly: AssemblyFileVersion("2.1.10.0")]
 
 namespace ClaudeGuardNative
 {
@@ -115,7 +121,7 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.1.3";
+        internal const string VersionText = "2.1.10";
         internal const string DisplayVersion = VersionText;
 
         internal static ExitProbeResult CheckExit(ExitPolicy policy)
@@ -183,9 +189,28 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
 
         internal static Collection<PSObject> Invoke(PowerShell shell)
         {
-            Collection<PSObject> result = shell.Invoke();
+            Collection<PSObject> result;
+            try { result = shell.Invoke(); }
+            catch (Exception error)
+            {
+                GuardRunLog.Error("PowerShell.Invoke", error);
+                try
+                {
+                    var runtime = error as RuntimeException;
+                    if (runtime != null && runtime.ErrorRecord != null)
+                        GuardRunLog.ScriptError("PowerShell.Invoke.ErrorRecord", runtime.ErrorRecord);
+                    foreach (ErrorRecord record in shell.Streams.Error)
+                        GuardRunLog.ScriptError("PowerShell.Streams.Error", record);
+                }
+                catch (Exception) { }
+                throw;
+            }
             if (shell.Streams.Error.Count != 0)
+            {
+                foreach (ErrorRecord record in shell.Streams.Error)
+                    GuardRunLog.ScriptError("PowerShell.Streams.Error", record);
                 throw new InvalidOperationException(shell.Streams.Error[0].Exception.Message);
+            }
             return result;
         }
 
@@ -229,6 +254,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
         internal static GuardResult Run(string mode, string timeZone, string[] cliArguments,
             Action<GuardResult> onMonitoringUpdate = null, Func<bool> studioStopRequested = null, string workspace = null, bool manualUpdate = false)
         {
+            GuardRunLog.Write("GuardEngine.Run", mode);
             if (mode == "FocusDesktop")
             {
                 GuardResult status = Run("StatusOverview");
@@ -247,6 +273,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
             {
                 if (studioStopRequested != null && studioStopRequested() && result.ShutdownStatus != "Unconfirmed")
                 {
+                    if (result.TripId != null) break;
                     result.Ok = true;
                     result.ExitCode = 130;
                     if (String.IsNullOrEmpty(result.ShutdownStatus)) result.ShutdownStatus = "NotAttempted";
@@ -302,6 +329,7 @@ if (-not $addresses.Count) { throw 'The verified VPN has no preferred IPv4 addre
                 if (!result.Ok && !String.IsNullOrEmpty(result.StartupStage)) GuardDiagnostics.Record(mode, result);
                 result = RunWindowsChecks(mode, timeZone, cliArguments, onMonitoringUpdate, studioStopRequested, workspace, manualUpdate);
             }
+            GuardRunLog.Result(mode + ".Return", result);
             GuardDiagnostics.Record(mode, result);
             return result;
         }
@@ -500,6 +528,16 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
         private static GuardResult RunWindowsChecks(string mode, string timeZone, string[] cliArguments,
             Action<GuardResult> onMonitoringUpdate, Func<bool> studioStopRequested, string workspace = null, bool manualUpdate = false)
         {
+            GuardRunLog.Write("RunWindowsChecks", mode);
+            GuardResult result = RunWindowsChecksCore(mode, timeZone, cliArguments, onMonitoringUpdate,
+                studioStopRequested, workspace, manualUpdate);
+            GuardRunLog.Result(mode + ".Checks", result);
+            return result;
+        }
+
+        private static GuardResult RunWindowsChecksCore(string mode, string timeZone, string[] cliArguments,
+            Action<GuardResult> onMonitoringUpdate, Func<bool> studioStopRequested, string workspace = null, bool manualUpdate = false)
+        {
             const string writerName = @"Global\ClaudeGuardNativeFirewallSetup";
             const string desktopSlot = @"Global\ClaudeGuardNativeSession";
             const string studioSlot = @"Global\ClaudeGuardNativeSession-Studio";
@@ -603,7 +641,9 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
                             // recorded before the GUI receives their advisory event.
                             if (!startup) protection.Alert = delegate(string shutdown)
                             {
-                                try { return GuardDiagnostics.RecordTrip(mode, protection, shutdown); }
+                                GuardRunLog.Write("SessionProtection.Alert", shutdown + " " + protection.ProtectionTrip
+                                + " " + protection.InterruptedStep);
+                            try { return GuardDiagnostics.RecordTrip(mode, protection, shutdown); }
                                 finally { GuardAlert.PublishTrip(); }
                             };
                             shell.AddParameter("Protection", protection);
@@ -622,7 +662,7 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
                             shell.AddParameter("CliArguments", cliArguments);
                         if (onMonitoringUpdate != null)
                             shell.AddParameter("OnMonitoringStarted",
-                                new Action<PSObject>(value => onMonitoringUpdate(ReadResult(value))));
+                                new Action<PSObject>(value => { var snapshot = ReadResult(value); GuardRunLog.Result("Publish-GuardMonitoring", snapshot); onMonitoringUpdate(snapshot); }));
                         if (studioStopRequested != null)
                             shell.AddParameter("StudioStopRequested", studioStopRequested);
                         Collection<PSObject> values;
@@ -642,9 +682,8 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
                         GuardResult answer = ReadResult(values[0]);
                         if (protection != null && !answer.Ok && protection.TripId != null)
                         {
-                            answer.TripId = protection.TripId;
+                            GuardDiagnostics.ApplyMonitorTrip(answer, protection);
                             answer.TripLogged = protection.TripLogged;
-                            if (!answer.TripLogged) GuardDiagnostics.AddInterruptedStep(answer, protection);
                         }
                         return answer;
                     }
@@ -652,6 +691,7 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
             }
             catch (Exception error)
             {
+                GuardRunLog.Error(mode + ".RunWindowsChecks", error);
                 return GuardResult.Failure(error.Message);
             }
             finally
@@ -986,6 +1026,220 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
 
     internal static class Program
     {
+#if !GUARD_CONSOLE
+        // The first dashboard holds one local pipe. A second copy can only
+        // request the existing dashboard or the ordinary guarded shortcut.
+        // No paths, user data, exit instructions or grants cross this channel.
+        private sealed class DashboardChannel : IDisposable
+        {
+            [DllImport("kernel32.dll")]
+            private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint id);
+            [DllImport("kernel32.dll")]
+            private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint id);
+            [DllImport("advapi32.dll", SetLastError = true)]
+            private static extern bool OpenProcessToken(IntPtr process, uint rights, out IntPtr token);
+            [DllImport("advapi32.dll", SetLastError = true)]
+            private static extern bool GetTokenInformation(IntPtr token, int informationClass,
+                out int value, int size, out int returned);
+            [DllImport("kernel32.dll")]
+            private static extern bool CloseHandle(IntPtr handle);
+            [DllImport("user32.dll")]
+            private static extern bool AllowSetForegroundWindow(uint process);
+
+            private readonly string name;
+            private readonly SecurityIdentifier user;
+            private readonly int session;
+            private readonly NamedPipeServerStream server;
+            private GuardMainWindow window;
+            private volatile bool closing;
+
+            internal DashboardChannel()
+            {
+                using (var identity = WindowsIdentity.GetCurrent()) user = identity.User;
+                using (var process = Process.GetCurrentProcess()) session = process.SessionId;
+                if (user == null || session <= 0 || GuardEngine.IsElevated())
+                    throw new UnauthorizedAccessException();
+                name = "ClaudeGuard.Dashboard." + GuardEngine.DisplayVersion + "." + user.Value + "." + session;
+                var acl = new PipeSecurity();
+                acl.SetAccessRuleProtection(true, false);
+                acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+                    PipeAccessRights.FullControl, AccessControlType.Deny));
+                acl.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));
+                try
+                {
+                    server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous, 256, 256, acl);
+                }
+                catch (IOException) { server = null; }
+                catch (UnauthorizedAccessException) { server = null; }
+            }
+
+            internal bool Primary { get { return server != null; } }
+
+            private bool KnownPeer(PipeStream pipe, bool receiving)
+            {
+                uint pid;
+                bool identified = receiving ? GetNamedPipeClientProcessId(pipe.SafePipeHandle, out pid) :
+                    GetNamedPipeServerProcessId(pipe.SafePipeHandle, out pid);
+                if (!identified || pid == 0 || pid > Int32.MaxValue) return false;
+                using (var peer = Process.GetProcessById((int)pid))
+                {
+                    IntPtr token;
+                    if (peer.SessionId != session || peer.HasExited ||
+                        !String.Equals(peer.MainModule.FileName, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                    // Query only. WindowsPrincipal.IsInRole may try to duplicate
+                    // a primary token, which is forbidden on a query handle.
+                    const uint query = 8;
+                    if (!OpenProcessToken(peer.Handle, query, out token))
+                        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                    try
+                    {
+                        const int tokenElevation = 20;
+                        int elevated, bytes;
+                        if (!GetTokenInformation(token, tokenElevation, out elevated, sizeof(int), out bytes))
+                            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                        if (bytes != sizeof(int) || elevated != 0) return false;
+                        using (var identity = new WindowsIdentity(token))
+                        {
+                            var groups = identity.Groups;
+                            var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                            if (!user.Equals(identity.User) || groups == null ||
+                                groups.Contains(administrators) || peer.HasExited) return false;
+                        }
+                    }
+                    finally { CloseHandle(token); }
+                    if (!receiving) AllowSetForegroundWindow(pid);
+                    GuardRunLog.Write("Dashboard.Peer", receiving ? "Client verified" : "Server verified");
+                    return true;
+                }
+            }
+
+            private static int ReadSignal(PipeStream pipe, int timeout)
+            {
+                byte[] one = new byte[1];
+                IAsyncResult pending = pipe.BeginRead(one, 0, 1, null, null);
+                if (!pending.AsyncWaitHandle.WaitOne(timeout)) return -1;
+                return pipe.EndRead(pending) == 1 ? one[0] : -1;
+            }
+
+            internal bool Forward(bool launch)
+            {
+                using (var client = new NamedPipeClientStream(".", name, PipeDirection.InOut,
+                    PipeOptions.Asynchronous, TokenImpersonationLevel.Identification))
+                {
+                    client.Connect(1800);
+                    if (!KnownPeer(client, false)) return false;
+                    byte signal = launch ? (byte)2 : (byte)1;
+                    client.WriteByte(signal);
+                    bool accepted = ReadSignal(client, 4500) == signal;
+                    GuardRunLog.Write("Dashboard.Forward", accepted ? "Acknowledged" : "No reply");
+                    return accepted;
+                }
+            }
+
+            internal void Listen(GuardMainWindow dashboard)
+            {
+                if (window != null) return;
+                window = dashboard;
+                server.BeginWaitForConnection(Receive, null);
+            }
+
+            private void Receive(IAsyncResult pending)
+            {
+                try
+                {
+                    server.EndWaitForConnection(pending);
+                    if (closing || !KnownPeer(server, true)) return;
+                    int signal = ReadSignal(server, 1200);
+                    if ((signal != 1 && signal != 2) || closing || window.Dispatcher.HasShutdownStarted) return;
+                    window.Dispatcher.BeginInvoke(new Action(delegate { window.ReceiveShortcut(signal == 2); }));
+                    server.WriteByte((byte)signal);
+                    // Give the peer a bounded chance to consume the acknowledgement.
+                    ReadSignal(server, 500);
+                }
+                catch (IOException e) { GuardRunLog.Error("Dashboard.Receive", e); }
+                catch (InvalidOperationException e) { GuardRunLog.Error("Dashboard.Receive", e); }
+                catch (UnauthorizedAccessException e) { GuardRunLog.Error("Dashboard.Receive", e); }
+                catch (ArgumentException e) { GuardRunLog.Error("Dashboard.Receive", e); }
+                catch (System.ComponentModel.Win32Exception e) { GuardRunLog.Error("Dashboard.Receive", e); }
+                catch (System.Security.SecurityException e) { GuardRunLog.Error("Dashboard.Receive", e); }
+                finally
+                {
+                    if (!closing)
+                    {
+                        try
+                        {
+                            // A peer that closed its end leaves a broken connection.
+                            // Disconnect also resets that state for the next shortcut.
+                            server.Disconnect();
+                        }
+                        catch (IOException) { }
+                        catch (InvalidOperationException) { }
+                        try
+                        {
+                            if (!closing) server.BeginWaitForConnection(Receive, null);
+                        }
+                        catch (IOException) { }
+                        catch (InvalidOperationException) { }
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                closing = true;
+                if (server != null) server.Dispose();
+            }
+        }
+
+        private static int ShowDashboard(bool autoLaunchDesktop)
+        {
+            GuardRunLog.Write("ShowDashboard", autoLaunchDesktop ? "LaunchDesktop" : "Open");
+            DashboardChannel channel;
+            try
+            {
+                channel = new DashboardChannel();
+                if (!channel.Primary)
+                {
+                    using (channel)
+                        if (channel.Forward(autoLaunchDesktop)) return 0;
+                    return DashboardUnavailable();
+                }
+            }
+            catch (IOException e) { GuardRunLog.Error("Dashboard.Connect", e); return DashboardUnavailable(); }
+            catch (InvalidOperationException e) { GuardRunLog.Error("Dashboard.Connect", e); return DashboardUnavailable(); }
+            catch (UnauthorizedAccessException e) { GuardRunLog.Error("Dashboard.Connect", e); return DashboardUnavailable(); }
+            catch (ArgumentException e) { GuardRunLog.Error("Dashboard.Connect", e); return DashboardUnavailable(); }
+            catch (System.ComponentModel.Win32Exception e) { GuardRunLog.Error("Dashboard.Connect", e); return DashboardUnavailable(); }
+            catch (System.Security.SecurityException e) { GuardRunLog.Error("Dashboard.Connect", e); return DashboardUnavailable(); }
+            catch (TimeoutException e) { GuardRunLog.Error("Dashboard.Connect", e); return DashboardUnavailable(); }
+            using (channel)
+            {
+                if (!GuardEngine.IsElevated())
+                {
+                    GuardEngine.RememberPrewarmAtLogon();
+                    PreparedFirewallReader.Start();
+                }
+                GuardMainWindow.IdentifyDashboard();
+                var wpfApp = new System.Windows.Application();
+                var guardWindow = new GuardMainWindow(autoLaunchDesktop);
+                guardWindow.Loaded += delegate { channel.Listen(guardWindow); };
+                using (GuardAlert.Listen(GuardMainWindow.SignalProtectionTrip))
+                    wpfApp.Run(guardWindow);
+            }
+            return 0;
+        }
+
+        private static int DashboardUnavailable()
+        {
+            OrbitForms.Show(UiStrings.T("Open Guard normally from your Windows desktop. If Guard is running, use its tray icon.",
+                "\u8bf7\u4ece Windows \u684c\u9762\u6b63\u5e38\u6253\u5f00 Guard\u3002\u5982\u679c Guard \u5df2\u5728\u8fd0\u884c\uff0c\u8bf7\u7528\u6258\u76d8\u56fe\u6807\u6253\u5f00\u3002"),
+                "Claude Guard", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return 1;
+        }
+#endif
+
         // Reject network paths, device names and filesystem redirects.
         internal static bool LocalDriveDirectory(string path)
         {
@@ -1025,6 +1279,23 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
                 using (var reader = new GuardEngine.ApprovedFirewallChecks())
                     return FirewallVerification.RunApprovedReader(args[1], reader.Read);
             }
+            GuardRunLog.Begin();
+            int processCode = 1;
+            try
+            {
+                processCode = Dispatch(args);
+                return processCode;
+            }
+            catch (Exception error)
+            {
+                GuardRunLog.Error("Program.Main", error);
+                throw;
+            }
+            finally { GuardRunLog.Finish(processCode); }
+        }
+
+        private static int Dispatch(string[] args)
+        {
             if (args.Length == 2 && args[0] == "--status-json")
             {
                 GuardResult result = GuardEngine.Run("Status");
@@ -1048,7 +1319,7 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
                 {
                     if (!GuardEngine.IsElevated() || identity.User.Value != args[1])
                     {
-                        MessageBox.Show("Approve this firewall change using the same Windows account that runs Claude.",
+                        OrbitForms.Show("Approve this firewall change using the same Windows account that runs Claude.",
                             "Claude Guard Native", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return 1;
                     }
@@ -1058,7 +1329,7 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
                 Console.Error.WriteLine(result.Message);
 #else
                 if (!repair || !result.Ok)
-                    MessageBox.Show(result.Message, "Claude Guard Native", MessageBoxButtons.OK,
+                    OrbitForms.Show(result.Message, "Claude Guard Native", MessageBoxButtons.OK,
                         result.Ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
 #endif
                 return result.Ok ? 0 : 1;
@@ -1088,16 +1359,7 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
                 }
                 return 0;
             }
-            if (!GuardEngine.IsElevated())
-            {
-                GuardEngine.RememberPrewarmAtLogon();
-                PreparedFirewallReader.Start();
-            }
-            var wpfApp = new System.Windows.Application();
-            var guardWindow = new GuardMainWindow(autoLaunchDesktop);
-            using (GuardAlert.Listen(GuardMainWindow.SignalProtectionTrip))
-                wpfApp.Run(guardWindow);
-            return 0;
+            return ShowDashboard(autoLaunchDesktop);
 #endif
         }
 

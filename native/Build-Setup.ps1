@@ -3,7 +3,7 @@
 param([string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
-$version = '2.1.3'
+$version = '2.1.10'
 $destination = [IO.Path]::GetFullPath($OutputDirectory)
 $null = & (Join-Path $PSScriptRoot 'Build-NativeGuard.ps1') -OutputDirectory $destination
 $compiler = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -13,7 +13,7 @@ $options = @(
     '/reference:System.Windows.Forms.dll',
     '/reference:System.Drawing.dll',
     "/win32manifest:$(Join-Path $PSScriptRoot 'installer\Installer.manifest')",
-    "/win32icon:$(Join-Path $PSScriptRoot 'assets\ClaudeGuard.ico')",
+    "/win32icon:$(Join-Path $PSScriptRoot 'assets\Orbit2.ico')",
     "/out:$setup"
 )
 foreach ($name in "ClaudeGuardNative-$version-x64.exe", "ClaudeGuardNativeConsole-$version-x64.exe", 'SHA256SUMS.txt') {

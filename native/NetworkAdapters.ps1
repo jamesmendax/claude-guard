@@ -7,8 +7,37 @@ function Get-GuardWindowsIpv4Metrics {
     [ClaudeGuardNative.WindowsIpv4Metric]::Read()
 }
 
+function Close-GuardNetworkRows($Rows) {
+    foreach ($row in $Rows) {
+        if ($row -is [Microsoft.Management.Infrastructure.CimInstance]) {
+            ([IDisposable]$row).Dispose()
+        }
+    }
+}
+
 function Get-GuardNetworkSnapshot {
-    $ipInterfaces = @(Get-NetIPInterface -PolicyStore ActiveStore -ErrorAction Stop)
+    $ipInterfaces = $devices = $null
+    try {
+        $clock = if (('ClaudeGuardNative.GuardRunLog' -as [type]) -and [ClaudeGuardNative.GuardRunLog]::Recording) { [Diagnostics.Stopwatch]::StartNew() }
+        $null = Get-NetIPInterface -PolicyStore ActiveStore -ErrorAction Stop -OutVariable ipInterfaces
+        if ($clock) {
+            [ClaudeGuardNative.GuardRunLog]::Write('Route.IpInterfaces', "ms=$($clock.ElapsedMilliseconds) rows=$($ipInterfaces.Count)")
+            $clock.Restart()
+        }
+        $null = Get-NetAdapter -IncludeHidden -ErrorAction Stop -OutVariable devices
+        if ($clock) {
+            [ClaudeGuardNative.GuardRunLog]::Write('Route.Adapters', "ms=$($clock.ElapsedMilliseconds) rows=$($devices.Count)")
+            $clock.Restart()
+        }
+        ConvertTo-GuardNetworkSnapshot $ipInterfaces $devices
+        if ($clock) { [ClaudeGuardNative.GuardRunLog]::Write('Route.AdapterMatch', "ms=$($clock.ElapsedMilliseconds)") }
+    } finally {
+        Close-GuardNetworkRows $devices
+        Close-GuardNetworkRows $ipInterfaces
+    }
+}
+
+function ConvertTo-GuardNetworkSnapshot($IpInterfaces, $Devices) {
     $byIndex = @{}
     $ipv4 = @{}
     foreach ($ipInterface in $ipInterfaces) {
@@ -19,13 +48,17 @@ function Get-GuardNetworkSnapshot {
         $byIndex[$index] = [string]$ipInterface.InterfaceAlias
         if ([string]$ipInterface.AddressFamily -eq 'IPv4') {
             if ($ipv4.ContainsKey($index)) { throw 'Windows reported duplicate IPv4 interface settings.' }
-            $ipv4[$index] = $ipInterface
+            # The later route comparison needs only these two values.
+            $ipv4[$index] = [pscustomobject]@{
+                ConnectionState = [string]$ipInterface.ConnectionState
+                InterfaceMetric = $ipInterface.InterfaceMetric
+            }
         }
     }
 
     $known = [Collections.Generic.HashSet[int]]::new()
     $nativeMetrics = $null
-    $adapters = @(foreach ($device in Get-NetAdapter -IncludeHidden -ErrorAction Stop) {
+    $adapters = @(foreach ($device in $Devices) {
         $index = [int]$device.ifIndex
         if ($index -le 0 -or [int]$device.InterfaceType -eq 24) { continue }
         if (-not $known.Add($index)) { throw 'Windows reported a duplicate network adapter index.' }
@@ -111,6 +144,20 @@ function Get-GuardPublicRouteIndex([object[]]$Routes, [hashtable]$Ipv4Interfaces
     })
     $candidates = @($candidates | Sort-Object -Property @{ Expression = 'Length'; Descending = $true }, 'Metric')
 
+    # At a given prefix length, only one aligned network can contain the point.
+    # Keep the original preference order within each bucket, including ties.
+    $levels = [Collections.Generic.List[object]]::new()
+    $level = $null
+    foreach ($route in $candidates) {
+        if ($null -eq $level -or $level.Length -ne $route.Length) {
+            $level = [pscustomobject]@{ Length = $route.Length; Size = $route.End - $route.Start; ByStart = @{} }
+            $levels.Add($level)
+        }
+        $start = [long]$route.Start
+        if (!$level.ByStart.ContainsKey($start)) { $level.ByStart[$start] = [Collections.Generic.List[object]]::new() }
+        $level.ByStart[$start].Add($route)
+    }
+
     # Locally scoped and reserved addresses can legitimately bypass a full-tunnel VPN.
     $localOnly = @(foreach ($prefix in @(
         '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
@@ -137,17 +184,18 @@ function Get-GuardPublicRouteIndex([object[]]$Routes, [hashtable]$Ipv4Interfaces
         if ($local) { continue }
 
         $best = $null
-        foreach ($route in $candidates) {
-            if ($best -and $route.Length -lt $best.Length) { break }
-            if ($point -lt $route.Start -or $point -ge $route.End) { continue }
-            if (-not $best) {
-                $best = $route
-                continue
+        foreach ($level in $levels) {
+            $start = [long]($point - ($point % $level.Size))
+            $matching = $level.ByStart[$start]
+            if ($null -eq $matching) { continue }
+            $best = $matching[0]
+            foreach ($route in $matching) {
+                if ($best.Index -ne $route.Index -and
+                    ($null -eq $best.Metric -or $null -eq $route.Metric -or $best.Metric -eq $route.Metric)) {
+                    throw 'The best Internet route is ambiguous across network interfaces.'
+                }
             }
-            if ($best.Index -ne $route.Index -and
-                ($null -eq $best.Metric -or $null -eq $route.Metric -or $best.Metric -eq $route.Metric)) {
-                throw 'The best Internet route is ambiguous across network interfaces.'
-            }
+            break
         }
         if (-not $best -or $best.State -ne 'Alive') { throw 'An active route to the full Internet address range could not be verified.' }
         if ($routeIndex -ne 0 -and $routeIndex -ne $best.Index) {
@@ -189,8 +237,17 @@ function New-GuardVpnSelection($Snapshot, $Adapter) {
 
 function Get-GuardVpnAdapter([string]$Pin) {
     $snapshot = Get-GuardNetworkSnapshot
-    $routes = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop)
-    $index = Get-GuardPublicRouteIndex $routes $snapshot.Ipv4Interfaces
+    $clock = if (('ClaudeGuardNative.GuardRunLog' -as [type]) -and [ClaudeGuardNative.GuardRunLog]::Recording) { [Diagnostics.Stopwatch]::StartNew() }
+    $routes = $null
+    try {
+        $null = Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop -OutVariable routes
+        if ($clock) {
+            [ClaudeGuardNative.GuardRunLog]::Write('Route.Table', "ms=$($clock.ElapsedMilliseconds) rows=$($routes.Count)")
+            $clock.Restart()
+        }
+        $index = Get-GuardPublicRouteIndex $routes $snapshot.Ipv4Interfaces
+        if ($clock) { [ClaudeGuardNative.GuardRunLog]::Write('Route.Selection', "ms=$($clock.ElapsedMilliseconds)") }
+    } finally { Close-GuardNetworkRows $routes }
     $matches = @($snapshot.Adapters | Where-Object ifIndex -EQ $index)
     if ($matches.Count -ne 1 -or $matches[0].Status -ne 'Up' -or $matches[0].HardwareInterface -ne $false) {
         throw 'No active VPN tunnel owns the IPv4 Internet routes.'

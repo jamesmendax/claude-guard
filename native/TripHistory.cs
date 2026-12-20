@@ -291,7 +291,7 @@ namespace ClaudeGuardNative
             {
                 try
                 {
-                    if ((File.GetAttributes(LogFolder) & FileAttributes.ReparsePoint) != 0)
+                    if (!SafeLogs(false))
                         throw new IOException("The local log folder is redirected.");
                     string file = Path.Combine(LogFolder, name);
                     if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)

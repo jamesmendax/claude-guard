@@ -1,5 +1,7 @@
 using System;
 using System.Globalization;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Diagnostics;
 using System.Threading;
 using System.IO;
@@ -34,9 +36,21 @@ namespace ClaudeGuardNative
         internal static readonly string LogFolder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClaudeGuardNative");
 
+        internal static bool SafeLogs(bool create)
+        {
+            try
+            {
+                string parent = Path.GetDirectoryName(LogFolder);
+                if (!Program.LocalDriveDirectory(parent)) return false;
+                if (create && !Directory.Exists(LogFolder)) Directory.CreateDirectory(LogFolder);
+                return Program.LocalDriveDirectory(LogFolder);
+            }
+            catch (Exception) { return false; }
+        }
+
         // Only the in-process monitor creates this ID. Refusals, CLI exit codes and
         // cancelled launches cannot acquire the marker through a PowerShell result.
-        private static bool LiveTrip(GuardResult result)
+        internal static bool LiveTrip(GuardResult result)
         {
             Guid id;
             return !result.Ok && Guid.TryParseExact(result.TripId, "N", out id) && id != Guid.Empty &&
@@ -46,33 +60,55 @@ namespace ClaudeGuardNative
 
         internal static bool RecordTrip(string action, SessionProtection monitor, string shutdown)
         {
-            string evidence = monitor.ProtectionTrip;
             var result = new GuardResult
             {
-                ProtectionTrip = evidence,
-                TripId = monitor.TripId,
-                ShutdownStatus = shutdown,
-                ProxyIssue = monitor.TripProxy,
-                ProcessIdentityFailure = evidence.StartsWith("ProcessIdentity ", StringComparison.Ordinal),
-                GuardReason = evidence.StartsWith("FirewallCoverage ", StringComparison.Ordinal) ? "firewall-coverage" : ""
+                ShutdownStatus = shutdown
             };
-            if (!LiveTrip(result)) return false;
+            ApplyMonitorTrip(result, monitor);
+            return LiveTrip(result) && TryRecord(action, result);
+        }
+
+        internal static string LiveTripDescription(GuardResult result, bool chinese)
+        {
+            if (!LiveTrip(result)) return "";
+            return DescribeTripCause(result.ProtectionTrip.Substring(0, result.ProtectionTrip.IndexOf(' ')), chinese);
+        }
+
+        internal static void ApplyMonitorTrip(GuardResult result, SessionProtection monitor)
+        {
+            // Only the monitor supplies this name and ID. Preserve the owner's independent
+            // Windows shutdown result and any details captured by the failing local check.
+            string cause = monitor.TripCauseName;
+            result.ProtectionTrip = monitor.ProtectionTrip;
+            result.TripId = monitor.TripId;
+            if (cause.Length == 0 || result.TripId == null) return;
+            if (cause != "FirewallCoverage" || result.GuardReason != "firewall-read-denied")
+                result.GuardReason = Regex.Replace(cause, "([a-z0-9])([A-Z])", "$1-$2").ToLowerInvariant();
+            if (cause == "ProcessIdentity") result.ProcessIdentityFailure = true;
+            if (!String.IsNullOrEmpty(monitor.TripProxy)) result.ProxyIssue = monitor.TripProxy;
             ExitProbeResult rejected = monitor.Rejected;
             if (rejected != null)
             {
                 result.ExitStatus = rejected.Ok ? "Policy mismatch" : "Probe failed";
                 result.ExitFailureStage = rejected.Ok ? "Policy" : rejected.FailureStage;
+                result.ExitCheckedUtc = rejected.CheckedUtc;
                 result.ExitProbeAttempts = rejected.Attempts;
                 result.ExitAttemptHistory = rejected.AttemptHistory;
                 result.ExitAttemptTiming = rejected.AttemptTiming;
             }
-            else if (evidence.StartsWith("Exit", StringComparison.Ordinal))
+            else if (monitor.Failure != null)
             {
-                result.ExitStatus = "Probe failed";
-                result.ExitFailureStage = "Deadline";
+                // An adopted session can reuse an admission object. Keep only
+                // the interrupted operation and the current monitor's evidence.
+                bool exit = cause.StartsWith("Exit", StringComparison.Ordinal);
+                result.ExitStatus = exit ? "Probe failed" : "Not checked";
+                result.ExitFailureStage = cause == "ExitExpired" ? "Deadline" : "";
+                result.ExitCheckedUtc = "";
+                result.ExitProbeAttempts = 0;
+                result.ExitAttemptHistory = "";
+                result.ExitAttemptTiming = "";
             }
             AddInterruptedStep(result, monitor);
-            return TryRecord(action, result);
         }
 
         internal static void AddInterruptedStep(GuardResult result, SessionProtection monitor)
@@ -96,8 +132,7 @@ namespace ClaudeGuardNative
                 if (GuardEngine.IsElevated()) return;
                 string summary = monitor.TimingSummary();
                 if (String.IsNullOrEmpty(summary)) return;
-                DirectoryInfo folder = Directory.CreateDirectory(LogFolder);
-                if ((folder.Attributes & FileAttributes.ReparsePoint) != 0) return;
+                if (!SafeLogs(true)) return;
                 string line = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture) +
                     " MonitorSummary " + mode + " " + summary + Environment.NewLine;
                 AppendEvent(LogFolder, line, 75);
@@ -118,8 +153,7 @@ namespace ClaudeGuardNative
             try
             {
                 if (GuardEngine.IsElevated()) return false;
-                DirectoryInfo directory = Directory.CreateDirectory(LogFolder);
-                if ((directory.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+                if (!SafeLogs(true)) return false;
                 int wait = LiveTrip(result) ? (result.ShutdownStatus == "Pending" ? 300 : 3000) :
                     (!result.Ok && StartupLabel(result.StartupStage, false).Length > 0 ? 1000 : 100);
                 return AppendEvent(LogFolder, FormatEvent(action, result), wait);
@@ -195,6 +229,8 @@ namespace ClaudeGuardNative
         private static string FormatTripFields(GuardResult result)
         {
             var fields = new StringBuilder();
+            if (result.GuardReason == "admission-local-expired" || result.GuardReason == "admission-firewall-expired")
+                fields.Append(" admissionFailure=").Append(result.GuardReason);
             switch (result.ExitFailureStage)
             {
                 case "Configuration":

@@ -18,14 +18,14 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: AssemblyTitle("Claude Guard Native Setup")]
 [assembly: AssemblyProduct("Claude Guard Native")]
-[assembly: AssemblyVersion("2.1.3.0")]
-[assembly: AssemblyFileVersion("2.1.3.0")]
+[assembly: AssemblyVersion("2.1.10.0")]
+[assembly: AssemblyFileVersion("2.1.10.0")]
 
 namespace ClaudeGuardSetup
 {
     internal static class Installer
     {
-        private const string VersionText = "2.1.3";
+        private const string VersionText = "2.1.10";
         private const string Title = "Claude Guard Native " + VersionText;
         private const string Gui = "ClaudeGuardNative-" + VersionText + "-x64.exe";
         private const string ConsoleFile = "ClaudeGuardNativeConsole-" + VersionText + "-x64.exe";
@@ -345,8 +345,8 @@ namespace ClaudeGuardSetup
                 {
                     Text = "Save your work and close all Claude sessions. Setup will not stop them.\r\n\r\n" +
                         "Install location\r\n" + destination + "\r\n\r\n" +
-                        "Setup adds a Guard reader at sign-in for this Windows account. It does not open Claude. " +
-                        "Configure and verify your own VPN and firewall rules in Guard before use.",
+                        "Setup registers the Guard prewarm reader at sign-in for this Windows account. Your tray preference is preserved. " +
+                        "The reader does not open Claude. Configure and verify your VPN and firewall rules in Guard before use.",
                     UseMnemonic = false, AutoSize = true, MaximumSize = new Size(470, 0)
                 });
                 var option = new CheckBox

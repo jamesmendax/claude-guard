@@ -3,7 +3,7 @@
 param([string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
-$version = '2.1.3'
+$version = '2.1.10'
 $buildFolder = [IO.Path]::GetFullPath($OutputDirectory)
 $corePath = Join-Path $buildFolder 'NetworkCore.ps1'
 $coreFiles = @(
@@ -41,7 +41,7 @@ $compilerArguments = @(
     "/reference:$(Join-Path $wpf 'PresentationCore.dll')",
     "/reference:$(Join-Path $wpf 'PresentationFramework.dll')",
     "/win32manifest:$(Join-Path $PSScriptRoot 'GuardNative.manifest')",
-    "/win32icon:$(Join-Path $PSScriptRoot 'assets\ClaudeGuard.ico')",
+    "/win32icon:$(Join-Path $PSScriptRoot 'assets\Orbit2.ico')",
     "/resource:$($corePath),NetworkCore.ps1",
     "/resource:$consentBuildPath,GuardConsentBuild",
     "/resource:$(Join-Path $PSScriptRoot 'NativeGuard.ps1'),NativeGuard.ps1",
@@ -69,6 +69,7 @@ $compilerArguments = @(
     (Join-Path $PSScriptRoot 'CliProcessJob.cs'),
     (Join-Path $PSScriptRoot 'CliWorkspace.cs'),
     (Join-Path $PSScriptRoot 'NetworkPrivacyCheck.cs'),
+    (Join-Path $PSScriptRoot 'SessionTrail.cs'),
     (Join-Path $PSScriptRoot 'SessionProtection.cs'),
     (Join-Path $PSScriptRoot 'SessionFirewall.cs'),
     (Join-Path $PSScriptRoot 'ParallelRun.cs'),
@@ -85,12 +86,18 @@ $compilerArguments = @(
     (Join-Path $PSScriptRoot 'ui\DesktopHygienePage.cs'),
     (Join-Path $PSScriptRoot 'ui\SystemMaintenancePage.cs'),
     (Join-Path $PSScriptRoot 'ui\GuardMainWindow.cs'),
+    (Join-Path $PSScriptRoot 'ui\OrbitDialog.cs'),
+    (Join-Path $PSScriptRoot 'ui\OrbitIncidentDrawer.cs'),
+    (Join-Path $PSScriptRoot 'ui\OrbitTaskbar.cs'),
+    (Join-Path $PSScriptRoot 'ui\OrbitTrayMenu.cs'),
     (Join-Path $PSScriptRoot 'ui\OrbitShell.cs'),
     (Join-Path $PSScriptRoot 'RegionalSettingsWindow.cs'),
     (Join-Path $PSScriptRoot 'WindowsStartupRegion.cs'),
     (Join-Path $PSScriptRoot 'WindowsLocationGate.cs'),
     (Join-Path $PSScriptRoot 'DnsSettingsWindow.cs'),
     (Join-Path $PSScriptRoot 'GuardDiagnostics.cs'),
+    (Join-Path $PSScriptRoot 'IncidentHistory.cs'),
+    (Join-Path $PSScriptRoot 'OrbitForms.cs'),
     (Join-Path $PSScriptRoot 'TripHistory.cs')
 )
 $appName = "ClaudeGuardNative-$version-x64.exe"

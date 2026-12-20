@@ -20,7 +20,7 @@ namespace ClaudeGuardNative
         {
             None, Pending, Stale, StopUnknown, Stopped, Identity, Busy, Proxy, Adapter, Route, ExitMismatch,
             ExitExpired, LocalExpired, RuleExpired, LocalProof, ChangedPolicy, ProbeInterrupted, Monitor,
-            ExitTimeout, ExitMissing, Firewall, Approval, Region, Zone, Client, Startup, Missing, Other
+            ExitTimeout, LaunchDeadline, ExitMissing, Firewall, Approval, Region, Zone, Client, Startup, Missing, Other
         }
 
         private sealed class OrbitEntry
@@ -44,13 +44,13 @@ namespace ClaudeGuardNative
         private readonly Dictionary<GuardIconState, ImageSource> orbitArt = new Dictionary<GuardIconState, ImageSource>();
         private readonly Dictionary<OrbitPage, Button> orbitLinks = new Dictionary<OrbitPage, Button>();
         private readonly ScaleTransform orbitScale = new ScaleTransform();
-        private readonly ScaleTransform orbitLegacyScale = new ScaleTransform();
+        private readonly ScaleTransform orbitRailScale = new ScaleTransform();
         private readonly Image orbitLogo = new Image { Width = 44, Height = 44 };
         private readonly TextBlock orbitClient = new TextBlock();
         private readonly TextBlock orbitStateText = new TextBlock();
         private readonly ScrollViewer orbitScroll = new ScrollViewer();
-        private readonly Grid orbitLegacy = new Grid();
-        private readonly StackPanel orbitTools = new StackPanel { Orientation = Orientation.Horizontal };
+        private readonly StackPanel orbitDetail = new StackPanel();
+        private readonly DockPanel orbitTools = new DockPanel { LastChildFill = true };
         private readonly StackPanel orbitRailTop = new StackPanel();
         private readonly Grid orbitPanel = new Grid();
         private readonly Button orbitLanguage = new Button();
@@ -63,6 +63,8 @@ namespace ClaudeGuardNative
         private bool orbitChinese;
         private bool orbitCompact;
         private bool orbitBuilt;
+        private double orbitArtHeight;
+        private Viewbox orbitHero;
         private int orbitFilter;
 
         private static string OrbitT(string en, string sg) { return UiStrings.T(en, sg); }
@@ -294,9 +296,12 @@ namespace ClaudeGuardNative
             return page;
         }
 
+        private Grid orbitRoot;
+
         private UIElement BuildOrbitShell()
         {
             var root = new Grid { ClipToBounds = true };
+            orbitRoot = root;
             root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             root.ColumnDefinitions.Add(new ColumnDefinition());
             var wash = new LinearGradientBrush { StartPoint = new Point(.20, 0), EndPoint = new Point(.95, 1) };
@@ -332,36 +337,22 @@ namespace ClaudeGuardNative
             orbitPanel.HorizontalAlignment = HorizontalAlignment.Center;
             orbitPanel.VerticalAlignment = VerticalAlignment.Top;
             orbitPanel.LayoutTransform = orbitScale;
-            orbitPanel.MaxWidth = 830;
+            orbitPanel.MaxWidth = 960;
             orbitScroll.Content = orbitPanel;
             Grid.SetRow(orbitScroll, 1);
             content.Children.Add(orbitScroll);
 
-            orbitLegacy.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            orbitLegacy.RowDefinitions.Add(new RowDefinition());
-            orbitLegacy.Margin = new Thickness(10, 0, 10, 10);
-            orbitLegacy.LayoutTransform = orbitLegacyScale;
-            orbitTools.Margin = new Thickness(4, 0, 4, 5);
-            orbitLegacy.Children.Add(orbitTools);
-            OrbitStyleButton(orbitLanguage, 12);
+            orbitDetail.Margin = new Thickness(0, 2, 0, 16);
+            orbitTools.Margin = new Thickness(0, 0, 0, 13);
+            orbitDetail.Children.Add(orbitTools);
+            OrbitStyleButton(orbitLanguage, 15);
             OrbitIdentify(orbitLanguage, "Language");
-            orbitLanguage.Padding = new Thickness(12, 5, 12, 5);
+            orbitLanguage.Background = Brushes.White;
+            orbitLanguage.Padding = new Thickness(15, 6, 15, 6);
             orbitLanguage.Click += delegate { OrbitSwitch(); };
             pageHost.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-            pageHost.VerticalContentAlignment = VerticalAlignment.Stretch;
-            pageHost.MinWidth = 660;
-            pageHost.MinHeight = 497;
-            var old = new ScrollViewer
-            {
-                Content = pageHost, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch,
-                Focusable = false, Background = BrushFrom("#F7F9FC")
-            };
-            Grid.SetRow(old, 1);
-            orbitLegacy.Children.Add(old);
-            Grid.SetRow(orbitLegacy, 1);
-            content.Children.Add(orbitLegacy);
+            pageHost.VerticalContentAlignment = VerticalAlignment.Top;
+            orbitDetail.Children.Add(pageHost);
 
             root.SizeChanged += delegate { OrbitResize(root.ActualWidth, root.ActualHeight); };
             orbitChinese = UiStrings.IsChinese;
@@ -387,19 +378,25 @@ namespace ClaudeGuardNative
         private void OrbitResize(double w, double h)
         {
             if (Double.IsNaN(w) || Double.IsNaN(h) || w < 1 || h < 1) return;
-            double scale = Math.Max(.72, Math.Min(1.16, Math.Min(w / 1440, h / 940)));
-            orbitScale.ScaleX = orbitScale.ScaleY = scale;
-            orbitPanel.Width = Math.Max(490, Math.Min(830, (w - 61) / scale - 350));
-            double legacy = Math.Min(1, Math.Min((w - 350 * scale - 25) / 680, (h - 55) / 550));
-            orbitLegacyScale.ScaleX = orbitLegacyScale.ScaleY = Math.Max(.80, legacy);
-            bool compact = h / scale < 886;
-            orbitRailTop.Margin = new Thickness(0, compact ? 35 : 48, 0, 0);
-            orbitScroll.Padding = new Thickness(15, 0, 15, 0);
+            // Measure the content below the window controls. Navigation and pages have
+            // independent bounds so a short screen does not squeeze the details sideways.
+            double railScale = Math.Max(.60, Math.Min(1.12, Math.Min(w / 1360, h / 764)));
+            orbitRailScale.ScaleX = orbitRailScale.ScaleY = railScale;
+            double room = Math.Max(1, w - 350 * railScale - 42);
+            double pageScale = Math.Max(.56, Math.Min(1.16, Math.Min(room / 734, (h - 40) / 740)));
+            orbitScale.ScaleX = orbitScale.ScaleY = pageScale;
+            orbitPanel.Width = Math.Min(orbitPage >= OrbitPage.Policy ? 948 : 842, room / pageScale);
+            double available = Math.Max(1, h - 40) / pageScale;
+            bool compact = available < 850;
+            orbitArtHeight = Math.Max(105, Math.Min(267, available - (compact ? 575 : 635)));
+            orbitRailTop.Margin = new Thickness(0, h / railScale < 806 ? 30 : 46, 0, 0);
+            orbitScroll.Padding = new Thickness(12, 0, 12, 0);
             if (compact != orbitCompact)
             {
                 orbitCompact = compact;
                 if (orbitBuilt && orbitPage == OrbitPage.Home) OrbitShow(OrbitPage.Home);
             }
+            if (orbitHero != null) orbitHero.Height = orbitArtHeight;
         }
 
         private UIElement OrbitRail()
@@ -446,7 +443,7 @@ namespace ClaudeGuardNative
             orbitAppTile = tile;
             return new Border
             {
-                Width = 350, LayoutTransform = orbitScale, Child = rail,
+                Width = 350, LayoutTransform = orbitRailScale, Child = rail,
                 BorderThickness = new Thickness(0, 0, 1, 0), BorderBrush = BrushFrom("#DDE6F7"),
                 Background = OrbitGradient("#FCF7FE", "#EDF5FF", 72)
             };
@@ -524,12 +521,13 @@ namespace ClaudeGuardNative
             orbitPage = page;
             orbitBindings.Clear();
             OrbitSelect();
-            bool legacy = page >= OrbitPage.Policy;
-            orbitScroll.Visibility = legacy ? Visibility.Collapsed : Visibility.Visible;
-            orbitLegacy.Visibility = legacy ? Visibility.Visible : Visibility.Collapsed;
+            orbitHero = null;
             orbitPanel.Children.Clear();
             orbitTools.Children.Clear();
-            if (legacy)
+            if (orbitScroll.ActualWidth > 0)
+                orbitPanel.Width = Math.Min(page >= OrbitPage.Policy ? 948 : 842,
+                    Math.Max(1, orbitScroll.ActualWidth - 42) / orbitScale.ScaleX);
+            if (page >= OrbitPage.Policy)
             {
                 if (page == OrbitPage.Policy)
                 {
@@ -547,16 +545,21 @@ namespace ClaudeGuardNative
                     pageHost.Content = systemPage;
                 }
                 else pageHost.Content = overviewPage;
-                orbitTools.Children.Add(OrbitLink("Back", OrbitPageName(orbitReturn), "Back", delegate { OrbitShow(orbitReturn); }));
-                var label = OrbitText(OrbitPageName(page), 16, OrbitInk, true);
-                label.Margin = new Thickness(18, 0, 22, 0);
-                orbitTools.Children.Add(label);
-                OrbitSetLabel(orbitLanguage, OrbitT("\u4e2d\u6587", "English"), null, OrbitBlue, 15);
+                var back = OrbitLink("Back", OrbitT("Back", "返回"), "Back", delegate { OrbitShow(orbitReturn); });
+                DockPanel.SetDock(back, Dock.Left);
+                orbitTools.Children.Add(back);
+                OrbitSetLabel(orbitLanguage, OrbitT("中文", "English"), null, OrbitBlue, 15);
+                DockPanel.SetDock(orbitLanguage, Dock.Right);
                 orbitTools.Children.Add(orbitLanguage);
+                var label = OrbitText(OrbitPageName(page), 25, OrbitInk, true);
+                label.Margin = new Thickness(14, 0, 16, 0);
+                OrbitIdentify(label, "Heading");
+                orbitTools.Children.Add(label);
+                orbitPanel.Children.Add(orbitDetail);
             }
             else
             {
-                var body = new StackPanel { Margin = new Thickness(0, page == OrbitPage.Home ? 0 : 20, 0, 24) };
+                var body = new StackPanel { Margin = new Thickness(0, page == OrbitPage.Home ? 0 : 6, 0, 13) };
                 orbitPanel.Children.Add(body);
                 switch (page)
                 {
@@ -568,8 +571,8 @@ namespace ClaudeGuardNative
                     case OrbitPage.Icons: OrbitIcons(body); break;
                     case OrbitPage.Settings: OrbitSettings(body); break;
                 }
-                if (changed) orbitScroll.ScrollToTop();
             }
+            if (changed) orbitScroll.ScrollToTop();
             OrbitUpdate();
         }
 
@@ -716,12 +719,19 @@ namespace ClaudeGuardNative
             GuardResult r = lastResult;
             if (r == null) return OrbitIssue.Pending;
             if (r.ShutdownStatus == "Unconfirmed") return OrbitIssue.StopUnknown;
+            if (GuardDiagnostics.LiveTrip(r))
+            {
+                OrbitIssue cause = OrbitTripIssue(r.ProtectionTrip);
+                if (cause != OrbitIssue.None) return cause;
+            }
             if (OrbitStale()) return OrbitIssue.Stale;
             if (r.ProcessIdentityFailure) return OrbitIssue.Identity;
             if (r.FirewallSetupReason == "AdapterChanged") return OrbitIssue.Adapter;
-            OrbitIssue cause = OrbitTripIssue(r.ProtectionTrip);
-            if (cause != OrbitIssue.None) return cause;
             if (r.ExitStatus == "Policy mismatch") return OrbitIssue.ExitMismatch;
+            if (r.GuardReason == "admission-local-expired" || r.GuardReason == "admission-firewall-expired")
+                return OrbitIssue.LaunchDeadline;
+            if (r.ExitFailureStage == "Deadline" && !String.IsNullOrEmpty(r.AdmissionTiming) &&
+                !r.AdoptedSession && r.ShutdownStatus == "NotAttempted") return OrbitIssue.LaunchDeadline;
             if (r.ExitStatus == "Probe failed") return OrbitIssue.ExitTimeout;
             if (r.ShutdownStatus == "Confirmed" && !r.Ok) return OrbitIssue.Stopped;
             if (r.GuardReason == "capacity") return OrbitIssue.Busy;
@@ -766,6 +776,7 @@ namespace ClaudeGuardNative
                 case OrbitIssue.Adapter: return OrbitT("The network adapter or its address changed. Review the connection before approving any change.", "\u7f51\u7edc\u9002\u914d\u5668\u6216\u5730\u5740\u6709\u53d8\u52a8\u3002\u8bf7\u5148\u6838\u5bf9\u8fde\u63a5\uff0c\u518d\u51b3\u5b9a\u662f\u5426\u786e\u8ba4\u3002");
                 case OrbitIssue.Route: return OrbitT("Guard could not verify the VPN route. Open protection details to review the connection.", "Guard \u65e0\u6cd5\u786e\u8ba4 VPN \u8def\u7ebf\u3002\u8bf7\u6253\u5f00\u9632\u62a4\u8be6\u60c5\u67e5\u770b\u8fde\u63a5\u3002");
                 case OrbitIssue.ExitMismatch: return OrbitT("The network exit did not match the saved rules. Review the connection before launching.", "\u7f51\u7edc\u51fa\u53e3\u4e0e\u4fdd\u5b58\u7684\u89c4\u5219\u4e0d\u7b26\u3002\u8bf7\u5148\u6838\u5bf9\u8fde\u63a5\u518d\u542f\u52a8\u3002");
+                case OrbitIssue.LaunchDeadline: return OrbitT("The startup checks took too long. Guard kept the app closed.", "\u542f\u52a8\u68c0\u67e5\u8017\u65f6\u8fc7\u957f\uff0cGuard \u6ca1\u6709\u653e\u884c\u3002");
                 case OrbitIssue.ExitTimeout: return OrbitT("Guard could not verify the network exit. Check the connection and try again.", "Guard \u65e0\u6cd5\u6838\u5b9e\u7f51\u7edc\u51fa\u53e3\u3002\u8bf7\u68c0\u67e5\u8fde\u63a5\u540e\u518d\u8bd5\u3002");
                 case OrbitIssue.ExitMissing: return OrbitT("Exit verification is required. Review the exit policy and check again.", "\u9700\u8981\u6838\u5b9e\u7f51\u7edc\u51fa\u53e3\u3002\u8bf7\u67e5\u770b\u51fa\u53e3\u89c4\u5219\u540e\u518d\u68c0\u67e5\u3002");
                 case OrbitIssue.Firewall: return OrbitT("Firewall coverage has not been verified. Open protection details to review the rules.", "\u9632\u706b\u5899\u7684\u4fdd\u62a4\u8303\u56f4\u5c1a\u672a\u6838\u5b9e\u3002\u8bf7\u6253\u5f00\u9632\u62a4\u8be6\u60c5\u67e5\u770b\u89c4\u5219\u3002");
@@ -891,13 +902,13 @@ namespace ClaudeGuardNative
 
         private static void OrbitHeader(StackPanel body, OrbitPage page, string subtitle)
         {
-            var title = OrbitText(OrbitPageName(page), 41, OrbitInk, true);
+            var title = OrbitText(OrbitPageName(page), 34, OrbitInk, true);
             OrbitIdentify(title, "Heading");
             title.FontWeight = FontWeights.Bold;
             title.Margin = new Thickness(0, 5, 0, 5);
             body.Children.Add(title);
             var text = OrbitText(subtitle, 18, OrbitSlate, false);
-            text.Margin = new Thickness(0, 0, 0, 30);
+            text.Margin = new Thickness(0, 0, 0, 19);
             body.Children.Add(text);
         }
 
@@ -905,7 +916,7 @@ namespace ClaudeGuardNative
         {
             var row = OrbitColumns(0, -1);
             row.MinHeight = 36;
-            row.Margin = new Thickness(4, 22, 0, 8);
+            row.Margin = new Thickness(4, 15, 0, 7);
             var text = OrbitText(name, 22, OrbitInk, true);
             text.FontWeight = FontWeights.Bold;
             OrbitColumn(row, text, 1);
@@ -953,8 +964,8 @@ namespace ClaudeGuardNative
         private static Grid OrbitLineContents(string icon, string title, TextBlock subtitle, UIElement end, bool link)
         {
             var row = OrbitColumns(68, -1);
-            row.Margin = new Thickness(21, 9, 18, 9);
-            row.MinHeight = 63;
+            row.Margin = new Thickness(21, 7, 18, 7);
+            row.MinHeight = 56;
             var symbol = new Border
             {
                 Height = 48, Width = 48, HorizontalAlignment = HorizontalAlignment.Left,
@@ -1096,22 +1107,25 @@ namespace ClaudeGuardNative
 
         private void OrbitHome(StackPanel body)
         {
-            var art = new Viewbox { Height = orbitCompact ? 179 : 270, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center };
+            var art = new Viewbox { Height = orbitArtHeight, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center };
+            orbitHero = art;
             body.Children.Add(art);
-            var headline = OrbitText("", orbitCompact ? 47 : 57, OrbitInk, true);
+            var headline = OrbitText("", orbitCompact ? 37 : 44, OrbitInk, true);
             OrbitIdentify(headline, "Title");
             headline.FontWeight = FontWeights.Bold;
             headline.TextAlignment = TextAlignment.Center;
+            headline.Margin = new Thickness(0, 0, 0, 3);
+            TextOptions.SetTextFormattingMode(headline, TextFormattingMode.Display);
             body.Children.Add(headline);
-            var copy = OrbitText("", 20, OrbitSlate, false);
+            var copy = OrbitText("", 18, OrbitSlate, false);
             OrbitIdentify(copy, "Summary");
             copy.MaxWidth = 700;
-            copy.MinHeight = 56;
+            copy.MinHeight = 29;
             copy.TextAlignment = TextAlignment.Center;
-            copy.Margin = new Thickness(0, orbitCompact ? 2 : 8, 0, orbitCompact ? 13 : 25);
+            copy.Margin = new Thickness(0, orbitCompact ? 2 : 8, 0, orbitCompact ? 12 : 20);
             body.Children.Add(copy);
             var actions = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Orientation = Orientation.Horizontal };
-            actions.Margin = new Thickness(0, 0, 0, orbitCompact ? 4 : 17);
+            actions.Margin = new Thickness(0, 0, 0, orbitCompact ? 3 : 10);
             var start = OrbitPill("Primary", OrbitAction(), "Play", true, OrbitOpen);
             var inspect = OrbitPill("Review", OrbitT("See details", "\u67e5\u770b\u8be6\u60c5"), "Alert", true, OrbitDetailsPage);
             var options = OrbitPill("Options", OrbitT("Launch options", "\u542f\u52a8\u9009\u9879"), "Settings", false,
@@ -1130,7 +1144,7 @@ namespace ClaudeGuardNative
             OrbitWallRow(checks);
             var time = OrbitText("", 15, OrbitSlate, false);
             time.TextAlignment = TextAlignment.Center;
-            time.Margin = new Thickness(0, 17, 0, 0);
+            time.Margin = new Thickness(0, 12, 0, 0);
             body.Children.Add(time);
             orbitBindings.Add(delegate
             {
@@ -1333,11 +1347,20 @@ namespace ClaudeGuardNative
 
         private void OrbitLaunch(StackPanel body)
         {
-            OrbitHeader(body, OrbitPage.Launch, OrbitT("Choose an app and review the checks before it opens.", "\u9009\u62e9\u5e94\u7528\uff0c\u67e5\u770b\u542f\u52a8\u524d\u7684\u68c0\u67e5\u7ed3\u679c\u3002"));
-            var tabs = OrbitTabs(body);
+            var top = OrbitColumns(0, -1);
+            top.Margin = new Thickness(0, 2, 0, 16);
+            var title = OrbitText(OrbitPageName(OrbitPage.Launch), 34, OrbitInk, true);
+            OrbitIdentify(title, "Heading");
+            title.FontWeight = FontWeights.Bold;
+            title.VerticalAlignment = VerticalAlignment.Center;
+            AutomationProperties.SetHelpText(title, OrbitT("Choose an app and review the checks before it opens.", "\u9009\u62e9\u5e94\u7528\uff0c\u67e5\u770b\u542f\u52a8\u524d\u7684\u68c0\u67e5\u7ed3\u679c\u3002"));
+            OrbitColumn(top, title, 1);
+            var switcher = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            OrbitColumn(top, switcher, 2);
+            body.Children.Add(top);
+            var tabs = OrbitTabs(switcher);
             var code = OrbitTab(tabs, "Code", "Claude Code", delegate { OrbitChoose(false); });
             var desktop = OrbitTab(tabs, "Desktop", "Claude Desktop", delegate { OrbitChoose(true); });
-            OrbitHeading(body, OrbitT("Your session", "\u672c\u6b21\u4f7f\u7528"), null);
             var codeSection = new StackPanel();
             body.Children.Add(codeSection);
             OrbitCodeOptions(codeSection);
@@ -1348,21 +1371,21 @@ namespace ClaudeGuardNative
             rows.Children.Add(OrbitLineContents("Desktop", OrbitT("How it opens", "\u6253\u5f00\u65b9\u5f0f"), mode, null, false));
             var zone = OrbitAddRow(rows, "SessionZone", "Activity", OrbitT("Session time zone", "\u672c\u6b21\u4f7f\u7528\u7684\u65f6\u533a"),
                 OrbitT("Review the time zone in system settings", "\u5728\u7cfb\u7edf\u8bbe\u7f6e\u67e5\u770b\u65f6\u533a\u9009\u9879"), delegate { NavigateOrbit(3); });
-            OrbitHeading(body, OrbitT("Before launch", "\u542f\u52a8\u524d"), OrbitRecheck());
+            var actions = new StackPanel { Orientation = Orientation.Horizontal };
+            actions.Children.Add(OrbitLink("Details", OrbitPageName(OrbitPage.Details), "Next", OrbitDetailsPage));
+            actions.Children.Add(OrbitRecheck());
+            OrbitHeading(body, OrbitT("Before launch", "\u542f\u52a8\u524d"), actions);
             var checks = OrbitGroup(body);
             OrbitExitRow(checks);
             OrbitWallRow(checks);
             var footer = OrbitColumns(0, -1);
-            footer.Margin = new Thickness(4, 28, 0, 10);
+            footer.Margin = new Thickness(4, 16, 0, 0);
             var hint = OrbitText("", 17, OrbitSlate, false);
             hint.Margin = new Thickness(0, 0, 20, 0);
             OrbitColumn(footer, hint, 1);
             var launch = OrbitPill("Start", OrbitAction(), "Play", true, OrbitOpen);
             OrbitColumn(footer, launch, 2);
             body.Children.Add(footer);
-            var more = OrbitLink("Details", OrbitPageName(OrbitPage.Details), "Next", OrbitDetailsPage);
-            more.HorizontalAlignment = HorizontalAlignment.Left;
-            body.Children.Add(more);
             orbitBindings.Add(delegate
             {
                 bool isDesktop = OrbitSelectedDesktop();
@@ -1402,6 +1425,13 @@ namespace ClaudeGuardNative
         // Read only translated summaries, never the raw settings or log contents.
         // A late completion belongs to the page that requested it.
         private int orbitRevision;
+        // These readers supply display text only. Offline layout checks can supply completed results.
+        private Func<Task<NetworkPrivacyCheck>> orbitPrivacyReader = delegate
+        {
+            return Task.Run(new Func<NetworkPrivacyCheck>(NetworkPrivacyCheck.Read));
+        };
+        private Func<string> orbitLocationReader = WindowsLocationGate.Read;
+        private Func<string> orbitStartupReader = DashboardStartupSummary;
 
         private async void OrbitRefreshPrivacy(int revision, Button button, TextBlock title, TextBlock detail, TextBlock when)
         {
@@ -1412,7 +1442,7 @@ namespace ClaudeGuardNative
             detail.Text = when.Text = String.Empty;
             try
             {
-                NetworkPrivacyCheck result = await Task.Run(new Func<NetworkPrivacyCheck>(NetworkPrivacyCheck.Read));
+                NetworkPrivacyCheck result = await orbitPrivacyReader();
                 if (revision != orbitRevision || Dispatcher.HasShutdownStarted) return;
                 title.Text = OrbitT(result.SummaryEn, result.SummaryZh);
                 detail.Text = OrbitT(result.DetailEn, result.DetailZh);
@@ -1424,16 +1454,15 @@ namespace ClaudeGuardNative
             finally { button.IsEnabled = true; }
         }
 
-        private void OrbitPrivacySummary(StackPanel body)
+        private void OrbitPrivacySummary(StackPanel body, StackPanel checks)
         {
             var location = OrbitText("", 16, OrbitSlate, false);
-            location.Margin = new Thickness(22, 15, 22, 15);
             location.LineHeight = 24;
             OrbitIdentify(location, "LocationSwitches");
             string previous = null;
             orbitBindings.Add(delegate
             {
-                string code = WindowsLocationGate.Read();
+                string code = orbitLocationReader();
                 if (previous == code) return;
                 previous = code;
                 location.Foreground = BrushFrom(WindowsLocationGate.Permitted(code) ? OrbitInk : OrbitRed);
@@ -1453,24 +1482,28 @@ namespace ClaudeGuardNative
                             "\u65e0\u6cd5\u6838\u5b9e\u8bbe\u5907\u5b9a\u4f4d\u5f00\u5173\u3002Guard \u4f1a\u963b\u6b62\u542f\u52a8\u3002"); break;
                 }
             });
-            OrbitHeading(body, OrbitT("Device location", "\u8bbe\u5907\u5b9a\u4f4d"), null);
-            body.Children.Add(OrbitCard(location));
+            OrbitDivide(checks);
+            checks.Children.Add(OrbitLineContents("Privacy", OrbitT("Device location", "\u8bbe\u5907\u5b9a\u4f4d"), location, null, false));
             int revision = orbitRevision;
             var title = OrbitText("", 19, OrbitInk, true);
             var detail = OrbitText("", 16, OrbitSlate, false);
             var when = OrbitText("", 15, OrbitSlate, false);
             OrbitIdentify(title, "PrivacyResult");
             OrbitIdentify(detail, "PrivacyDetail");
-            var box = new StackPanel { Margin = new Thickness(24, 18, 24, 18) };
-            detail.Margin = new Thickness(0, 9, 0, 8);
+            var box = new StackPanel { Margin = new Thickness(24, 13, 24, 13) };
+            detail.Margin = new Thickness(0, 6, 0, 0);
             detail.LineHeight = 24;
             box.Children.Add(title);
             box.Children.Add(detail);
-            box.Children.Add(when);
+            var actions = new StackPanel { Orientation = Orientation.Horizontal };
+            when.VerticalAlignment = VerticalAlignment.Center;
+            when.Margin = new Thickness(0, 0, 12, 0);
+            actions.Children.Add(when);
             Button refresh = null;
             refresh = OrbitLink("ReadPrivacy", OrbitT("Read again", "\u91cd\u65b0\u8bfb\u53d6"), "Check",
                 delegate { OrbitRefreshPrivacy(revision, refresh, title, detail, when); });
-            OrbitHeading(body, OrbitT("FlClash configuration", "FlClash \u8bbe\u7f6e"), refresh);
+            actions.Children.Add(refresh);
+            OrbitHeading(body, OrbitT("FlClash configuration", "FlClash \u8bbe\u7f6e"), actions);
             body.Children.Add(OrbitCard(box));
             OrbitRefreshPrivacy(revision, refresh, title, detail, when);
         }
@@ -1496,7 +1529,15 @@ namespace ClaudeGuardNative
         private void OrbitPrivacy(StackPanel body)
         {
             OrbitHeader(body, OrbitPage.Privacy, OrbitT("Windows checks and the limits of this Guard version.", "\u67e5\u770b Windows \u68c0\u67e5\u7ed3\u679c\u548c\u8fd9\u4e2a\u7248\u672c\u7684\u9632\u62a4\u8303\u56f4\u3002"));
-            OrbitHeading(body, OrbitT("Windows checks", "Windows \u68c0\u67e5"), OrbitRecheck());
+            var actions = new StackPanel { Orientation = Orientation.Horizontal };
+            var region = OrbitLink("RegionSettings", OrbitT("Regional settings", "\u533a\u57df\u8bbe\u7f6e"), "Settings", OpenRegionalSettings);
+            var dns = OrbitLink("DnsSettings", OrbitT("DNS settings", "DNS \u8bbe\u7f6e"), "Connection", OpenDnsSettings);
+            AutomationProperties.SetHelpText(region, OrbitT("Review the Windows language and region", "\u67e5\u770b Windows \u8bed\u8a00\u4e0e\u533a\u57df"));
+            AutomationProperties.SetHelpText(dns, OrbitT("Review how Windows looks up domain names", "\u67e5\u770b Windows \u67e5\u8be2\u57df\u540d\u7684\u65b9\u5f0f"));
+            actions.Children.Add(region);
+            actions.Children.Add(dns);
+            actions.Children.Add(OrbitRecheck());
+            OrbitHeading(body, OrbitT("Windows checks", "Windows \u68c0\u67e5"), actions);
             var checks = OrbitGroup(body);
             OrbitReading(checks, "Region", "Privacy", OrbitT("Language and region", "\u8bed\u8a00\u4e0e\u533a\u57df"),
                 OrbitT("Required startup settings", "\u542f\u52a8\u6240\u9700\u7684\u8bbe\u7f6e"), OrbitRegion, OrbitDetailsPage);
@@ -1504,30 +1545,25 @@ namespace ClaudeGuardNative
                 OrbitT("Compared with the verified network exit", "\u4e0e\u5df2\u6838\u5b9e\u7684\u7f51\u7edc\u51fa\u53e3\u6838\u5bf9"), OrbitZone, OrbitDetailsPage);
             OrbitReading(checks, "Proxy", "Connection", OrbitT("Proxy settings", "\u4ee3\u7406\u8bbe\u7f6e"),
                 OrbitT("Check for conflicting Windows settings", "\u68c0\u67e5 Windows \u8bbe\u7f6e\u662f\u5426\u6709\u51b2\u7a81"), OrbitProxy, OrbitDetailsPage);
-            OrbitPrivacySummary(body);
-            OrbitHeading(body, OrbitT("Review settings", "\u67e5\u770b\u8bbe\u7f6e"), null);
-            var links = OrbitGroup(body);
-            var region = OrbitAddRow(links, "RegionSettings", "Settings", OrbitT("Regional settings", "\u533a\u57df\u8bbe\u7f6e"),
-                OrbitT("Review the Windows language and region", "\u67e5\u770b Windows \u8bed\u8a00\u4e0e\u533a\u57df"), OpenRegionalSettings);
-            var dns = OrbitAddRow(links, "DnsSettings", "Connection", OrbitT("DNS settings", "DNS \u8bbe\u7f6e"),
-                OrbitT("Review how Windows looks up domain names", "\u67e5\u770b Windows \u67e5\u8be2\u57df\u540d\u7684\u65b9\u5f0f"), OpenDnsSettings);
+            OrbitPrivacySummary(body, checks);
             orbitBindings.Add(delegate { region.IsEnabled = dns.IsEnabled = activeMode == null; });
             var note = OrbitText(OrbitT("A configuration reading cannot confirm browser DNS, live IPv6 traffic, WebRTC or location access.",
                 "\u5355\u51ed\u8bbe\u7f6e\u65e0\u6cd5\u6838\u5b9e\u6d4f\u89c8\u5668 DNS\u3001\u5b9e\u9645 IPv6 \u6d41\u91cf\u3001WebRTC \u6216\u5b9a\u4f4d\u6743\u9650\u3002"), 16, OrbitSlate, false);
-            note.Margin = new Thickness(5, 22, 5, 0);
+            note.Margin = new Thickness(5, 10, 5, 0);
             body.Children.Add(note);
         }
 
         private void OrbitActivity(StackPanel body)
         {
-            OrbitHeader(body, OrbitPage.Activity, OrbitT("Recent results in this window and protection alerts saved on this computer.", "\u67e5\u770b\u672c\u7a97\u53e3\u6700\u8fd1\u6536\u5230\u7684\u7ed3\u679c\u548c\u672c\u673a\u4fdd\u5b58\u7684\u9632\u62a4\u8b66\u62a5\u3002"));
+            OrbitHeader(body, OrbitPage.Activity, OrbitT("Checks and alerts. Open the run log to see the original operations and responses.", "这里显示检查和警报。打开运行记录，可按顺序查看原始操作和返回结果。"));
             var tabs = OrbitTabs(body);
+            OrbitLinkForRuns(tabs);
             string[] labels = { OrbitT("All events", "\u5168\u90e8\u8bb0\u5f55"), OrbitT("Checks", "\u68c0\u67e5"), OrbitT("Alerts", "\u8b66\u62a5"), OrbitT("Trip log", "\u9632\u62a4\u8bb0\u5f55") };
             string[] ids = { "Events", "Checks", "Alerts", "History" };
             var choices = new Button[labels.Length];
             var rows = new StackPanel();
             var recent = new StackPanel();
-            OrbitHeading(recent, OrbitT("Most recent first", "\u6700\u65b0\u8bb0\u5f55\u5728\u524d"), OrbitLink("Logs", OrbitT("Open logs", "\u6253\u5f00\u65e5\u5fd7"), "Folder", OpenLogsFolder));
+            OrbitHeading(recent, OrbitT("Most recent first", "最新记录在前"), OrbitLink("Logs", OrbitT("Log folder", "日志文件夹"), "Folder", OpenLogsFolder));
             recent.Children.Add(OrbitCard(rows));
             body.Children.Add(recent);
             int revision = orbitRevision;
@@ -1586,7 +1622,7 @@ namespace ClaudeGuardNative
 
         private void OrbitIcons(StackPanel body)
         {
-            OrbitHeader(body, OrbitPage.Icons, OrbitT("The window and tray show the same protection decision.", "\u7a97\u53e3\u548c\u901a\u77e5\u533a\u91c7\u7528\u540c\u4e00\u4e2a\u9632\u62a4\u5224\u65ad\u3002"));
+            OrbitHeader(body, OrbitPage.Icons, OrbitT("The window, taskbar and tray use the same protection status.", "主窗口、任务栏和托盘图标采用同一个防护状态。"));
             var rows = OrbitGroup(body);
             OrbitIconRow(rows, GuardIconState.Ready, OrbitT("Ready", "\u5df2\u5c31\u7eea"),
                 OrbitT("Guard completed its checks. Opening an app starts a fresh check.", "Guard \u5df2\u5b8c\u6210\u68c0\u67e5\u3002\u542f\u52a8\u5e94\u7528\u65f6\u4f1a\u518d\u68c0\u67e5\u3002"));
@@ -1622,9 +1658,40 @@ namespace ClaudeGuardNative
             orbitBindings.Add(delegate { active.Visibility = state == orbitState ? Visibility.Visible : Visibility.Collapsed; });
         }
 
+        private void OrbitLinkForRuns(StackPanel row)
+        {
+            var button = OrbitLink("RunLog", OrbitT("Run log", "运行记录"), "Activity", ShowIncidentDrawer);
+            button.Margin = new Thickness(0, 0, 12, 0);
+            row.Children.Add(button);
+        }
+
+        private static string DashboardStartupSummary()
+        {
+            try
+            {
+                using (var run = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                using (var allowed = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"))
+                {
+                    string path = System.Reflection.Assembly.GetExecutingAssembly().Location;
+                    string target = run == null ? "" : Convert.ToString(run.GetValue("Claude Guard Tray", "")).Trim().Trim('"');
+                    byte[] flags = allowed == null ? null : allowed.GetValue("Claude Guard Tray") as byte[];
+                    if (flags != null && flags.Length > 0 && (flags[0] == 3 || flags[0] == 7))
+                        return OrbitT("Guard is disabled at sign-in. Closing the window keeps it in the tray.", "Guard 登录自启已停用。关闭窗口后仍会留在托盘。");
+                    if (target.Length == 0)
+                        return OrbitT("Guard has no sign-in entry. Closing the window keeps it in the tray.", "未找到 Guard 登录启动项。关闭窗口后仍会留在托盘。");
+                    if (!String.Equals(path, target, StringComparison.OrdinalIgnoreCase))
+                        return OrbitT("The sign-in entry points to another copy of Guard.", "登录启动项指向另一份 Guard。");
+                    if (flags == null || (flags.Length > 0 && (flags[0] == 2 || flags[0] == 6)))
+                        return OrbitT("Guard is set to start at sign-in. Closing the window keeps it in the tray.", "Guard 已设置为登录时启动。关闭窗口后仍会留在托盘。");
+                }
+            }
+            catch (Exception error) { GuardRunLog.Error("Dashboard.Startup", error); }
+            return OrbitT("Guard could not read the sign-in setting.", "Guard 无法读取登录启动设置。");
+        }
+
         private void OrbitSettings(StackPanel body)
         {
-            OrbitHeader(body, OrbitPage.Settings, OrbitT("Manage Guard, system options and local diagnostics.", "\u7ba1\u7406 Guard\u3001\u7cfb\u7edf\u9009\u9879\u4e0e\u672c\u673a\u8bca\u65ad\u3002"));
+            OrbitHeader(body, OrbitPage.Settings, orbitStartupReader());
             var rows = OrbitGroup(body);
             OrbitAddRow(rows, "System", "Settings", OrbitPageName(OrbitPage.System),
                 OrbitT("Time zone, firewall, shortcuts and maintenance", "\u65f6\u533a\u3001\u9632\u706b\u5899\u3001\u5feb\u6377\u65b9\u5f0f\u548c\u7ef4\u62a4"), delegate { NavigateOrbit(3); });
@@ -1636,14 +1703,14 @@ namespace ClaudeGuardNative
                 OrbitT("App status, display options and launch checks", "\u5e94\u7528\u72b6\u6001\u3001\u663e\u793a\u9009\u9879\u548c\u542f\u52a8\u68c0\u67e5"), OrbitDetailsPage);
             OrbitHeading(body, OrbitT("Diagnostics", "\u8bca\u65ad"), null);
             var tools = OrbitGroup(body);
-            OrbitAddRow(tools, "Logs", "Folder", OrbitT("Open logs", "\u6253\u5f00\u65e5\u5fd7"), OrbitT("View the local log folder", "\u67e5\u770b\u672c\u673a\u65e5\u5fd7\u6587\u4ef6\u5939"), OpenLogsFolder);
+            OrbitAddRow(tools, "Logs", "Folder", OrbitT("Run log", "运行记录"), OrbitT("View the original steps and responses saved on this computer", "查看本机保存的原始操作和返回记录"), ShowIncidentDrawer);
             var export = OrbitAddRow(tools, "Export", "Activity", OrbitT("Export diagnostics", "\u5bfc\u51fa\u8bca\u65ad\u8d44\u6599"),
                 OrbitT("Use the existing diagnostic export tool", "\u4f7f\u7528\u5185\u7f6e\u8bca\u65ad\u5bfc\u51fa\u5de5\u5177"), ExportDiagnostics);
             OrbitAddRow(tools, "Scope", "Privacy", OrbitT("Protection scope", "\u9632\u62a4\u8303\u56f4"),
                 OrbitT("Review supported checks and limitations", "\u67e5\u770b\u652f\u6301\u7684\u68c0\u67e5\u4e0e\u9650\u5236"), ShowLimitations);
             orbitBindings.Add(delegate { export.IsEnabled = activeMode == null; });
             var version = OrbitText("Claude Guard " + GuardEngine.VersionText, 15, OrbitSlate, false);
-            version.Margin = new Thickness(0, 22, 0, 0);
+            version.Margin = new Thickness(0, 10, 0, 0);
             version.TextAlignment = TextAlignment.Center;
             body.Children.Add(version);
         }

@@ -10,7 +10,6 @@ namespace ClaudeGuardNative
 {
     internal sealed class DesktopHygienePage : Grid
     {
-        private readonly TextBlock titleText = new TextBlock();
         private readonly TextBlock subtitleText = new TextBlock();
 
         private readonly TextBlock keyDataDir = new TextBlock();
@@ -51,8 +50,7 @@ namespace ClaudeGuardNative
         internal DesktopHygienePage(Func<DesktopHygieneReport> scanReport)
         {
             this.scanReport = scanReport;
-            Margin = new Thickness(32, 24, 30, 18);
-            body = PageLayout.CreateBody(this);
+            body = OrbitDetailLayout.Body(this);
 
             BuildHeader();
             BuildSpecCard();
@@ -65,30 +63,14 @@ namespace ClaudeGuardNative
 
         private void BuildHeader()
         {
-            var header = new StackPanel { Margin = new Thickness(0, 0, 0, 14) };
-            titleText.FontSize = 28;
-            titleText.FontWeight = FontWeights.Bold;
-            titleText.Foreground = BrushFrom("#171A1A");
-            titleText.TextWrapping = TextWrapping.Wrap;
-            subtitleText.FontSize = 13.5;
-            subtitleText.Foreground = BrushFrom("#5E6363");
-            subtitleText.Margin = new Thickness(0, 3, 0, 0);
-            subtitleText.TextWrapping = TextWrapping.Wrap;
-            header.Children.Add(titleText);
-            header.Children.Add(subtitleText);
-            body.Children.Add(header);
+            OrbitDetailLayout.Intro(subtitleText);
+            body.Children.Add(subtitleText);
         }
 
         private void BuildSpecCard()
         {
-            var card = new Border
-            {
-                Background = BrushFrom("#FFFFFF"),
-                BorderBrush = BrushFrom("#D8DCDB"),
-                BorderThickness = new Thickness(0, 1, 0, 1),
-                CornerRadius = new CornerRadius(0),
-                Margin = new Thickness(0, 0, 0, 14)
-            };
+            var card = OrbitDetailLayout.Card(false);
+            card.Padding = new Thickness(16, 3, 16, 3);
 
             var stack = new StackPanel();
 
@@ -99,9 +81,9 @@ namespace ClaudeGuardNative
             valMcp.TextWrapping = valStartup.TextWrapping = TextWrapping.Wrap;
             valDataDirMain.FontSize = 13.5;
             valDataDirMain.FontWeight = FontWeights.Medium;
-            valDataDirMain.Foreground = BrushFrom("#171A1A");
+            valDataDirMain.Foreground = BrushFrom("#102544");
             valDataDirSub.FontSize = 12;
-            valDataDirSub.Foreground = BrushFrom("#5E6363");
+            valDataDirSub.Foreground = BrushFrom("#415D7C");
             valDataDirSub.Margin = new Thickness(0, 2, 0, 0);
             r1Val.Children.Add(valDataDirMain);
             r1Val.Children.Add(valDataDirSub);
@@ -124,74 +106,54 @@ namespace ClaudeGuardNative
             stack.Children.Add(WrapRow(3, keyStartup, valStartup, false));
 
             // Row 4: Restorable backup picker + Restore button
-            var backupRight = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
-            backupCombo.SetResourceReference(StyleProperty, "CleanComboBoxStyle");
+            OrbitDetailLayout.Choice(backupCombo);
             AutomationProperties.SetLabeledBy(backupCombo, keyBackup);
-            backupCombo.Width = 264;
             backupCombo.FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI");
-            backupCombo.Margin = new Thickness(0, 0, 8, 0);
             backupCombo.SelectionChanged += delegate
             {
                 var selection = backupCombo.SelectedItem as BackupDisplayItem;
-                backupCombo.ToolTip = selection == null ? null : selection.FullPath;
+                backupCombo.ToolTip = selection == null ? null : selection.ToString();
             };
 
-            restoreBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
+            OrbitDetailLayout.ButtonStyle(restoreBtn, "SmallSecondaryButtonStyle", "Restore");
             restoreBtn.Click += delegate { RestoreSelected(); };
 
-            backupRight.Children.Add(backupCombo);
-            backupRight.Children.Add(restoreBtn);
+            var backupRight = OrbitDetailLayout.Pair(backupCombo, restoreBtn, 69, 330);
+            restoreBtn.HorizontalAlignment = HorizontalAlignment.Right;
             stack.Children.Add(WrapRow(4, keyBackup, backupRight, true));
 
             card.Child = stack;
             body.Children.Add(card);
         }
 
-        private static Border WrapRow(int index, TextBlock keyBlock, UIElement rightElement, bool isLast)
+        private static Border WrapRow(int index, TextBlock keyBlock, FrameworkElement rightElement, bool isLast)
         {
-            var border = new Border
-            {
-                Padding = new Thickness(0, 14, 0, 14),
-                BorderBrush = BrushFrom("#D8DCDB"),
-                BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1)
-            };
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(274) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
             keyBlock.FontSize = 13.5;
-            keyBlock.Foreground = BrushFrom("#404545");
+            keyBlock.FontWeight = FontWeights.SemiBold;
+            keyBlock.Foreground = BrushFrom("#102544");
             keyBlock.VerticalAlignment = VerticalAlignment.Center;
-            keyBlock.Margin = new Thickness(33, 0, 14, 0);
             keyBlock.TextWrapping = TextWrapping.Wrap;
-            grid.Children.Add(PageLayout.Number(index));
-            Grid.SetColumn(keyBlock, 0);
-            grid.Children.Add(keyBlock);
-
-            Grid.SetColumn(rightElement, 1);
-            grid.Children.Add(rightElement);
-
-            border.Child = grid;
-            return border;
+            var row = OrbitDetailLayout.Pair(keyBlock, rightElement, 37, 520);
+            AutomationProperties.SetAutomationId(row, "DesktopData" + index);
+            return new Border
+            {
+                Padding = new Thickness(0, 11, 0, 11),
+                BorderBrush = BrushFrom("#DEEAF9"),
+                BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1),
+                Child = row
+            };
         }
 
         private void BuildTipBox()
         {
-            var box = new Border
-            {
-                Background = BrushFrom("#F5F6F3"),
-                BorderBrush = BrushFrom("#D8DCDB"),
-                BorderThickness = new Thickness(0, 1, 0, 1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(14, 11, 14, 11)
-            };
+            var box = OrbitDetailLayout.Card(true);
             var stack = new StackPanel();
-            startupTipTitle.FontSize = 12;
+            startupTipTitle.FontSize = 14;
             startupTipTitle.FontWeight = FontWeights.SemiBold;
-            startupTipTitle.Foreground = BrushFrom("#171A1A");
+            startupTipTitle.Foreground = BrushFrom("#102544");
             startupTipTitle.TextWrapping = TextWrapping.Wrap;
-            startupTipBody.FontSize = 12;
-            startupTipBody.Foreground = BrushFrom("#404545");
+            startupTipBody.FontSize = 13.5;
+            startupTipBody.Foreground = BrushFrom("#415D7C");
             startupTipBody.TextWrapping = TextWrapping.Wrap;
             startupTipBody.LineHeight = 18;
             startupTipBody.Margin = new Thickness(0, 3, 0, 0);
@@ -204,68 +166,47 @@ namespace ClaudeGuardNative
 
         private void BuildDock()
         {
-            var dock = new Border
-            {
-                BorderBrush = BrushFrom("#D8DCDB"),
-                BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(0, 12, 0, 0)
-            };
-
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var left = new WrapPanel { Orientation = Orientation.Horizontal };
-            refreshBtn.SetResourceReference(StyleProperty, "SecondaryButtonStyle");
-            refreshBtn.Margin = new Thickness(0, 0, 8, 0);
+            var actions = new WrapPanel();
+            OrbitDetailLayout.ButtonStyle(refreshBtn, "SecondaryButtonStyle", "Refresh");
             refreshBtn.Click += delegate { RefreshScan(); };
 
-            startupBtn.SetResourceReference(StyleProperty, "SecondaryButtonStyle");
-            startupBtn.Margin = new Thickness(0, 0, 8, 0);
+            OrbitDetailLayout.ButtonStyle(startupBtn, "SecondaryButtonStyle", "Startup");
             startupBtn.Click += delegate { OpenTarget("ms-settings:startupapps"); };
 
-            openFolderBtn.SetResourceReference(StyleProperty, "SecondaryButtonStyle");
+            OrbitDetailLayout.ButtonStyle(openFolderBtn, "SecondaryButtonStyle", "OpenFolder");
             openFolderBtn.Click += delegate { OpenBackupFolder(); };
 
-            left.Children.Add(refreshBtn);
-            left.Children.Add(startupBtn);
-            left.Children.Add(openFolderBtn);
-            Grid.SetColumn(left, 0);
-            grid.Children.Add(left);
-
-            quarantineBtn.SetResourceReference(StyleProperty, "PrimaryButtonStyle");
+            OrbitDetailLayout.ButtonStyle(quarantineBtn, "PrimaryButtonStyle", "Quarantine");
             quarantineBtn.Click += delegate { RunQuarantine(); };
-            Grid.SetColumn(quarantineBtn, 2);
-            grid.Children.Add(quarantineBtn);
-
-            dock.Child = grid;
-            Grid.SetRow(dock, 1);
-            Children.Add(dock);
+            actions.Children.Add(refreshBtn);
+            actions.Children.Add(startupBtn);
+            actions.Children.Add(openFolderBtn);
+            actions.Children.Add(quarantineBtn);
+            body.Children.Add(actions);
         }
 
         internal void ApplyLocalization()
         {
-            titleText.Text = UiStrings.T("Claude Desktop cleanup", "Claude Desktop 清理");
             subtitleText.Text = UiStrings.T(
                 "Archive cookies, cache and session logs for later restore. Guard leaves the MCP configuration file in place.",
                 "归档 Cookie、缓存和会话日志，之后可从备份还原。MCP 配置文件会保留在原处。");
 
-            keyDataDir.Text = UiStrings.T("Desktop data folders", "桌面端数据目录");
-            keyMcp.Text = "claude_desktop_config.json";
+            keyDataDir.Text = UiStrings.T("Desktop data folders", "桌面应用资料文件夹");
+            keyMcp.Text = UiStrings.T("MCP configuration", "MCP 配置");
+            keyMcp.ToolTip = "claude_desktop_config.json";
             keyStartup.Text = UiStrings.T("Start Claude Desktop at sign-in", "登录 Windows 时启动 Claude Desktop");
             keyBackup.Text = UiStrings.T("Available backups", "可还原的备份");
 
             restoreBtn.Content = UiStrings.T("Restore…", "还原…");
-            startupTipTitle.Text = UiStrings.T("Which app starts at sign-in?", "登录时启动的是哪个程序？");
+            startupTipTitle.Text = UiStrings.T("What starts when you sign in?", "登录后会启动什么程序？");
             startupTipBody.Text = UiStrings.T(
-                "This check covers Claude Desktop. Starting Guard in the system tray does not start Claude Desktop or begin monitoring a session.",
-                "这里只检查 Claude Desktop 的自启设置。Guard 随 Windows 启动并显示在托盘时，不会自动打开 Claude Desktop，也不代表已有会话受到保护。");
+                "This setting applies to Claude Desktop. Guard can run in the system tray without opening Claude or monitoring a session.",
+                "这里显示的是 Claude Desktop 的自启设置。即使 Guard 已在系统托盘运行，也不代表 Claude 已打开或会话正在受保护。");
 
-            refreshBtn.Content = UiStrings.T("Rescan", "刷新扫描");
-            startupBtn.Content = UiStrings.T("Windows Startup apps", "Windows 启动应用");
-            openFolderBtn.Content = UiStrings.T("Backup folder", "打开备份目录");
-            quarantineBtn.Content = UiStrings.T("Archive data (keep MCP)…", "归档清理（保留 MCP）…");
+            refreshBtn.Content = UiStrings.T("Scan again", "重新扫描");
+            startupBtn.Content = UiStrings.T("Startup apps", "启动应用");
+            openFolderBtn.Content = UiStrings.T("Backup folder", "打开备份文件夹");
+            quarantineBtn.Content = UiStrings.T("Archive data…", "归档资料…");
 
             RenderReport();
         }
@@ -292,10 +233,12 @@ namespace ClaudeGuardNative
             {
                 string unavailable = UiStrings.T("Unavailable", "暂无结果");
                 valDataDirMain.Text = scanError == null ? unavailable : UiStrings.T("Scan failed", "扫描失败");
-                valDataDirMain.Foreground = BrushFrom(scanError == null ? "#5E6363" : "#C92C1A");
-                valDataDirSub.Text = scanError ?? "";
+                valDataDirMain.Foreground = BrushFrom(scanError == null ? "#415D7C" : "#BC1839");
+                valDataDirSub.Text = scanError == null ? "" :
+                    UiStrings.T("Guard could not inspect Desktop data. Check access and scan again.",
+                        "Guard 无法检查桌面应用资料。请检查访问权限后重新扫描。");
                 valMcp.Text = valStartup.Text = unavailable;
-                valMcp.Foreground = valStartup.Foreground = BrushFrom("#5E6363");
+                valMcp.Foreground = valStartup.Foreground = BrushFrom("#415D7C");
                 RenderBackups();
                 quarantineBtn.IsEnabled = false;
                 return;
@@ -320,42 +263,42 @@ namespace ClaudeGuardNative
             if (existingDirs == 0)
             {
                 valDataDirMain.Text = UiStrings.T("Not detected", "未检测到安装目录");
-                valDataDirMain.Foreground = BrushFrom("#5E6363");
+                valDataDirMain.Foreground = BrushFrom("#415D7C");
                 valDataDirSub.Text = UiStrings.T("(Classic & Store MSIX checked)", "(已扫描 Classic 与 Store MSIX)");
             }
             else if (cleanableCount == 0)
             {
-                valDataDirMain.Text = UiStrings.T("Clean (0 items)", "已洁净（0 项残留）");
-                valDataDirMain.Foreground = BrushFrom("#166149");
+                valDataDirMain.Text = UiStrings.T("Nothing to archive", "没有可归档的资料");
+                valDataDirMain.Foreground = BrushFrom("#00765F");
                 valDataDirSub.Text = "(" + dirKinds + ")";
             }
             else
             {
                 valDataDirMain.Text = UiStrings.T(cleanableCount + " cleanable items", cleanableCount + " 项可清理");
-                valDataDirMain.Foreground = BrushFrom("#171A1A");
+                valDataDirMain.Foreground = BrushFrom("#102544");
                 valDataDirSub.Text = "(" + DesktopHygiene.FormatBytes(currentReport.TotalCleanableBytes) + " · " + dirKinds + ")";
             }
 
             if (anyMcp)
             {
                 valMcp.Text = UiStrings.T("Detected · preserved during cleanup", "已检测到，清理时保留");
-                valMcp.Foreground = BrushFrom("#166149");
+                valMcp.Foreground = BrushFrom("#00765F");
             }
             else
             {
                 valMcp.Text = UiStrings.T("Not found · excluded from cleanup", "未检测到，清理时始终跳过");
-                valMcp.Foreground = BrushFrom("#5E6363");
+                valMcp.Foreground = BrushFrom("#415D7C");
             }
 
             if (currentReport.HasAutoStartEnabled)
             {
                 valStartup.Text = UiStrings.T("Enabled. Review in Windows Startup apps.", "已启用。可在 Windows 启动应用中查看。");
-                valStartup.Foreground = BrushFrom("#9C540C");
+                valStartup.Foreground = BrushFrom("#995100");
             }
             else
             {
                 valStartup.Text = UiStrings.T("Disabled", "未启用");
-                valStartup.Foreground = BrushFrom("#166149");
+                valStartup.Foreground = BrushFrom("#00765F");
             }
 
             RenderBackups();
@@ -401,7 +344,7 @@ namespace ClaudeGuardNative
             if (currentReport == null)
                 return;
 
-            MessageBoxResult confirm = MessageBox.Show(
+            MessageBoxResult confirm = OrbitDialog.Show(
                 UiStrings.T(
                     "Move Claude Desktop cache, cookies, sessions, and logs into a restorable quarantine backup?\n\n" +
                     "- Make sure Claude Desktop is fully closed first.\n" +
@@ -423,7 +366,7 @@ namespace ClaudeGuardNative
                 {
                     if (running.Length > 0)
                     {
-                        MessageBox.Show(
+                        OrbitDialog.Show(
                             UiStrings.T(
                                 "Claude Desktop appears to be running. Stop Claude Desktop first before quarantining data.",
                                 "检测到 Claude 进程仍在运行，请先关闭 Claude Desktop（或在总览页点击「停止 Claude」）后再清理。"),
@@ -439,7 +382,7 @@ namespace ClaudeGuardNative
                 }
 
                 QuarantineResult result = DesktopHygiene.Quarantine(currentReport);
-                MessageBox.Show(result.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Information);
+                OrbitDialog.Show(result.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Information);
                 RefreshScan();
                 if (HygieneChanged != null) HygieneChanged();
             }
@@ -452,12 +395,12 @@ namespace ClaudeGuardNative
                     : UiStrings.T("Quarantine stopped before any items were saved.", "隔离已停止，尚未保存任何项目。");
                 RefreshScan();
                 if (hasBackup && HygieneChanged != null) HygieneChanged();
-                MessageBox.Show(message + "\n\n" + error.InnerException.Message,
+                OrbitDialog.Show(message + "\n\n" + error.InnerException.Message,
                     "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+                OrbitDialog.Show(error.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
                 RefreshScan();
             }
         }
@@ -468,7 +411,7 @@ namespace ClaudeGuardNative
             if (item == null)
                 return;
 
-            MessageBoxResult confirm = MessageBox.Show(
+            MessageBoxResult confirm = OrbitDialog.Show(
                 UiStrings.T(
                     "Restore quarantined Claude Desktop items from this backup?\n" + item.FullPath + "\n\nClose Claude Desktop first. Restore stops if an item already exists.",
                     "确定从以下备份还原 Claude Desktop 缓存与会话？\n" + item.FullPath + "\n\n请先关闭 Claude Desktop。若目标位置已有同名文件或文件夹，还原会停止。"),
@@ -482,7 +425,7 @@ namespace ClaudeGuardNative
             try
             {
                 int count = DesktopHygiene.Restore(item.FullPath);
-                MessageBox.Show(
+                OrbitDialog.Show(
                     UiStrings.T("Restored " + count + " item(s) cleanly.", "已成功还原 " + count + " 个文件/目录。"),
                     "Claude Guard",
                     MessageBoxButton.OK,
@@ -492,7 +435,7 @@ namespace ClaudeGuardNative
             }
             catch (RestoreConflictException error)
             {
-                MessageBox.Show(
+                OrbitDialog.Show(
                     UiStrings.T(
                         error.Message + "\n\nMove the existing item to a safe location before retrying.",
                         "目标位置已有同名文件或文件夹，还原已停止。\n" + error.DestinationPath +
@@ -504,7 +447,7 @@ namespace ClaudeGuardNative
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+                OrbitDialog.Show(error.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
                 RefreshScan();
             }
         }
@@ -519,7 +462,7 @@ namespace ClaudeGuardNative
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+                OrbitDialog.Show(error.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
@@ -533,7 +476,7 @@ namespace ClaudeGuardNative
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+                OrbitDialog.Show(error.Message, "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 

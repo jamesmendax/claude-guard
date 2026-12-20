@@ -1,9 +1,67 @@
+$script:GuardObserverConfigured = $false
+
 function Initialize-GuardApplicationInterop {
-    if ('ClaudeGuardNative.ApplicationInterop' -as [type]) { return }
+    if (-not ('ClaudeGuardNative.ApplicationInterop' -as [type])) {
     $members = @'
         private const uint QueryProcess = 0x1000;
         private const uint Terminate = 0x0001;
         private const uint Synchronize = 0x00100000;
+
+        private static System.Action<string> processObserver;
+        [System.ThreadStatic] private static bool observing;
+
+        public static void ObserveWith(System.Action<string> observer)
+        {
+            if (observer != null)
+                System.Threading.Interlocked.CompareExchange(ref processObserver, observer, null);
+        }
+
+        // Only emit operation names, scalar results and fixed diagnostic text.
+        // No handle, resolved name, token or account value leaves this type.
+        private static void Observe(string format, params object[] values)
+        {
+            var sink = processObserver;
+            if (sink == null || observing) return;
+            observing = true;
+            try
+            {
+                sink("thread=" + System.Threading.Thread.CurrentThread.ManagedThreadId +
+                    " " + string.Format(System.Globalization.CultureInfo.InvariantCulture, format, values));
+            }
+            catch (System.Exception) { }
+            finally { observing = false; }
+        }
+
+        private static void NativeError(string operation, int code)
+        {
+            if (processObserver == null) return;
+            try
+            {
+                // Format the captured number only, without application-supplied inserts.
+                Observe("{0} error={1} message={2}", operation, code, new System.ComponentModel.Win32Exception(code).Message);
+            }
+            catch (System.Exception) { }
+        }
+
+        private static void ObserveFailure(string operation, System.Exception failure)
+        {
+            if (processObserver == null) return;
+            try
+            {
+                // Only fixed application messages and OS message templates are safe.
+                var native = failure as System.ComponentModel.Win32Exception;
+                if (native != null) NativeError(operation, native.NativeErrorCode);
+                else if (failure is System.InvalidOperationException &&
+                    (failure.Message == "Windows could not verify the image of the running Claude process." ||
+                     failure.Message == "Windows did not verify Claude in the current interactive session." ||
+                     failure.Message == "The running Claude process belongs to another Windows user." ||
+                     failure.Message == "Windows could not open the verified Claude process for shutdown." ||
+                     failure.Message == "The application path did not resolve to a local volume."))
+                    Observe(operation + " exception={0} message={1}", failure.GetType().Name, failure.Message);
+                else Observe(operation + " exception={0} code={1}", failure.GetType().Name, failure.HResult);
+            }
+            catch (System.Exception) { }
+        }
 
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
         private struct FileIdentity
@@ -166,9 +224,25 @@ function Initialize-GuardApplicationInterop {
 
         private static string ProcessPath(System.IntPtr process)
         {
+            int ignored;
+            return ProcessPath(process, out ignored);
+        }
+
+        private static string ProcessPath(System.IntPtr process, out int error)
+        {
+            error = 0;
             var path = new System.Text.StringBuilder(32768);
             int length = path.Capacity;
-            return QueryFullProcessImageName(process, 0, path, ref length) ? path.ToString() : null;
+            Observe("QueryFullProcessImageName flags=0 capacity={0}", length);
+            bool read = QueryFullProcessImageName(process, 0, path, ref length);
+            if (!read)
+            {
+                error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                NativeError("QueryFullProcessImageName returned=False", error);
+                return null;
+            }
+            Observe("QueryFullProcessImageName returned=True length={0}", length);
+            return path.ToString();
         }
 
         public static string ProcessPath(System.Diagnostics.Process process)
@@ -179,8 +253,14 @@ function Initialize-GuardApplicationInterop {
         private static long ProcessCreation(System.IntPtr process)
         {
             long created, exited, kernel, user;
+            Observe("GetProcessTimes");
             if (!GetProcessTimes(process, out created, out exited, out kernel, out user))
-                throw new System.ComponentModel.Win32Exception();
+            {
+                var error = new System.ComponentModel.Win32Exception();
+                NativeError("GetProcessTimes returned=False", error.NativeErrorCode);
+                throw error;
+            }
+            Observe("GetProcessTimes returned=True created={0}", created);
             return created;
         }
 
@@ -192,14 +272,42 @@ function Initialize-GuardApplicationInterop {
         private static string ProcessOwner(System.IntPtr process)
         {
             System.IntPtr token;
+            Observe("OpenProcessToken access=0x0008");
             if (!OpenProcessToken(process, 0x0008, out token)) // TOKEN_QUERY
-                throw new System.ComponentModel.Win32Exception();
+            {
+                var error = new System.ComponentModel.Win32Exception();
+                NativeError("OpenProcessToken returned=False", error.NativeErrorCode);
+                throw error;
+            }
             try
             {
+                Observe("OpenProcessToken returned=True");
+                Observe("WindowsIdentity constructor");
                 using (var identity = new System.Security.Principal.WindowsIdentity(token))
-                    return identity.User.Value;
+                {
+                    Observe("WindowsIdentity constructed=True");
+                    Observe("WindowsIdentity.User.Value");
+                    string owner = identity.User.Value;
+                    Observe("WindowsIdentity.User.Value present={0}", owner != null);
+                    return owner;
+                }
             }
-            finally { CloseHandle(token); }
+            catch (System.Exception failure)
+            {
+                ObserveFailure("ProcessOwner", failure);
+                throw;
+            }
+            finally
+            {
+                Observe("CloseHandle token");
+                bool closed = CloseHandle(token);
+                if (!closed)
+                {
+                    int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                    NativeError("CloseHandle token returned=False", error);
+                }
+                else Observe("CloseHandle token returned=True");
+            }
         }
 
         public static string ProcessOwner(System.Diagnostics.Process process)
@@ -214,17 +322,32 @@ function Initialize-GuardApplicationInterop {
 
         private static Microsoft.Win32.SafeHandles.SafeWaitHandle OpenMatchingProcess(int id, long creation, uint access)
         {
+            Observe("OpenProcess pid={0} created={1} access=0x{2:X8} inherit=False", id, creation, access);
             var handle = OpenProcess(access, false, id);
             try
             {
                 if (handle.IsInvalid)
                 {
                     int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-                    if (error == 87 || error == 1168) return null; // The snapshot's process has gone.
+                    NativeError("OpenProcess invalid=True", error);
+                    if (error == 87 || error == 1168)
+                    {
+                        Observe("OpenMatchingProcess pid={0} returned=null", id);
+                        return null;
+                    }
                     throw new System.ComponentModel.Win32Exception(error);
                 }
+                Observe("OpenProcess pid={0} invalid=False", id);
                 // CIM rounds its creation timestamp to microseconds. Match it to the native time.
-                if (System.Math.Abs(ProcessCreation(handle.DangerousGetHandle()) - creation) >= 10) return null;
+                long actual = ProcessCreation(handle.DangerousGetHandle());
+                bool mismatch = System.Math.Abs(actual - creation) >= 10;
+                Observe("OpenMatchingProcess pid={0} created={1} expected={2} mismatch={3}", id, actual, creation, mismatch);
+                if (mismatch)
+                {
+                    Observe("OpenMatchingProcess pid={0} returned=null", id);
+                    return null;
+                }
+                Observe("OpenMatchingProcess pid={0} returned=handle", id);
                 var matching = handle;
                 handle = null;
                 return matching;
@@ -234,10 +357,22 @@ function Initialize-GuardApplicationInterop {
 
         private static bool IsProcessRunning(Microsoft.Win32.SafeHandles.SafeWaitHandle handle, uint timeout)
         {
+            Observe("WaitForSingleObject timeoutMs={0}", timeout);
             uint state = WaitForSingleObject(handle, timeout);
-            if (state == 0) return false;
-            if (state == 258) return true;
-            throw new System.ComponentModel.Win32Exception();
+            if (state == 0)
+            {
+                Observe("WaitForSingleObject returned=0 IsProcessRunning=False");
+                return false;
+            }
+            if (state == 258)
+            {
+                Observe("WaitForSingleObject returned=258 IsProcessRunning=True");
+                return true;
+            }
+            var error = new System.ComponentModel.Win32Exception();
+            Observe("WaitForSingleObject returned={0}", state);
+            NativeError("WaitForSingleObject", error.NativeErrorCode);
+            throw error;
         }
 
         public static bool IsMatchingProcessRunning(int id, long creation)
@@ -246,65 +381,382 @@ function Initialize-GuardApplicationInterop {
                 return handle != null && IsProcessRunning(handle, 0);
         }
 
-        // A process can tear down its image namespace before its wait handle signals.
-        // Never turn a missing path into an admission. Give only this pinned identity
-        // a bounded opportunity to complete; otherwise the caller still fails closed.
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetExitCodeProcess(Microsoft.Win32.SafeHandles.SafeWaitHandle handle, out uint exitCode);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessInformation(Microsoft.Win32.SafeHandles.SafeWaitHandle handle, int kind, out uint level, uint size);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern uint K32GetProcessImageFileNameW(Microsoft.Win32.SafeHandles.SafeWaitHandle handle, System.Text.StringBuilder name, uint count);
+        [System.Runtime.InteropServices.DllImport("kernelbase.dll", SetLastError = true)]
+        private static extern bool CompareObjectHandles(Microsoft.Win32.SafeHandles.SafeWaitHandle first, Microsoft.Win32.SafeHandles.SafeWaitHandle second);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DuplicateHandle(System.IntPtr source, Microsoft.Win32.SafeHandles.SafeWaitHandle original, System.IntPtr target,
+            out Microsoft.Win32.SafeHandles.SafeWaitHandle duplicate, uint access, bool inherit, uint flags);
+
+        // A name query can fail even after the limited query handle was granted.
+        // Sample the same object. An exit code alone never authorizes an exit.
+        private static void ImageReadFailure(Microsoft.Win32.SafeHandles.SafeWaitHandle h, int first, int second)
+        {
+            uint code, level = 0;
+            bool exitKnown = GetExitCodeProcess(h, out code);
+            int exitError = exitKnown ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            bool levelKnown = GetProcessInformation(h, 7, out level, 4);
+            int levelError = levelKnown ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            Observe("ImageReadFailure errors={0},{1} exitKnown={2} stillActive={3} exitError={4} protectionKnown={5} protectionLevel={6} levelError={7}",
+                first, second, exitKnown, exitKnown && code == 259, exitError, levelKnown, level, levelError);
+        }
+
+        // Use the native device name only for comparison against an already
+        // scoped local image. A conflicting result is never a missing result.
+        private static bool CheckDeviceImage(Microsoft.Win32.SafeHandles.SafeWaitHandle h, string path)
+        {
+            var value = new System.Text.StringBuilder(32768);
+            uint n = K32GetProcessImageFileNameW(h, value, (uint)value.Capacity);
+            if (n == 0)
+            {
+                int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                NativeError("DeviceImage unavailable", error);
+                if (error == 5) return false;
+                throw new System.ComponentModel.Win32Exception(error);
+            }
+            if (n >= value.Capacity) throw new System.IO.PathTooLongException();
+            using (var file = OpenPath(path))
+            {
+                var target = new System.Text.StringBuilder(32768);
+                uint size = GetFinalPathNameByHandle(file, target, (uint)target.Capacity, 2);
+                if (size == 0) throw new System.ComponentModel.Win32Exception();
+                if (size >= target.Capacity) throw new System.IO.PathTooLongException();
+                bool same = System.String.Equals(value.ToString(), target.ToString(), System.StringComparison.OrdinalIgnoreCase);
+                Observe("DeviceImage match={0}", same);
+                if (!same) throw new System.InvalidOperationException("Windows reported a different process image.");
+                return true;
+            }
+        }
+
+        // One instance per live desktop job. Only fully verified handles are
+        // retained. Neither the numeric PID nor the parent alone is a receipt.
+        public sealed class SessionImages : System.IDisposable
+        {
+            private sealed class Entry
+            {
+                internal Microsoft.Win32.SafeHandles.SafeWaitHandle Handle;
+                internal long Created;
+                internal int Parent, Session;
+                internal string Path, Final, Revision;
+                internal bool DirectImage;
+            }
+            private readonly System.Collections.Generic.Dictionary<int, Entry> entries =
+                new System.Collections.Generic.Dictionary<int, Entry>();
+            private readonly string owner;
+            private readonly System.Func<Microsoft.Win32.SafeHandles.SafeWaitHandle, bool> member;
+            private bool closed;
+
+            internal SessionImages(string sid, System.Func<Microsoft.Win32.SafeHandles.SafeWaitHandle, bool> contains)
+            {
+                if (System.String.IsNullOrEmpty(sid) || contains == null) throw new System.ArgumentException();
+                owner = sid;
+                member = contains;
+            }
+
+            public void Dispose()
+            {
+                closed = true;
+                foreach (var item in entries.Values) item.Handle.Dispose();
+                entries.Clear();
+            }
+
+            public void Reap()
+            {
+                var gone = new System.Collections.Generic.List<int>();
+                foreach (var pair in entries)
+                {
+                    uint wait = WaitForSingleObject(pair.Value.Handle, 0);
+                    if (wait == 0) gone.Add(pair.Key);
+                    else if (wait != 258) throw new System.ComponentModel.Win32Exception();
+                }
+                foreach (int id in gone)
+                {
+                    entries[id].Handle.Dispose();
+                    entries.Remove(id);
+                }
+            }
+
+            // The root has already passed suspended launch, image verification
+            // and job assignment. Its retained Process object is still open.
+            public void BindRoot(int id, long created, int session, string path, string revision)
+            {
+                if (System.String.IsNullOrEmpty(revision)) return;
+                try
+                {
+                    BindVerifiedRoot(id, created, session, path, revision);
+                }
+                catch (System.ComponentModel.Win32Exception error) { ObserveFailure("BindRoot", error); }
+                catch (System.IO.IOException error) { ObserveFailure("BindRoot", error); }
+                catch (System.UnauthorizedAccessException error) { ObserveFailure("BindRoot", error); }
+            }
+
+            private void BindVerifiedRoot(int id, long created, int session, string path, string revision)
+            {
+                using (var h = OpenMatchingProcess(id, created, QueryProcess | Synchronize))
+                {
+                    if (h == null || !IsProcessRunning(h, 0)) return;
+                    if (ProcessCreation(h.DangerousGetHandle()) != created || !Current(h, id, session)) return;
+                    Remember(h, id, 0, session, path, owner, revision, true);
+                }
+            }
+
+            // A pin is optional after successful admission. Never mint one
+            // from a later file revision or grant another process its trust.
+            internal void Remember(Microsoft.Win32.SafeHandles.SafeWaitHandle h, int id, int parent, int session, string path, string sid, string revision, bool directImage)
+            {
+                if (closed || sid != owner || session <= 0 || System.String.IsNullOrEmpty(revision)) return;
+                try { Pin(h, id, parent, session, path, revision, directImage); }
+                catch (System.ComponentModel.Win32Exception error) { ObserveFailure("PinImage", error); }
+                catch (System.IO.IOException error) { ObserveFailure("PinImage", error); }
+                catch (System.UnauthorizedAccessException error) { ObserveFailure("PinImage", error); }
+            }
+
+            private void Pin(Microsoft.Win32.SafeHandles.SafeWaitHandle h, int id, int parent, int session, string path, string revision, bool directImage)
+            {
+                if (!member(h)) return;
+                string final = FinalPath(path);
+                if (FileRevision(path) != revision)
+                    throw new System.InvalidOperationException("The signed image changed during process verification.");
+                long birth = ProcessCreation(h.DangerousGetHandle());
+                Microsoft.Win32.SafeHandles.SafeWaitHandle pin;
+                var self = new System.IntPtr(-1);
+                if (!DuplicateHandle(self, h, self, out pin, 0, false, 2))
+                    throw new System.ComponentModel.Win32Exception();
+                try
+                {
+                    Entry prior;
+                    if (entries.TryGetValue(id, out prior))
+                    {
+                        if (IsProcessRunning(prior.Handle, 0) && !CompareObjectHandles(prior.Handle, h))
+                            throw new System.InvalidOperationException("Process identity changed during verification.");
+                        prior.Handle.Dispose();
+                    }
+                    entries[id] = new Entry { Handle=pin, Created=birth, Session=session, Parent=parent,
+                        Path=path, Final=final, Revision=revision, DirectImage=directImage };
+                    pin = null;
+                    Observe("ImagePinned pid={0} parent={1} session={2} direct={3}", id, parent, session, directImage);
+                }
+                finally { if (pin != null) pin.Dispose(); }
+            }
+
+            private bool Current(Microsoft.Win32.SafeHandles.SafeWaitHandle h, int id, int session)
+            {
+                int actual, caller;
+                if (closed || session <= 0 || !IsProcessRunning(h, 0) || !member(h)) return false;
+                ObserveSession(id, out actual);
+                ObserveSession(GetCurrentProcessId(), out caller);
+                return actual == session && caller == session &&
+                    ProcessOwner(h.DangerousGetHandle()) == owner && IsProcessRunning(h, 0);
+            }
+
+            private static bool SameImage(Entry stamp, string path)
+            {
+                return System.String.Equals(stamp.Path, path, System.StringComparison.OrdinalIgnoreCase) &&
+                    System.String.Equals(stamp.Final, FinalPath(path), System.StringComparison.OrdinalIgnoreCase) &&
+                    stamp.Revision == FileRevision(path);
+            }
+
+            internal string PreviouslyVerified(Microsoft.Win32.SafeHandles.SafeWaitHandle h, int id, int parent, int session, string[] programs)
+            {
+                Entry known;
+                if (closed || programs == null || !entries.TryGetValue(id, out known) || known.Session != session ||
+                    (known.Parent != 0 && parent != known.Parent) || !CompareObjectHandles(known.Handle, h) ||
+                    known.Created != ProcessCreation(h.DangerousGetHandle())) return null;
+                bool covered = false;
+                foreach (string program in programs)
+                    if (System.String.Equals(known.Path, program, System.StringComparison.OrdinalIgnoreCase)) { covered=true; break; }
+                if (!covered || !Current(h,id,session) || !SameImage(known,known.Path)) return null;
+                bool native = CheckDeviceImage(h, known.Path);
+                if (!IsProcessRunning(h, 0) || !SameImage(known, known.Path)) return null;
+                Observe("ImageEvidence pid={0} source=PinnedObject deviceVerified={1} job=True owner=True session=True revision=True", id, native);
+                return known.Path;
+            }
+
+            // A new child needs its own OS image observation. The caller must
+            // have the current Win32_Process path, a verified signature and a
+            // live parent running the identical executable in the same job.
+            internal bool SnapshotChild(Microsoft.Win32.SafeHandles.SafeWaitHandle h, int id, int parent, int session, string path, string sid, string revision, out bool native)
+            {
+                native = false;
+                Entry reference;
+                if (closed || sid != owner || id == parent || parent <= 0 ||
+                    !entries.TryGetValue(parent, out reference) || reference.Session != session ||
+                    !reference.DirectImage || reference.Revision != revision ||
+                    reference.Created > ProcessCreation(h.DangerousGetHandle()) ||
+                    !Current(reference.Handle, parent, session) || !Current(h, id, session) ||
+                    !SameImage(reference, path)) return false;
+                native = CheckDeviceImage(h, path);
+                if (!IsProcessRunning(reference.Handle, 0) || !IsProcessRunning(h, 0) || !SameImage(reference, path)) return false;
+                Observe("ImageEvidence pid={0} source=SignedChildSnapshot deviceVerified={1} job=True owner=True session=True revision=True", id, native);
+                return true;
+            }
+        }
+
+        public static SessionImages NewSessionImages(string owner, System.Func<Microsoft.Win32.SafeHandles.SafeWaitHandle, bool> member)
+        {
+            return new SessionImages(owner, member);
+        }
+
         private static bool ReadPathWithExitEvidence(Microsoft.Win32.SafeHandles.SafeWaitHandle handle,
-            System.Func<System.IntPtr, string> readPath, out string path)
+            out string path, out bool denied)
         {
             path = null;
+            denied = false;
             if (handle == null || !IsProcessRunning(handle, 0)) return false;
-            path = readPath(handle.DangerousGetHandle());
+            int first, second;
+            path = ProcessPath(handle.DangerousGetHandle(), out first);
             if (System.String.IsNullOrEmpty(path))
             {
                 if (!IsProcessRunning(handle, 100)) return false;
-                path = readPath(handle.DangerousGetHandle());
+                path = ProcessPath(handle.DangerousGetHandle(), out second);
+                if (System.String.IsNullOrEmpty(path))
+                {
+                    denied = first == 5 && second == 5;
+                    ImageReadFailure(handle, first, second);
+                }
             }
-            return IsProcessRunning(handle, 0);
+            bool running = IsProcessRunning(handle, 0);
+            Observe("ReadPathWithExitEvidence running={0} readable={1} denied={2}", running, !System.String.IsNullOrEmpty(path), denied);
+            return running;
         }
 
         public static bool TryReadMatchingProcessPath(int id, long creation, out string path)
         {
+            return TryReadMatchingProcessPath(id, creation, out path, 0, 0, null, null);
+        }
+
+        public static bool TryReadMatchingProcessPath(int id, long creation, out string path, int session,
+            int parent, string[] programs, SessionImages proof)
+        {
             using (var handle = OpenMatchingProcess(id, creation, QueryProcess | Synchronize))
-                return ReadPathWithExitEvidence(handle, ProcessPath, out path);
+            {
+                bool denied;
+                if (!ReadPathWithExitEvidence(handle, out path, out denied)) return false;
+                if (!denied || proof == null) return true;
+                try
+                {
+                    path = proof.PreviouslyVerified(handle, id, parent, session, programs);
+                    Observe("ImageRecovery pid={0} kind=Known proved={1}", id, !System.String.IsNullOrEmpty(path));
+                    return IsProcessRunning(handle, 0);
+                }
+                catch (System.Exception failure)
+                {
+                    ObserveFailure("KnownImage", failure);
+                    if (!IsProcessRunning(handle, 0)) return false;
+                    throw;
+                }
+            }
+        }
+
+        private static string ObserveFinalPath(string path, string input)
+        {
+            Observe("FinalPath input={0}", input);
+            string result = FinalPath(path);
+            Observe("FinalPath input={0} present={1}", input, !System.String.IsNullOrEmpty(result));
+            return result;
+        }
+
+        private static void ObserveSession(int pid, out int session)
+        {
+            Observe("ProcessIdToSessionId pid={0}", pid);
+            if (!ProcessIdToSessionId(pid, out session))
+            {
+                var error = new System.ComponentModel.Win32Exception();
+                NativeError("ProcessIdToSessionId returned=False", error.NativeErrorCode);
+                throw error;
+            }
+            Observe("ProcessIdToSessionId returned=True session={0}", session);
         }
 
         public static Microsoft.Win32.SafeHandles.SafeWaitHandle OpenVerifiedSessionProcess(int id, long creation, int expectedSession,
             string expectedPath, string expectedOwner)
         {
+            return OpenVerifiedSessionProcess(id, creation, expectedSession, expectedPath, expectedOwner, null, 0, false, null);
+        }
+
+        public static Microsoft.Win32.SafeHandles.SafeWaitHandle OpenVerifiedSessionProcess(int id, long creation, int expectedSession,
+            string expectedPath, string expectedOwner, SessionImages proof, int parent, bool snapshotChild, string signedRevision)
+        {
             // Pin the exact process from the snapshot during all checks. A recycled PID
             // or a signaled handle cannot establish a new member of the session.
+            Observe("OpenVerifiedSessionProcess pid={0} created={1} expectedSession={2}", id, creation, expectedSession);
             using (var handle = OpenMatchingProcess(id, creation, QueryProcess | Synchronize))
             {
                 try
                 {
                     string path;
-                    if (!ReadPathWithExitEvidence(handle, ProcessPath, out path)) return null;
-                    if (System.String.IsNullOrEmpty(path) || System.String.IsNullOrEmpty(expectedPath) ||
-                        !System.String.Equals(FinalPath(path), FinalPath(expectedPath), System.StringComparison.OrdinalIgnoreCase))
+                    bool denied;
+                    if (!ReadPathWithExitEvidence(handle, out path, out denied))
+                    {
+                        Observe("OpenVerifiedSessionProcess pid={0} returned=null", id);
+                        return null;
+                    }
+                    bool directImage = !denied;
+                    if (denied && proof != null && snapshotChild)
+                    {
+                        bool confirmed = proof.SnapshotChild(handle, id, parent, expectedSession, expectedPath, expectedOwner, signedRevision, out directImage);
+                        Observe("ImageRecovery pid={0} kind=Child proved={1}", id, confirmed);
+                        if (confirmed) path = expectedPath;
+                    }
+                    bool different = System.String.IsNullOrEmpty(path) || System.String.IsNullOrEmpty(expectedPath) ||
+                        !System.String.Equals(ObserveFinalPath(path, "observed"), ObserveFinalPath(expectedPath, "expected"),
+                            System.StringComparison.OrdinalIgnoreCase);
+                    Observe("FinalPath equal={0}", !different);
+                    if (different)
                         throw new System.InvalidOperationException("Windows could not verify the image of the running Claude process.");
                     int session, callerSession;
-                    if (!ProcessIdToSessionId(id, out session) || !ProcessIdToSessionId(GetCurrentProcessId(), out callerSession))
-                        throw new System.ComponentModel.Win32Exception();
-                    if (session == 0 || session != expectedSession || session != callerSession)
+                    ObserveSession(id, out session);
+                    Observe("GetCurrentProcessId");
+                    int caller = GetCurrentProcessId();
+                    Observe("GetCurrentProcessId returned={0}", caller);
+                    ObserveSession(caller, out callerSession);
+                    bool wrongSession = session == 0 || session != expectedSession || session != callerSession;
+                    Observe("SessionId observed={0} expected={1} caller={2} match={3}", session, expectedSession, callerSession, !wrongSession);
+                    if (wrongSession)
                         throw new System.InvalidOperationException("Windows did not verify Claude in the current interactive session.");
-                    if (ProcessOwner(handle.DangerousGetHandle()) != expectedOwner)
+                    Observe("ProcessOwner");
+                    bool wrongOwner = ProcessOwner(handle.DangerousGetHandle()) != expectedOwner;
+                    Observe("ProcessOwner equal={0}", !wrongOwner);
+                    if (wrongOwner)
                         throw new System.InvalidOperationException("The running Claude process belongs to another Windows user.");
+                    Observe("OpenMatchingProcess pid={0} created={1} access=0x{2:X8}", id, creation, QueryProcess | Terminate | Synchronize);
                     var stop = OpenMatchingProcess(id, creation);
                     try
                     {
                         if (stop == null && IsProcessRunning(handle, 0))
                             throw new System.InvalidOperationException("Windows could not open the verified Claude process for shutdown.");
-                        if (stop == null || !IsProcessRunning(stop, 0)) return null;
+                        if (stop == null || !IsProcessRunning(stop, 0))
+                        {
+                            Observe("OpenVerifiedSessionProcess pid={0} returned=null", id);
+                            return null;
+                        }
+                        Observe("OpenVerifiedSessionProcess pid={0} returned=handle", id);
+                        if (proof != null)
+                        {
+                            if (!CompareObjectHandles(handle, stop))
+                                throw new System.InvalidOperationException("The stop handle belongs to a different process.");
+                            proof.Remember(handle, id, parent, expectedSession, expectedPath, expectedOwner, signedRevision, directImage);
+                        }
                         var verified = stop;
                         stop = null;
                         return verified;
                     }
                     finally { if (stop != null) stop.Dispose(); }
                 }
-                catch
+                catch (System.Exception failure)
                 {
-                    if (!IsProcessRunning(handle, 0)) return null;
+                    bool running = IsProcessRunning(handle, 0);
+                    ObserveFailure("OpenVerifiedSessionProcess", failure);
+                    if (!running)
+                    {
+                        Observe("OpenVerifiedSessionProcess pid={0} returned=null", id);
+                        return null;
+                    }
                     throw;
                 }
             }
@@ -317,16 +769,28 @@ function Initialize-GuardApplicationInterop {
             if (!TerminateProcess(handle, 1))
             {
                 int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                NativeError("TerminateProcess exitCode=1 returned=False", error);
                 // Windows can deny termination during teardown. Wait on the same process object.
                 if (IsProcessRunning(handle, error == 5 ? confirmationWaitMs : 0))
                     throw new System.ComponentModel.Win32Exception(error);
                 return;
             }
+            Observe("TerminateProcess exitCode=1 returned=True");
             if (IsProcessRunning(handle, confirmationWaitMs))
                 throw new System.InvalidOperationException("Windows did not confirm that a guarded process stopped.");
         }
 '@
-    Add-Type -Namespace ClaudeGuardNative -Name ApplicationInterop -MemberDefinition $members -ErrorAction Stop
+        Add-Type -Namespace ClaudeGuardNative -Name ApplicationInterop -MemberDefinition $members -ErrorAction Stop
+    }
+    if ($script:GuardObserverConfigured) { return }
+    try {
+        if ('ClaudeGuardNative.GuardRunLog' -as [type]) {
+            [ClaudeGuardNative.ApplicationInterop]::ObserveWith([ClaudeGuardNative.GuardRunLog]::ProcessObserver)
+        }
+        $script:GuardObserverConfigured = $true
+    } catch {
+        # Diagnostics are optional. All identity checks keep their original behavior.
+    }
 }
 
 function Test-GuardPathWithin([string]$Path, [string]$Root) {
@@ -342,6 +806,8 @@ function Get-GuardSignaturePublisher($Signature) {
 }
 
 function Test-GuardAnthropicSignature([string]$Path, [string]$ExpectedPublisher) {
+    $recordSignature = $null -ne ('ClaudeGuardNative.GuardRunLog' -as [type])
+    if ($recordSignature) { [ClaudeGuardNative.GuardRunLog]::Write('Test-GuardAnthropicSignature', "requested=True publisherSpecified=$([bool]$ExpectedPublisher)") }
     if ($Path -notmatch '^[A-Za-z]:\\' -or [IO.Path]::GetExtension($Path) -ine '.exe') { return $false }
     Initialize-GuardApplicationInterop
     if (-not $script:GuardSignatureCache) { $script:GuardSignatureCache = @{} }
@@ -349,16 +815,23 @@ function Test-GuardAnthropicSignature([string]$Path, [string]$ExpectedPublisher)
         $revision = [ClaudeGuardNative.ApplicationInterop]::FileRevision($Path)
         $cached = $script:GuardSignatureCache[$Path]
         if ($revision -and $cached -and $cached.Revision -ceq $revision) {
+            if ($recordSignature) { [ClaudeGuardNative.GuardRunLog]::Write('SignatureCache', "hit=True valid=$([bool]$cached.Valid) publisherMatches=$(!$ExpectedPublisher -or $cached.Publisher -ceq $ExpectedPublisher)") }
             return $cached.Valid -and (!$ExpectedPublisher -or $cached.Publisher -ceq $ExpectedPublisher)
         }
+        if ($recordSignature) { [ClaudeGuardNative.GuardRunLog]::Write('Get-AuthenticodeSignature', 'begin') }
         $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
         $publisher = Get-GuardSignaturePublisher $signature
+        if ($recordSignature) { [ClaudeGuardNative.GuardRunLog]::Write('Get-AuthenticodeSignature', "status=$($signature.Status) knownPublisher=$([bool]$publisher) publisherMatches=$(!$ExpectedPublisher -or $publisher -ceq $ExpectedPublisher)") }
         if ($revision) {
-            if ($revision -cne [ClaudeGuardNative.ApplicationInterop]::FileRevision($Path)) { return $false }
+            if ($revision -cne [ClaudeGuardNative.ApplicationInterop]::FileRevision($Path)) {
+                if ($recordSignature) { [ClaudeGuardNative.GuardRunLog]::Write('FileRevision', 'unchanged=False') }
+                return $false
+            }
             $script:GuardSignatureCache[$Path] = @{ Revision = $revision; Valid = [bool]$publisher; Publisher = $publisher }
         }
         return $publisher -and (!$ExpectedPublisher -or $publisher -ceq $ExpectedPublisher)
     } catch {
+        if ($recordSignature) { [ClaudeGuardNative.GuardRunLog]::ScriptError('Test-GuardAnthropicSignature', $_) }
         return $false
     }
 }
@@ -537,30 +1010,42 @@ function Get-GuardDesktopCodeExecutables([string]$LocalAppData, [string]$Package
     $programs
 }
 
+function Close-GuardInventoryRows($Rows) {
+    foreach ($row in $Rows) {
+        if ($row -is [Microsoft.Management.Infrastructure.CimInstance]) { ([IDisposable]$row).Dispose() }
+    }
+}
+
 function Get-GuardRegisteredCoworkServices {
     $filter = "Name='CoworkVMServiceStore' OR Name='CoworkVMService'"
-    foreach ($service in Get-CimInstance Win32_Service -Filter $filter -ErrorAction Stop) {
-        if ($service.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM')) { continue }
-        if ($service.PathName -notmatch '^\s*(?:"([^"]+)"|(.+?\.exe))(?=\s|$)') { continue }
-        $path = [Environment]::ExpandEnvironmentVariables($Matches[1] + $Matches[2])
-        if ([IO.Path]::GetFileName($path) -ine 'cowork-svc.exe' -or -not (Test-GuardAnthropicSignature $path)) { continue }
-        [pscustomobject]@{
-            Name = [string]$service.Name
-            Id = [int]$service.ProcessId
-            Running = $service.State -eq 'Running'
-            Path = $path
-            ResolvedPath = [ClaudeGuardNative.ApplicationInterop]::FinalPath($path)
+    $services = $null
+    try {
+        $null = Get-CimInstance Win32_Service -Filter $filter -ErrorAction Stop -OutVariable services
+        foreach ($service in $services) {
+            if ($service.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM')) { continue }
+            if ($service.PathName -notmatch '^\s*(?:"([^"]+)"|(.+?\.exe))(?=\s|$)') { continue }
+            $path = [Environment]::ExpandEnvironmentVariables($Matches[1] + $Matches[2])
+            if ([IO.Path]::GetFileName($path) -ine 'cowork-svc.exe' -or -not (Test-GuardAnthropicSignature $path)) { continue }
+            [pscustomobject]@{
+                Name = [string]$service.Name
+                Id = [int]$service.ProcessId
+                Running = $service.State -eq 'Running'
+                Path = $path
+                ResolvedPath = [ClaudeGuardNative.ApplicationInterop]::FinalPath($path)
+            }
         }
-    }
+    } finally { Close-GuardInventoryRows $services }
 }
 
 function Get-GuardInventory {
     Initialize-GuardApplicationInterop
     $checks = @{ Pending=@{}; Pool=$null; Unavailable=$false }
+    $clock = if (('ClaudeGuardNative.GuardRunLog' -as [type]) -and [ClaudeGuardNative.GuardRunLog]::Recording) { [Diagnostics.Stopwatch]::StartNew() }
     try { Get-GuardInventoryWithSignatures $checks }
     finally {
         foreach ($check in $checks.Pending.Values) { try { $check.Shell.Dispose() } catch { } }
         if ($checks.Pool) { try { $checks.Pool.Dispose() } catch { } }
+        if ($clock) { [ClaudeGuardNative.GuardRunLog]::Write('Inventory.Full', "ms=$($clock.ElapsedMilliseconds)") }
     }
 }
 
@@ -708,7 +1193,9 @@ function Get-GuardInventoryWithSignatures($Checks) {
 }
 
 function Get-GuardProcessTable {
-    Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,SessionId,CreationDate,ExecutablePath -ErrorAction Stop
+    $rows = $null
+    try { Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,SessionId,CreationDate,ExecutablePath -ErrorAction Stop -OutVariable rows }
+    catch { Close-GuardInventoryRows $rows; throw }
 }
 
 function Find-GuardStartingCoworkService([int]$ProcessId) {
@@ -724,67 +1211,89 @@ function Find-GuardStartingCoworkService([int]$ProcessId) {
     } while ($clock.ElapsedMilliseconds -lt 1500)
 }
 
-function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers) {
+function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers, $SessionProof) {
     Initialize-GuardApplicationInterop
+    if ($SessionProof) { $SessionProof.Reap() }
     $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($path in $Inventory.Programs) {
         $null = $paths.Add($path)
         $null = $names.Add([IO.Path]::GetFileName($path))
     }
-    foreach ($process in Get-GuardProcessTable) {
-        $path = [string]$process.ExecutablePath
-        if (!$path -and $process.CreationDate -and $names.Contains($process.Name)) {
-            $created = ([datetime]$process.CreationDate).ToFileTimeUtc()
-            try {
-                if (![ClaudeGuardNative.ApplicationInterop]::TryReadMatchingProcessPath([int]$process.ProcessId, $created, [ref]$path)) { continue }
-            } catch [System.Management.Automation.MethodInvocationException] {
-                # A registered session-zero service may only be inspectable through its deployment record.
-                if ($process.Name -ieq 'claude.exe' -or
-                    ($process.Name -ieq 'cowork-svc.exe' -and $process.SessionId -ne 0)) { throw }
-            }
+    $installPrefixes = @(foreach ($root in $Inventory.InstallationRoots) { ([string]$root).TrimEnd('\') + '\' })
+    $codePrefixes = @(if ($DetectNewWorkers) { foreach ($root in $Inventory.DesktopCodeRoots) { $root.TrimEnd('\') + '\' } })
+    $clock = if (('ClaudeGuardNative.GuardRunLog' -as [type]) -and [ClaudeGuardNative.GuardRunLog]::Recording) { [Diagnostics.Stopwatch]::StartNew() }
+    $processRows = @()
+    try { $processRows = @(Get-GuardProcessTable) }
+    finally {
+        if ($clock) {
+            [ClaudeGuardNative.GuardRunLog]::Write('Inventory.ProcessQuery', "ms=$($clock.ElapsedMilliseconds) rows=$($processRows.Count)")
+            $clock.Restart()
         }
-        $knownService = $false
-        if ($process.SessionId -eq 0 -and $process.Name -ieq 'cowork-svc.exe') {
-            $registered = @($Inventory.Services | Where-Object { $_.Running -and $_.Id -eq $process.ProcessId })
-            if (!$path -and !$registered.Count -and $names.Contains($process.Name)) {
-                $registered = @(Find-GuardStartingCoworkService ([int]$process.ProcessId))
+    }
+    try {
+        foreach ($process in $processRows) {
+            $path = [string]$process.ExecutablePath
+            $fromTable = [bool]$path
+            if (!$path -and $process.CreationDate -and $names.Contains($process.Name)) {
+                $created = ([datetime]$process.CreationDate).ToFileTimeUtc()
+                try {
+                    if ($SessionProof -and $process.Name -ieq 'claude.exe') {
+                        if (![ClaudeGuardNative.ApplicationInterop]::TryReadMatchingProcessPath(
+                            [int]$process.ProcessId, $created, [ref]$path, [int]$process.SessionId,
+                            [int]$process.ParentProcessId, [string[]]$Inventory.Programs, $SessionProof)) { continue }
+                    } elseif (![ClaudeGuardNative.ApplicationInterop]::TryReadMatchingProcessPath([int]$process.ProcessId, $created, [ref]$path)) { continue }
+                } catch [System.Management.Automation.MethodInvocationException] {
+                    # A registered session-zero service may only be inspectable through its deployment record.
+                    if ($process.Name -ieq 'claude.exe' -or
+                        ($process.Name -ieq 'cowork-svc.exe' -and $process.SessionId -ne 0)) { throw }
+                }
             }
-            if ($registered.Count -eq 1 -and (!$path -or $path -iin @($registered[0].Path,$registered[0].ResolvedPath))) {
-                $path = $registered[0].Path
-                $knownService = $true
+            $knownService = $false
+            if ($process.SessionId -eq 0 -and $process.Name -ieq 'cowork-svc.exe') {
+                $registered = @($Inventory.Services | Where-Object { $_.Running -and $_.Id -eq $process.ProcessId })
+                if (!$path -and !$registered.Count -and $names.Contains($process.Name)) {
+                    $registered = @(Find-GuardStartingCoworkService ([int]$process.ProcessId))
+                }
+                if ($registered.Count -eq 1 -and (!$path -or $path -iin @($registered[0].Path,$registered[0].ResolvedPath))) {
+                    $path = $registered[0].Path
+                    $knownService = $true
+                }
             }
-        }
-        $protected = $knownService -or $paths.Contains($path)
-        if ($path -and !$protected) {
-            foreach ($root in $Inventory.InstallationRoots) {
-                if (Test-GuardPathWithin $path $root) { $protected = $true; break }
+            $protected = $knownService -or $paths.Contains($path)
+            if ($path -and !$protected) {
+                foreach ($prefix in $installPrefixes) {
+                    if ($path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $protected = $true; break }
+                }
             }
-        }
-        if ($path -and -not $protected -and $DetectNewWorkers -and $process.Name -ieq 'claude.exe') {
-            foreach ($root in $Inventory.DesktopCodeRoots) {
-                $prefix = $root.TrimEnd('\') + '\'
-                if ($path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
-                    $path.Substring($prefix.Length) -match '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\\[0-9a-f]{12,64}\\claude\.exe$') {
-                    # A discovery hint triggers a fresh inventory and firewall check before the process can be trusted.
-                    $protected = $true
-                    break
+            if ($path -and -not $protected -and $DetectNewWorkers -and $process.Name -ieq 'claude.exe') {
+                foreach ($prefix in $codePrefixes) {
+                    if ($path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
+                        $path.Substring($prefix.Length) -match '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\\[0-9a-f]{12,64}\\claude\.exe$') {
+                        # A discovery hint triggers a fresh inventory and firewall check before the process can be trusted.
+                        $protected = $true
+                        break
+                    }
+                }
+            }
+            if (!$path -and $process.Name -iin @('claude.exe','cowork-svc.exe') -and $names.Contains($process.Name)) {
+                throw 'Windows could not verify the path of a running Claude process.'
+            }
+            if ($protected) {
+                [pscustomobject]@{
+                    Id = [int]$process.ProcessId
+                    ParentId = [int]$process.ParentProcessId
+                    Created = if ($process.CreationDate) { ([datetime]$process.CreationDate).ToFileTimeUtc() } else { 0L }
+                    ProcessName = [IO.Path]::GetFileNameWithoutExtension($process.Name)
+                    SessionId = [int]$process.SessionId
+                    Path = $path
+                    FromProcessTable = $fromTable
                 }
             }
         }
-        if (!$path -and $process.Name -iin @('claude.exe','cowork-svc.exe') -and $names.Contains($process.Name)) {
-            throw 'Windows could not verify the path of a running Claude process.'
-        }
-        if ($protected) {
-            [pscustomobject]@{
-                Id = [int]$process.ProcessId
-                ParentId = [int]$process.ParentProcessId
-                Created = if ($process.CreationDate) { ([datetime]$process.CreationDate).ToFileTimeUtc() } else { 0L }
-                ProcessName = [IO.Path]::GetFileNameWithoutExtension($process.Name)
-                SessionId = [int]$process.SessionId
-                Path = $path
-            }
-        }
+    } finally {
+        Close-GuardInventoryRows $processRows
+        if ($clock) { [ClaudeGuardNative.GuardRunLog]::Write('Inventory.ProcessMatch', "ms=$($clock.ElapsedMilliseconds)") }
     }
 }
 
@@ -843,21 +1352,24 @@ function Stop-GuardRunningProcesses($Inventory, [Diagnostics.Process]$StartedPro
         [ClaudeGuardNative.ApplicationInterop]::StopProcess($root)
         do {
             $found = 0
-            $rows = Get-GuardProcessTable | Where-Object {
-                $_.SessionId -eq $Identity.SessionId -and $_.CreationDate
-            } | Sort-Object CreationDate
-            foreach ($row in $rows) {
-                $id = [int]$row.ProcessId
-                $parent = [int]$row.ParentProcessId
-                $created = ([datetime]$row.CreationDate).ToFileTimeUtc()
-                if ($verified.ContainsKey($id) -or !$verified.ContainsKey($parent) -or $created + 9 -lt $verified[$parent]) { continue }
-                $handle = [ClaudeGuardNative.ApplicationInterop]::OpenMatchingProcess($id, $created)
-                if (!$handle) { continue }
-                $handles.Add($handle)
-                $verified.Add($id, $created)
-                [ClaudeGuardNative.ApplicationInterop]::StopProcess($handle)
-                $found++
-            }
+            $processRows = @(Get-GuardProcessTable)
+            try {
+                $rows = $processRows | Where-Object {
+                    $_.SessionId -eq $Identity.SessionId -and $_.CreationDate
+                } | Sort-Object CreationDate
+                foreach ($row in $rows) {
+                    $id = [int]$row.ProcessId
+                    $parent = [int]$row.ParentProcessId
+                    $created = ([datetime]$row.CreationDate).ToFileTimeUtc()
+                    if ($verified.ContainsKey($id) -or !$verified.ContainsKey($parent) -or $created + 9 -lt $verified[$parent]) { continue }
+                    $handle = [ClaudeGuardNative.ApplicationInterop]::OpenMatchingProcess($id, $created)
+                    if (!$handle) { continue }
+                    $handles.Add($handle)
+                    $verified.Add($id, $created)
+                    [ClaudeGuardNative.ApplicationInterop]::StopProcess($handle)
+                    $found++
+                }
+            } finally { Close-GuardInventoryRows $processRows }
             if ($found -eq 0) { return }
         } while ($watch.Elapsed.TotalSeconds -lt $script:GuardShutdownConfirmSeconds)
         throw 'Windows did not confirm that all guarded descendants stopped.'

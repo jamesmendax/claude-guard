@@ -136,6 +136,17 @@ namespace ClaudeGuardNative
             }
         }
 
+        // The caller has already pinned the process object. Test membership on
+        // that handle without exposing our job or reopening a numeric PID.
+        private bool OwnsHandle(SafeWaitHandle process)
+        {
+            if (process == null || process.IsClosed || process.IsInvalid) return false;
+            bool inside;
+            if (!IsProcessInJob(process, job, out inside)) throw LastError("check pinned process membership");
+            return inside;
+        }
+        public Func<SafeWaitHandle, bool> MembershipProbe { get { return OwnsHandle; } }
+
         // Never use a PID alone. WMI times are truncated to microseconds.
         public bool ContainsObserved(int id, long observedCreation) {
             if(id<=0 || observedCreation<=0)throw new ArgumentException("Missing process identity.");

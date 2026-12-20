@@ -37,17 +37,17 @@ namespace ClaudeGuardNative
         private readonly CheckBox fallback = new CheckBox();
         private readonly Label detail = new Label();
         private readonly Label status = new Label();
-        private readonly Button apply = new Button();
-        private readonly Button restore = new Button();
-        private readonly Button refresh = new Button();
-        private readonly Button networkSettings = new Button();
+        private readonly Button apply = new OrbitForms.ActionButton();
+        private readonly Button restore = new OrbitForms.ActionButton();
+        private readonly Button refresh = new OrbitForms.ActionButton();
+        private readonly Button networkSettings = new OrbitForms.ActionButton();
         private string backupAddress;
         private bool busy;
 
         internal DnsSettingsWindow()
         {
             Text = UiStrings.T(Title, "加密 DNS");
-            SwissDialog.Style(this, 426);
+            OrbitForms.Style(this, 426);
             StartPosition = FormStartPosition.CenterParent;
             MinimumSize = SizeFromClientSize(new Size(552, 395));
             MaximizeBox = false;
@@ -65,9 +65,13 @@ namespace ClaudeGuardNative
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.Controls.Add(SwissDialog.Section(Text, this), 0, 0);
+            layout.Controls.Add(OrbitForms.Section(Text, this), 0, 0);
 
-            var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
+            var scroll = new Panel
+            {
+                Dock = DockStyle.Fill, AutoScroll = true, Margin = new Padding(3, 0, 3, 6),
+                Padding = new Padding(12), BackColor = SystemInformation.HighContrast ? SystemColors.Window : OrbitForms.Paper
+            };
             var content = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
@@ -79,23 +83,23 @@ namespace ClaudeGuardNative
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             scroll.Controls.Add(content);
             layout.Controls.Add(scroll, 0, 1);
-            layout.Controls.Add(SwissDialog.FooterRule(), 0, 2);
+            layout.Controls.Add(OrbitForms.FooterRule(), 0, 2);
 
             var intro = new Label
             {
-                ForeColor = SwissDialog.Muted,
+                ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : OrbitForms.Muted,
                 Margin = new Padding(3, 0, 3, 15),
                 Text = UiStrings.T("Use DNS-over-HTTPS for a resolver already assigned to a Windows network adapter. " +
                     "The change applies wherever Windows uses that resolver.",
                     "为 Windows 网卡已分配的解析器启用 DNS-over-HTTPS。所有使用该解析器的 Windows 连接都会受到影响。")
             };
-            SwissDialog.WrapText(intro, scroll);
+            OrbitForms.WrapText(intro, scroll);
             content.Controls.Add(intro, 0, 0);
             content.Controls.Add(new Label { Text = UiStrings.T("Windows &resolver", "Windows 解析器(&R)"), AutoSize = true }, 0, 1);
 
             resolvers.Dock = DockStyle.Fill;
             resolvers.DropDownStyle = ComboBoxStyle.DropDownList;
-            SwissDialog.StyleChoice(resolvers);
+            OrbitForms.StyleChoice(resolvers);
             resolvers.AccessibleName = UiStrings.T("Windows resolver", "Windows 解析器");
             resolvers.SelectedIndexChanged += delegate
             {
@@ -107,17 +111,19 @@ namespace ClaudeGuardNative
             };
             content.Controls.Add(resolvers, 0, 2);
             detail.AccessibleName = UiStrings.T("Resolver encryption details", "解析器加密详情");
-            detail.ForeColor = SwissDialog.Muted;
+            detail.ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : OrbitForms.Muted;
             detail.Margin = new Padding(3, 6, 3, 8);
             detail.MinimumSize = new Size(0, 40);
-            SwissDialog.WrapText(detail, scroll);
+            OrbitForms.WrapText(detail, scroll);
             content.Controls.Add(detail, 0, 3);
             fallback.Text = UiStrings.T("Allow &unencrypted DNS if HTTPS fails", "HTTPS 失败时允许使用未加密的 DNS(&U)");
             fallback.AutoSize = true;
+            fallback.Margin = new Padding(3, 4, 3, 4);
             content.Controls.Add(fallback, 0, 4);
             status.AccessibleName = UiStrings.T("DNS settings status", "DNS 设置状态");
+            status.ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : OrbitForms.Ink;
             status.Margin = new Padding(3, 10, 3, 6);
-            SwissDialog.WrapText(status, scroll);
+            OrbitForms.WrapText(status, scroll);
             content.Controls.Add(status, 0, 5);
 
             var buttons = new FlowLayoutPanel
@@ -128,7 +134,7 @@ namespace ClaudeGuardNative
             ConfigureButton(restore, UiStrings.T("R&estore", "还原(&E)"), delegate { Restore(); });
             ConfigureButton(refresh, UiStrings.T("Re&fresh", "刷新(&F)"), delegate { RefreshSettings(null); });
             ConfigureButton(networkSettings, UiStrings.T("Open Windows &network settings", "打开 Windows 网络设置(&N)"), delegate { OpenNetworkSettings(); });
-            SwissDialog.StyleButton(apply, true);
+            OrbitForms.StyleButton(apply, true);
             buttons.Controls.AddRange(new Control[] { apply, restore, refresh, networkSettings });
             layout.Controls.Add(buttons, 0, 3);
             Controls.Add(layout);
@@ -141,8 +147,6 @@ namespace ClaudeGuardNative
         private static void ConfigureButton(Button button, string text, EventHandler onClick)
         {
             button.Text = text;
-            button.AutoSize = true;
-            SwissDialog.StyleButton(button, false);
             button.Click += onClick;
         }
 
@@ -253,7 +257,7 @@ namespace ClaudeGuardNative
                 (fallback.Checked
                     ? UiStrings.T("Windows can use unencrypted DNS if HTTPS fails.", "HTTPS 失败时，Windows 可以使用未加密的 DNS。")
                     : UiStrings.T("DNS queries to this resolver can fail if its HTTPS service is unavailable.", "如果此解析器的 HTTPS 服务不可用，发往它的 DNS 查询可能失败。"));
-            if (MessageBox.Show(this, message, Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question)
+            if (OrbitForms.Show(this, message, Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question)
                 != DialogResult.OK)
                 return;
             RequestAdmin("apply " + resolver.Address + (fallback.Checked ? " fallback" : " strict"));
@@ -263,7 +267,7 @@ namespace ClaudeGuardNative
         {
             string message = UiStrings.T("Restore the original encryption settings for " + backupAddress + "?",
                 "还原 " + backupAddress + " 的原始加密设置？");
-            if (MessageBox.Show(this, message, Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
+            if (OrbitForms.Show(this, message, Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
                 RequestAdmin("restore");
         }
 
@@ -397,13 +401,13 @@ namespace ClaudeGuardNative
                     finally { mutex.ReleaseMutex(); }
                     if (result.Count != 1)
                         throw new InvalidOperationException("Windows did not return a DNS verification result.");
-                    MessageBox.Show(result[0].ToString(), Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    OrbitForms.Show(result[0].ToString(), Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return 0;
                 }
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                OrbitForms.Show(error.Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
         }

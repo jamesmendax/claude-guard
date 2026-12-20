@@ -172,38 +172,40 @@ namespace ClaudeGuardNative
     }
 
 
+    // The host owns scrolling. Both label and value have finite, wrapping
+    // columns, including when Windows scales text independently of the window.
     internal sealed class ReadingCell : Border
     {
         private readonly TextBlock label = new TextBlock();
         private readonly TextBlock value = new TextBlock();
-
         private readonly TextBlock symbol = new TextBlock();
 
         internal ReadingCell(int index)
         {
+            AutomationProperties.SetAutomationId(this, "ProtectionReading" + index);
             var row = new Grid();
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(43, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(57, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
-            row.Children.Add(PageLayout.Number(index));
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(25) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(54, GridUnitType.Star) });
+            MinHeight = 45;
             BorderThickness = new Thickness(0, 1, 0, 0);
-            SetResourceReference(BorderBrushProperty, "BorderBrush");
-            MinHeight = 41;
-            Padding = new Thickness(0, 6, 0, 6);
-            label.FontSize = value.FontSize = 13.5;
+            BorderBrush = Brushes.AliceBlue;
+            Padding = new Thickness(0, 7, 0, 7);
+            label.FontSize = value.FontSize = 16;
+            label.Margin = new Thickness(0, 0, 6, 0);
+            label.SetResourceReference(TextBlock.ForegroundProperty, "Ink2Brush");
             value.FontWeight = FontWeights.SemiBold;
             value.TextWrapping = label.TextWrapping = TextWrapping.Wrap;
-            value.TextAlignment = symbol.TextAlignment = TextAlignment.Right;
+            value.TextAlignment = TextAlignment.Right;
             symbol.FontFamily = new FontFamily("Segoe UI Symbol, Segoe UI");
-            symbol.FontSize = 16;
+            symbol.FontWeight = FontWeights.SemiBold;
+            symbol.FontSize = 18;
             value.VerticalAlignment = label.VerticalAlignment = symbol.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(label, 1);
             Grid.SetColumn(value, 2);
-            Grid.SetColumn(symbol, 3);
+            row.Children.Add(symbol);
             row.Children.Add(label);
             row.Children.Add(value);
-            row.Children.Add(symbol);
             Child = row;
         }
 
@@ -211,15 +213,14 @@ namespace ClaudeGuardNative
         {
             label.Text = reading.Label;
             value.Text = reading.Value;
-            AutomationProperties.SetName(value, reading.Label + ": " + reading.Value);
+            AutomationProperties.SetName(value, reading.Label + " - " + reading.Value);
             string tone = reading.Tone.ToString();
-            symbol.Text = reading.Tone == NodeTone.Danger ? "×" :
-                reading.Tone == NodeTone.Warn ? "!" : reading.Tone == NodeTone.Ok ? "✓" : "–";
+            symbol.Text = reading.Tone == NodeTone.Danger ? "\u00d7" :
+                reading.Tone == NodeTone.Warn ? "!" : reading.Tone == NodeTone.Ok ? "\u2713" : "\u2013";
             symbol.SetResourceReference(TextBlock.ForegroundProperty, tone + "Brush");
             value.SetResourceReference(TextBlock.ForegroundProperty, tone + "Brush");
         }
     }
-
 
     internal sealed class OverviewPage : Grid
     {
@@ -241,6 +242,7 @@ namespace ClaudeGuardNative
         private readonly TextBox tripLogText = new TextBox
         {
             IsReadOnly = true, IsUndoEnabled = false, TextWrapping = TextWrapping.Wrap,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto, AcceptsReturn = true,
             FontSize = 14, Padding = new Thickness(10, 8, 10, 8), MaxHeight = 260, MinHeight = 60
         };
@@ -327,44 +329,120 @@ namespace ClaudeGuardNative
             }
         }
 
-        private readonly StackPanel body;
+        private readonly StackPanel body = new StackPanel();
         private readonly WrapPanel preferences = new WrapPanel();
         private readonly WrapPanel leadActions = new WrapPanel();
         private readonly TextBlock badge = new TextBlock();
         private readonly TextBlock ledgerTitle = new TextBlock();
-        private readonly Grid spread = new Grid();
+        private readonly TextBlock clockText = new TextBlock();
+        private readonly TextBlock presenceText = new TextBlock();
+        private readonly StackPanel reportBody = new StackPanel();
+        private readonly Grid readingsGrid = new Grid();
+        private readonly Grid metricsGrid = new Grid();
+        private readonly StackPanel more = new StackPanel();
+        private readonly TextBlock notes = new TextBlock();
+        private readonly TextBlock diagnosticTitle = new TextBlock();
+        private bool freshMonitor;
+
+        private static Border Card(UIElement child, int inset)
+        {
+            return new Border
+            {
+                Background = Brushes.White, BorderBrush = BrushFrom("#DEEAF9"),
+                CornerRadius = new CornerRadius(24), BorderThickness = new Thickness(1),
+                Padding = new Thickness(22, inset, 22, inset), Margin = new Thickness(0, 0, 0, 14),
+                Child = child
+            };
+        }
+
+        private static void TextStyle(TextBlock block, double size, bool bold, string color)
+        {
+            block.FontSize = size;
+            block.TextWrapping = TextWrapping.Wrap;
+            block.Foreground = BrushFrom(color);
+            block.FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal;
+        }
+
+        private static void ActionStyle(Button button, string style, string id)
+        {
+            button.SetResourceReference(StyleProperty, style);
+            button.MinHeight = 42;
+            button.FontSize = 16;
+            button.Padding = new Thickness(15, 6, 15, 6);
+            button.Margin = new Thickness(0, 2, 10, 2);
+            var text = new FrameworkElementFactory(typeof(TextBlock));
+            text.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding());
+            text.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+            text.SetValue(TextBlock.TextAlignmentProperty, TextAlignment.Center);
+            button.ContentTemplate = new DataTemplate { VisualTree = text };
+            AutomationProperties.SetAutomationId(button, "Protection" + id);
+        }
+
+        private static void ArrangeCells(Grid table, int columns)
+        {
+            if (table.ColumnDefinitions.Count == columns) return;
+            table.ColumnDefinitions.Clear();
+            table.RowDefinitions.Clear();
+            for (int i = 0; i < columns; i++)
+                table.ColumnDefinitions.Add(new ColumnDefinition());
+            for (int i = 0; i < table.Children.Count; i++)
+            {
+                if (i % columns == 0) table.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                var cell = (FrameworkElement)table.Children[i];
+                Grid.SetColumn(cell, i % columns);
+                Grid.SetRow(cell, i / columns);
+                double space = table.Children.Count == 6 ? 11 : 7;
+                cell.Margin = new Thickness(i % columns == 0 ? 0 : space, 0,
+                    i % columns == columns - 1 ? 0 : space, 0);
+            }
+        }
+
+        private void Reflow(double width)
+        {
+            ArrangeCells(readingsGrid, width >= 640 ? 2 : 1);
+            ArrangeCells(metricsGrid, width >= 700 ? 5 : width >= 534 ? 3 : width >= 350 ? 2 : 1);
+            double cap = Math.Max(80, width - 60);
+            foreach (var button in new[] { checkBtn, tripLogButton, alertButton, configureBtn,
+                refreshTripLog, closeTripLog, copyTripLog, detailsButton, openDesktopBtn, openCliBtn, stopClaudeBtn })
+                button.MaxWidth = cap;
+            statusChipText.MaxWidth = Math.Max(80, cap - 156);
+            tripLogTitle.MaxWidth = cap;
+            lastCheckedText.MaxWidth = exitProbeSummary.MaxWidth = cap;
+        }
 
         internal void AttachRefreshStatus(TextBlock label, TextBlock value)
         {
-            label.SetResourceReference(TextBlock.ForegroundProperty, "Ink3Brush");
-            label.Margin = new Thickness(24, 3, 5, 3);
-            value.Margin = new Thickness(0, 3, 0, 3);
-            label.FontSize = value.FontSize = 12;
-            value.FontWeight = FontWeights.SemiBold;
-            value.TextWrapping = TextWrapping.Wrap;
-            var refresh = new StackPanel { Orientation = Orientation.Horizontal };
+            TextStyle(label, 15, false, "#415D7C");
+            TextStyle(value, 15, true, "#102544");
+            label.Margin = new Thickness(0, 0, 6, 0);
+            var refresh = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
             refresh.Children.Add(label);
             refresh.Children.Add(value);
-            preferences.Children.Add(refresh);
-            preferences.Children.Add(new TextBlock
+            refresh.Children.Add(new TextBlock
             {
-                Text = "v" + GuardEngine.DisplayVersion, FontFamily = new FontFamily("Consolas"),
-                Margin = new Thickness(20, 4, 0, 3), FontSize = 12, Foreground = BrushFrom("#5E6363")
+                Text = "Guard " + GuardEngine.DisplayVersion, FontSize = 15,
+                Foreground = BrushFrom("#415D7C"), Margin = new Thickness(14, 0, 0, 0)
             });
+            more.Children.Add(refresh);
         }
 
         internal OverviewPage()
         {
-            Margin = new Thickness(32, 24, 30, 18);
-            body = PageLayout.CreateBody(this);
-
-            BuildTripLog();
+            HorizontalAlignment = HorizontalAlignment.Stretch;
+            VerticalAlignment = VerticalAlignment.Top;
+            Children.Add(body);
             BuildHeader();
+            BuildTripLog();
             BuildReadings();
             BuildTelemetryCard();
+            BuildActionDock();
             BuildDetails();
             BuildSwitchRow();
-            BuildActionDock();
+            Reflow(720);
+            SizeChanged += delegate(object sender, SizeChangedEventArgs e)
+            {
+                if (e.WidthChanged) Reflow(e.NewSize.Width);
+            };
 
             Loaded += delegate
             {
@@ -400,7 +478,7 @@ namespace ClaudeGuardNative
         {
             if (!IsLoaded || !IsVisible || privacyOwner == null || !privacyOwner.IsActive || privacyReadingPending)
                 return;
-            if (!refresh && privacyReadUtc.HasValue && DateTime.UtcNow - privacyReadUtc.Value < TimeSpan.FromMinutes(1))
+            if (!refresh && privacyReadUtc.HasValue && DateTimeOffset.Now.UtcDateTime - privacyReadUtc.Value < TimeSpan.FromMinutes(1))
                 return;
 
             privacyReadingPending = true;
@@ -408,7 +486,7 @@ namespace ClaudeGuardNative
             ThreadPool.QueueUserWorkItem(delegate
             {
                 NetworkPrivacyCheck reading = NetworkPrivacyCheck.Read();
-                DateTime observedUtc = DateTime.UtcNow;
+                DateTime observedUtc = DateTimeOffset.Now.UtcDateTime;
                 if (dispatcher.HasShutdownStarted)
                     return;
                 dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
@@ -428,31 +506,30 @@ namespace ClaudeGuardNative
 
         private GuardResult CurrentDetailsResult()
         {
-            return currentActiveMode == null || OverviewSignals.IsMonitoring(currentResult, currentActiveMode)
+            return currentActiveMode == null || (freshMonitor && OverviewSignals.IsMonitoring(currentResult, currentActiveMode))
                 ? currentResult : null;
         }
 
         private void BuildTripLog()
         {
-            tripLogPanel.SetResourceReference(StyleProperty, "SubtleCardStyle");
-            tripLogPanel.Margin = new Thickness(0, 0, 0, 18);
-            tripLogPanel.Padding = new Thickness(14, 10, 14, 12);
+            tripLogPanel.BorderBrush = BrushFrom("#DEEAF9");
+            tripLogPanel.BorderThickness = new Thickness(1);
+            tripLogPanel.CornerRadius = new CornerRadius(24);
+            tripLogPanel.Background = Brushes.White;
+            tripLogPanel.Margin = new Thickness(0, 0, 0, 14);
+            tripLogPanel.Padding = new Thickness(22, 16, 22, 16);
             var content = new StackPanel();
-            var header = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
-            var buttons = new StackPanel { Orientation = Orientation.Horizontal };
-            DockPanel.SetDock(buttons, Dock.Right);
-            header.Children.Add(buttons);
-            foreach (Button button in new[] { refreshTripLog, copyTripLog, closeTripLog })
-            {
-                button.Margin = new Thickness(8, 0, 0, 0);
-                button.SetResourceReference(StyleProperty, "SecondaryButtonStyle");
-                buttons.Children.Add(button);
-            }
-            tripLogTitle.FontSize = 16;
-            tripLogTitle.FontWeight = FontWeights.SemiBold;
-            tripLogTitle.TextWrapping = TextWrapping.Wrap;
+            var header = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+            TextStyle(tripLogTitle, 19, true, "#102544");
             tripLogTitle.VerticalAlignment = VerticalAlignment.Center;
+            tripLogTitle.Margin = new Thickness(0, 0, 14, 0);
             header.Children.Add(tripLogTitle);
+            ActionStyle(refreshTripLog, "SecondaryButtonStyle", "RefreshLog");
+            ActionStyle(copyTripLog, "SecondaryButtonStyle", "CopyLog");
+            ActionStyle(closeTripLog, "SecondaryButtonStyle", "CloseLog");
+            header.Children.Add(refreshTripLog);
+            header.Children.Add(copyTripLog);
+            header.Children.Add(closeTripLog);
             content.Children.Add(header);
             tripLogText.SetResourceReference(TextBox.BorderBrushProperty, "BorderBrush");
             tripLogText.SetResourceReference(TextBox.ForegroundProperty, "InkBrush");
@@ -498,8 +575,11 @@ namespace ClaudeGuardNative
             // can start it. Ignore a delayed response after a trip, close or language change.
             tripLogPanel.Visibility = Visibility.Visible;
             SetLogMessage(UiStrings.T("Reading the local trip log…", "\u6b63\u5728\u8bfb\u53d6\u672c\u5730\u7194\u65ad\u8bb0\u5f55…"));
-            ((ScrollViewer)Children[0]).ScrollToTop();
-            if (IsLoaded) tripLogText.Focus();
+            if (IsLoaded)
+            {
+                tripLogText.Focus();
+                tripLogPanel.BringIntoView();
+            }
             refreshTripLog.IsEnabled = false;
             int request = logRequest;
             bool chinese = UiStrings.IsChinese;
@@ -519,7 +599,7 @@ namespace ClaudeGuardNative
                         SetLogMessage(UiStrings.T("Trip log unavailable. Try Refresh.", "\u6682\u65f6\u65e0\u6cd5\u8bfb\u53d6\u7194\u65ad\u8bb0\u5f55\uff0c\u8bf7\u70b9\u51fb“\u5237\u65b0”\u91cd\u8bd5\u3002"));
                         return;
                     }
-                    tripLogText.Text = text;
+                    tripLogText.Text = SafeSummary(text);
                     tripLogText.ScrollToHome();
                     refreshTripLog.IsEnabled = copyTripLog.IsEnabled = true;
                 }));
@@ -550,178 +630,165 @@ namespace ClaudeGuardNative
 
         private void BuildHeader()
         {
-            spread.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(50, GridUnitType.Star) });
-            spread.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(50, GridUnitType.Star) });
-            spread.Margin = new Thickness(0, 0, 0, 19);
-            var lead = new StackPanel { Margin = new Thickness(0, 4, 32, 0) };
-            var status = new DockPanel { Margin = new Thickness(0, 0, 0, 13) };
-            var glyph = new Grid { Width = 42, Height = 42, Margin = new Thickness(0, 0, 13, 0) };
-            glyph.Children.Add(statusChipLed);
-            badge.FontSize = 25;
+            var title = new Grid();
+            title.ColumnDefinitions.Add(new ColumnDefinition());
+            title.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var summary = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            var marker = new Grid { Width = 25, Height = 25, Margin = new Thickness(0, 0, 9, 0) };
+            marker.Children.Add(statusChipLed);
             badge.FontFamily = new FontFamily("Segoe UI Symbol, Segoe UI");
             badge.FontWeight = FontWeights.Bold;
+            badge.FontSize = 16;
             badge.Foreground = Brushes.White;
             badge.HorizontalAlignment = HorizontalAlignment.Center;
             badge.VerticalAlignment = VerticalAlignment.Center;
-            glyph.Children.Add(badge);
-            status.Children.Add(glyph);
-            DockPanel.SetDock(tripLogButton, Dock.Right);
-            tripLogButton.Margin = new Thickness(8, 0, 0, 0);
-            tripLogButton.VerticalAlignment = VerticalAlignment.Center;
-            tripLogButton.Click += delegate { OpenTripLog(); };
-            status.Children.Add(tripLogButton);
-            statusChipText.TextWrapping = TextWrapping.Wrap;
-            statusChipText.FontWeight = FontWeights.SemiBold;
-            statusChipText.FontSize = 16;
+            marker.Children.Add(badge);
+            summary.Children.Add(marker);
+            TextStyle(presenceText, 16, true, "#415D7C");
+            presenceText.Margin = new Thickness(0, 0, 16, 0);
+            presenceText.VerticalAlignment = VerticalAlignment.Center;
+            summary.Children.Add(presenceText);
+            TextStyle(statusChipText, 16, true, "#102544");
             statusChipText.VerticalAlignment = VerticalAlignment.Center;
-            status.Children.Add(statusChipText);
-            lead.Children.Add(status);
+            summary.Children.Add(statusChipText);
+            title.Children.Add(summary);
+            TextStyle(clockText, 15, false, "#415D7C");
+            clockText.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(clockText, 1);
+            title.Children.Add(clockText);
+            reportBody.Children.Add(title);
 
-            privacySummary.FontSize = 13;
-            privacySummary.FontWeight = FontWeights.SemiBold;
-            privacySummary.Margin = new Thickness(0, 0, 0, 8);
-            privacySummary.TextWrapping = TextWrapping.Wrap;
-            privacySummary.SetResourceReference(TextBlock.ForegroundProperty, "WarnBrush");
-            lead.Children.Add(privacySummary);
+            var intro = new Grid { Margin = new Thickness(0, 7, 0, 0) };
+            intro.ColumnDefinitions.Add(new ColumnDefinition());
+            intro.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            intro.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            intro.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            TextStyle(headline, 25, true, "#102544");
+            headline.FontWeight = FontWeights.Bold;
+            headline.VerticalAlignment = VerticalAlignment.Center;
+            headline.Margin = new Thickness(0, 0, 12, 0);
+            intro.Children.Add(headline);
+            var tools = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            ActionStyle(checkBtn, "SecondaryButtonStyle", "Check");
+            ActionStyle(tripLogButton, "SecondaryButtonStyle", "TripLog");
+            tripLogButton.Margin = new Thickness(0, 2, 0, 2);
+            tripLogButton.Click += delegate { OpenTripLog(); };
+            tools.Children.Add(checkBtn);
+            tools.Children.Add(tripLogButton);
+            intro.Children.Add(tools);
+            Action<bool> stackTools = delegate(bool stack)
+            {
+                Grid.SetColumnSpan(headline, stack ? 2 : 1);
+                Grid.SetRow(tools, stack ? 1 : 0);
+                Grid.SetColumn(tools, stack ? 0 : 1);
+                Grid.SetColumnSpan(tools, stack ? 2 : 1);
+            };
+            stackTools(false);
+            intro.SizeChanged += delegate(object sender, SizeChangedEventArgs args)
+            {
+                if (args.WidthChanged) stackTools(args.NewSize.Width < 610);
+            };
+            reportBody.Children.Add(intro);
+            TextStyle(subtitle, 17, false, "#415D7C");
+            subtitle.Margin = new Thickness(0, 4, 0, 4);
+            reportBody.Children.Add(subtitle);
 
-            headline.SetResourceReference(StyleProperty, "OverviewHeadlineStyle");
-            lead.Children.Add(headline);
-            subtitle.FontSize = 14;
-            subtitle.LineHeight = 21;
-            subtitle.SetResourceReference(TextBlock.ForegroundProperty, "Ink2Brush");
-            subtitle.Margin = new Thickness(0, 9, 0, 0);
-            subtitle.TextWrapping = TextWrapping.Wrap;
-            lead.Children.Add(subtitle);
-
-            leadActions.Margin = new Thickness(0, 18, 0, 0);
-            alertButton.Margin = new Thickness(0, 0, 8, 4);
-            alertButton.SetResourceReference(StyleProperty, "PrimaryButtonStyle");
+            TextStyle(privacySummary, 16, true, "#995100");
+            privacySummary.Margin = new Thickness(0, 5, 0, 2);
+            reportBody.Children.Add(privacySummary);
+            ActionStyle(alertButton, "PrimaryButtonStyle", "Resolve");
+            ActionStyle(configureBtn, "GhostButtonStyle", "Configure");
+            alertButton.Click += delegate { if (alertButtonHandler != null) alertButtonHandler(); };
             leadActions.Children.Add(alertButton);
-            lead.Children.Add(leadActions);
-            spread.Children.Add(lead);
-            body.Children.Add(spread);
+            leadActions.Children.Add(configureBtn);
+            reportBody.Children.Add(leadActions);
+            body.Children.Add(Card(reportBody, 16));
         }
 
         private void BuildReadings()
         {
-            var stack = new StackPanel();
-            var titleRow = new Grid { Margin = new Thickness(0, 3, 0, 12) };
-            titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            ledgerTitle.FontSize = 15;
-            ledgerTitle.FontWeight = FontWeights.Bold;
-            titleRow.Children.Add(ledgerTitle);
-            lastCheckedText.FontSize = 12;
-            lastCheckedText.TextWrapping = TextWrapping.Wrap;
-            lastCheckedText.TextAlignment = TextAlignment.Right;
-            lastCheckedText.VerticalAlignment = VerticalAlignment.Center;
-            lastCheckedText.Margin = new Thickness(10, 0, 0, 0);
-            lastCheckedText.Foreground = BrushFrom("#5E6363");
-            Grid.SetColumn(lastCheckedText, 1);
-            titleRow.Children.Add(lastCheckedText);
-            stack.Children.Add(titleRow);
+            var timing = new WrapPanel { Margin = new Thickness(0, 11, 0, 7) };
+            TextStyle(ledgerTitle, 19, true, "#102544");
+            TextStyle(lastCheckedText, 15, false, "#415D7C");
+            TextStyle(exitProbeSummary, 15, false, "#415D7C");
+            lastCheckedText.Margin = ledgerTitle.Margin = new Thickness(0, 0, 14, 0);
+            lastCheckedText.VerticalAlignment = exitProbeSummary.VerticalAlignment = VerticalAlignment.Center;
+            timing.Children.Add(ledgerTitle);
+            timing.Children.Add(lastCheckedText);
+            timing.Children.Add(exitProbeSummary);
+            reportBody.Children.Add(timing);
             for (int i = 0; i < cells.Length; i++)
             {
                 cells[i] = new ReadingCell(i + 1);
-                stack.Children.Add(cells[i]);
+                readingsGrid.Children.Add(cells[i]);
             }
-            Grid.SetColumn(stack, 1);
-            spread.Children.Add(stack);
-            alertButton.Click += delegate
-            {
-                if (alertButtonHandler != null)
-                    alertButtonHandler();
-            };
+            reportBody.Children.Add(readingsGrid);
         }
 
         private void BuildTelemetryCard()
         {
-            var row = new Grid { Margin = new Thickness(0, 17, 0, 18) };
-            AddMetric(row, keyClient, valClientMain, valClientSub, false);
-            AddMetric(row, keyAdapter, valAdapterMain, valAdapterSub, false);
-            AddMetric(row, keyExit, valExitMain, valExitSub, true);
-            AddMetric(row, keyEvent, valEventMain, valEventSub, false);
-            AddMetric(row, keyHygiene, valHygieneMain, valHygieneSub, false);
-            body.Children.Add(new Border
-            {
-                BorderThickness = new Thickness(0, 1, 0, 1),
-                BorderBrush = BrushFrom("#D8DCDB"), Child = row
-            });
+            AddMetric(metricsGrid, keyClient, valClientMain, valClientSub, false);
+            AddMetric(metricsGrid, keyAdapter, valAdapterMain, valAdapterSub, false);
+            AddMetric(metricsGrid, keyExit, valExitMain, valExitSub, true);
+            AddMetric(metricsGrid, keyEvent, valEventMain, valEventSub, false);
+            AddMetric(metricsGrid, keyHygiene, valHygieneMain, valHygieneSub, false);
+            body.Children.Add(Card(metricsGrid, 12));
         }
 
-        private static void AddMetric(Grid row, TextBlock keyBlock, TextBlock mainVal, TextBlock subVal, bool mono)
+        private static void AddMetric(Grid table, TextBlock key, TextBlock main, TextBlock sub, bool mono)
         {
-            int column = row.ColumnDefinitions.Count;
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            var item = new StackPanel();
-            keyBlock.FontSize = 12;
-            keyBlock.Foreground = BrushFrom("#5E6363");
-            keyBlock.TextWrapping = mainVal.TextWrapping = subVal.TextWrapping = TextWrapping.Wrap;
-            mainVal.FontSize = 14;
-            mainVal.FontWeight = FontWeights.SemiBold;
-            mainVal.Margin = new Thickness(0, 5, 0, 2);
-            if (mono) mainVal.FontFamily = new FontFamily("Consolas, Segoe UI");
-            subVal.FontSize = 12;
-            subVal.Foreground = BrushFrom("#5E6363");
-            item.Children.Add(keyBlock);
-            item.Children.Add(mainVal);
-            item.Children.Add(subVal);
-            var box = new Border
-            {
-                Padding = new Thickness(column == 0 ? 0 : 15, 0, 12, 0),
-                BorderThickness = new Thickness(column == 0 ? 0 : 1, 0, 0, 0),
-                BorderBrush = BrushFrom("#D8DCDB"), Child = item
-            };
-            Grid.SetColumn(box, column);
-            row.Children.Add(box);
+            var item = new StackPanel { Margin = new Thickness(0, 4, 0, 4) };
+            TextStyle(key, 14.5, false, "#415D7C");
+            TextStyle(main, 17, true, "#102544");
+            TextStyle(sub, 14.5, false, "#415D7C");
+            main.Margin = new Thickness(0, 5, 0, 3);
+            if (mono) main.FontFamily = new FontFamily("Consolas, Segoe UI");
+            item.Children.Add(key);
+            item.Children.Add(main);
+            item.Children.Add(sub);
+            table.Children.Add(new Border { Child = item });
         }
 
         private void BuildDetails()
         {
-            exitProbeSummary.FontSize = 13;
-            exitProbeSummary.TextWrapping = TextWrapping.Wrap;
-            exitProbeSummary.Margin = new Thickness(0, 0, 0, 4);
-            body.Children.Add(exitProbeSummary);
-
-            var row = new Grid { Margin = new Thickness(0, 6, 0, 0) };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            regionalSummary.FontSize = 13;
-            regionalSummary.SetResourceReference(TextBlock.ForegroundProperty, "Ink2Brush");
-            regionalSummary.VerticalAlignment = VerticalAlignment.Center;
-            regionalSummary.TextWrapping = TextWrapping.Wrap;
-            regionalSummary.Margin = new Thickness(0, 4, 14, 4);
-            row.Children.Add(regionalSummary);
-            detailsButton.SetResourceReference(StyleProperty, "GhostButtonStyle");
+            TextStyle(diagnosticTitle, 19, true, "#102544");
+            more.Children.Add(diagnosticTitle);
+            TextStyle(regionalSummary, 16, false, "#415D7C");
+            regionalSummary.Margin = new Thickness(0, 6, 0, 0);
+            more.Children.Add(regionalSummary);
+            TextStyle(diagnosticText, 16, false, "#102544");
+            diagnosticText.Margin = new Thickness(0, 7, 0, 0);
+            more.Children.Add(diagnosticText);
+            TextStyle(notes, 15, false, "#415D7C");
+            notes.Margin = new Thickness(0, 8, 0, 0);
+            more.Children.Add(notes);
+            more.Margin = new Thickness(0, 8, 0, 6);
             detailsButton.Click += delegate
             {
                 detailsOpen = !detailsOpen;
                 UpdateDetailsVisibility();
-                if (detailsOpen)
-                    diagnosticText.BringIntoView();
+                if (detailsOpen) diagnosticTitle.BringIntoView();
             };
-            Grid.SetColumn(detailsButton, 1);
-            row.Children.Add(detailsButton);
-            body.Children.Add(row);
-            diagnosticText.SetResourceReference(StyleProperty, "DiagnosticTextStyle");
-            body.Children.Add(diagnosticText);
         }
 
         private void UpdateDetailsVisibility()
         {
-            bool available = !String.IsNullOrWhiteSpace(diagnosticText.Text);
-            detailsButton.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
-            detailsButton.Content = detailsOpen ? UiStrings.T("Hide details", "收起详情") : UiStrings.T("Check details", "查看核验详情");
-            diagnosticText.Visibility = detailsOpen && available ? Visibility.Visible : Visibility.Collapsed;
+            detailsButton.Content = detailsOpen ? UiStrings.T("Hide diagnostics", "收起诊断") :
+                UiStrings.T("Diagnostics", "诊断资料");
+            more.Visibility = detailsOpen ? Visibility.Visible : Visibility.Collapsed;
+            SyncSubVisibility(regionalSummary);
+            SyncSubVisibility(diagnosticText);
         }
 
         private void BuildSwitchRow()
         {
             var row = preferences;
-            row.Margin = new Thickness(0, 12, 0, 5);
+            row.Margin = new Thickness(0, 12, 0, 4);
+            autoMinimizeToggle.FontSize = showFullIpToggle.FontSize = 16;
+            autoMinimizeToggle.MinHeight = showFullIpToggle.MinHeight = 28;
             autoMinimizeToggle.SetResourceReference(StyleProperty, "HardwareToggleStyle");
             autoMinimizeToggle.IsChecked = UiStrings.AutoMinimizeToTray;
-            autoMinimizeToggle.Margin = new Thickness(0, 0, 20, 0);
+            autoMinimizeToggle.Margin = new Thickness(0, 0, 26, 0);
             autoMinimizeToggle.Checked += delegate { if (!suppressToggleEvents) UiStrings.AutoMinimizeToTray = true; };
             autoMinimizeToggle.Unchecked += delegate { if (!suppressToggleEvents) UiStrings.AutoMinimizeToTray = false; };
 
@@ -746,66 +813,39 @@ namespace ClaudeGuardNative
             row.Children.Add(autoMinimizeToggle);
             row.Children.Add(showFullIpToggle);
             body.Children.Add(row);
+            body.Children.Add(more);
         }
 
         private void BuildActionDock()
         {
-            var dock = new Border
+            var actions = new WrapPanel();
+            ActionStyle(detailsButton, "SecondaryButtonStyle", "Diagnostics");
+            ActionStyle(stopClaudeBtn, "DangerOutlineButtonStyle", "Stop");
+            ActionStyle(openCliBtn, "SecondaryButtonStyle", "LaunchCode");
+            ActionStyle(openDesktopBtn, "PrimaryButtonStyle", "LaunchDesktop");
+            foreach (var button in new[] { openDesktopBtn, openCliBtn, stopClaudeBtn, detailsButton })
             {
-                BorderBrush = BrushFrom("#D8DCDB"),
-                BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(0, 10, 0, 0)
-            };
-
-            var dockGrid = new Grid();
-            dockGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            dockGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var grid = new WrapPanel { Orientation = Orientation.Horizontal };
-            var launches = new StackPanel { Orientation = Orientation.Horizontal };
-            Grid.SetColumn(launches, 1);
-            dockGrid.Children.Add(grid);
-            dockGrid.Children.Add(launches);
-            checkBtn.SetResourceReference(StyleProperty, "SecondaryButtonStyle");
+                button.MinHeight = 48;
+                button.FontSize = 17;
+                button.Padding = new Thickness(18, 7, 18, 7);
+            }
             checkBtn.Click += delegate
             {
                 RequestPrivacyReading(true);
                 if (CheckRequested != null) CheckRequested();
             };
-
-            stopClaudeBtn.SetResourceReference(StyleProperty, "DangerOutlineButtonStyle");
             stopClaudeBtn.Click += delegate { if (StopClaudeRequested != null) StopClaudeRequested(); };
-
-            checkBtn.Margin = new Thickness(0, 0, 0, 4);
-            leadActions.Children.Add(checkBtn);
-            grid.Children.Add(stopClaudeBtn);
-
-            configureBtn.SetResourceReference(StyleProperty, "GhostButtonStyle");
             configureBtn.Click += delegate { if (ConfigureFirewallRequested != null) ConfigureFirewallRequested(); };
-
-            openCliBtn.SetResourceReference(StyleProperty, "SecondaryButtonStyle");
             openCliBtn.Click += delegate { if (LaunchCliRequested != null) LaunchCliRequested(); };
-
-            openDesktopBtn.SetResourceReference(StyleProperty, "PrimaryButtonStyle");
             openDesktopBtn.Click += delegate { if (LaunchDesktopRequested != null) LaunchDesktopRequested(); };
-
-            grid.Children.Add(configureBtn);
-            launches.Children.Add(openCliBtn);
-            launches.Children.Add(openDesktopBtn);
-            openCliBtn.Margin = new Thickness(0, 3, 9, 3);
-            openDesktopBtn.Margin = new Thickness(0, 3, 0, 3);
-            foreach (Button button in grid.Children)
-                button.Margin = new Thickness(0, 3, 8, 3);
-
-            cliHint.FontSize = 12;
-            cliHint.Foreground = BrushFrom("#404545");
-            cliHint.Margin = new Thickness(0, 6, 0, 0);
-            cliHint.TextWrapping = TextWrapping.Wrap;
-            var dockContents = new StackPanel();
-            dockContents.Children.Add(dockGrid);
-            dockContents.Children.Add(cliHint);
-            dock.Child = dockContents;
-            Grid.SetRow(dock, 1);
-            Children.Add(dock);
+            actions.Children.Add(openDesktopBtn);
+            actions.Children.Add(openCliBtn);
+            actions.Children.Add(stopClaudeBtn);
+            actions.Children.Add(detailsButton);
+            body.Children.Add(actions);
+            TextStyle(cliHint, 16, false, "#415D7C");
+            cliHint.Margin = new Thickness(0, 5, 0, 3);
+            body.Children.Add(cliHint);
         }
 
         internal void ApplyLocalization()
@@ -816,24 +856,47 @@ namespace ClaudeGuardNative
             closeTripLog.Content = UiStrings.T("Close", "\u5173\u95ed");
             if (tripLogPanel.Visibility == Visibility.Visible)
                 SetLogMessage(UiStrings.T("Refresh to read the trip log in English.", "\u70b9\u51fb“\u5237\u65b0”\u5373\u53ef\u67e5\u770b\u4e2d\u6587\u7194\u65ad\u8bb0\u5f55\u3002"));
-            ledgerTitle.Text = UiStrings.T("Checks", "核验结果");
+            ledgerTitle.Text = UiStrings.T("Checks", "检查结果");
+            presenceText.Text = UiStrings.T("Guard is running", "Guard 正在运行");
+            diagnosticTitle.Text = UiStrings.T("Local diagnostics", "本机诊断资料");
+            notes.Text = UiStrings.T("Times use the Windows clock. DNS settings alone cannot verify the route a browser used.",
+                "时间以 Windows 时钟为准。单凭 DNS 设置无法确认浏览器实际使用的网络路径。");
             keyClient.Text = UiStrings.T("Claude client", "Claude 客户端");
             keyAdapter.Text = UiStrings.T("VPN adapter", "VPN 网卡");
             keyExit.Text = UiStrings.T("Public IPv4 exit", "公网 IPv4 出口");
             keyEvent.Text = UiStrings.T("Session time zone", "会话时区");
-            keyHygiene.Text = UiStrings.T("Desktop at sign-in", "桌面端登录自启");
+            keyHygiene.Text = UiStrings.T("Claude Desktop", "Claude Desktop");
 
-            autoMinimizeToggle.Content = UiStrings.T("Minimize while guarding", "守护时最小化到托盘");
-            showFullIpToggle.Content = UiStrings.T("Show full IPv4", "显示完整 IPv4");
+            autoMinimizeToggle.Content = UiStrings.T("Minimize Guard during protection", "防护时将 Guard 缩到托盘");
+            showFullIpToggle.Content = UiStrings.T("Show full exit address", "显示完整出口地址");
 
-            checkBtn.Content = UiStrings.T("Re-check", "重新检查");
+            checkBtn.Content = UiStrings.T("Check again", "重新检查");
 
             RenderState();
         }
 
-        internal void UpdateState(GuardResult result, string activeMode, string sessionZone, bool siblingConsolePresent,
-            DateTime? checkedUtc, DateTime? readyCheckUtc, bool focusPending)
+        private static string LocalTime(DateTime utc)
         {
+            DateTime value = utc.ToLocalTime();
+            return value.ToString(value.Date == DateTime.Today ? "HH:mm:ss" : "yyyy-MM-dd HH:mm:ss",
+                CultureInfo.InvariantCulture);
+        }
+
+        private bool WaitingForMonitor()
+        {
+            return !freshMonitor && OverviewSignals.IsMonitoring(currentResult, currentActiveMode);
+        }
+
+        private void RenderClock()
+        {
+            clockText.Text = UiStrings.T("Local time  ", "本地时间  ") +
+                DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+        }
+
+        internal void UpdateState(GuardResult result, string activeMode, string sessionZone, bool siblingConsolePresent,
+            DateTime? checkedUtc, DateTime? readyCheckUtc, bool focusPending, bool freshMonitor = false)
+        {
+            this.freshMonitor = freshMonitor;
             bool newCheck = checkedUtc.HasValue && checkedUtc != lastCheckedUtc;
             currentResult = result;
             currentActiveMode = activeMode;
@@ -851,7 +914,8 @@ namespace ClaudeGuardNative
         {
             bool idle = currentActiveMode == null;
             GuardResult r = currentResult;
-            bool monitored = OverviewSignals.IsMonitoring(r, currentActiveMode);
+            bool stale = WaitingForMonitor();
+            bool monitored = !stale && OverviewSignals.IsMonitoring(r, currentActiveMode);
             bool verifiedObserver = GuardMainWindow.HasHealthyDesktopObserverResult(r);
             bool verifiedCliSession = OverviewSignals.IsVerifiedStudio(r);
             alertButtonHandler = null;
@@ -862,23 +926,15 @@ namespace ClaudeGuardNative
             RenderExitProbeSummary();
 
             if (!idle)
-            {
-                lastCheckedText.Text = monitored
-                    ? UiStrings.T("Active monitoring", "实时监控中")
-                    : UiStrings.T("Checking...", "正在校验...");
-            }
+                lastCheckedText.Text = stale ? UiStrings.T("Reading expired", "监测结果已过期") :
+                    monitored ? UiStrings.T("Active session", "正在防护会话") : UiStrings.T("Checking…", "正在检查…");
             else if (lastCheckedUtc.HasValue)
             {
-                lastCheckedText.Text = UiStrings.T("Last check: ", "上次校验：") +
-                    lastCheckedUtc.Value.ToLocalTime().ToString("HH:mm:ss");
+                lastCheckedText.Text = UiStrings.T("Checked ", "上次检查 ") + LocalTime(lastCheckedUtc.Value);
                 if (lastReadyCheckUtc.HasValue && lastReadyCheckUtc != lastCheckedUtc)
-                    lastCheckedText.Text += UiStrings.T("  ·  Last ready: ", "  ·  上次就绪：") +
-                        lastReadyCheckUtc.Value.ToLocalTime().ToString("HH:mm:ss");
+                    lastCheckedText.Text += UiStrings.T("   Last ready ", "   上次就绪 ") + LocalTime(lastReadyCheckUtc.Value);
             }
-            else
-            {
-                lastCheckedText.Text = UiStrings.T("Not checked yet", "尚未校验");
-            }
+            else lastCheckedText.Text = UiStrings.T("No status check yet", "尚未检查");
 
             // Stop button label + running count
             int runningCount = r != null && !checking ? r.RunningClaudeCount : 0;
@@ -908,8 +964,8 @@ namespace ClaudeGuardNative
             openCliBtn.IsEnabled = hasSiblingConsole && GuardMainWindow.CanOpenCli(r, currentSessionZone, currentActiveMode);
             openCliBtn.Content = GuardMainWindow.ClientActionLabel(checking ? null : r, false, openCliBtn.IsEnabled);
             openCliBtn.ToolTip = UiStrings.T(
-                "CLI starts in Bypass permissions mode. Most actions run without review. Press Shift+Tab at the prompt to switch modes. Guard still monitors the network.",
-                "CLI 默认跳过大部分操作确认。可在输入框按 Shift+Tab 切换权限模式。Guard 仍会守护网络。");
+                "Review the workspace and tool permissions on the Launch page. Guard checks the network before starting.",
+                "请在启动页确认工作文件夹和工具权限。Guard 会在启动前检查网络。");
             string cliHelp = "";
             if (r != null && !checking && ((idle && !claudeRunning) || verifiedObserver || verifiedCliSession))
             {
@@ -928,7 +984,29 @@ namespace ClaudeGuardNative
 
             GuardReading[] readings = OverviewSignals.Resolve(r, currentActiveMode, verifiedObserver,
                 verifiedCliSession, needsApproval);
+            if (stale || pendingTrip != 0)
+            {
+                readings[0] = new GuardReading(readings[0].Label,
+                    pendingTrip != 0 ? UiStrings.T("Protection triggered", "已触发防护") :
+                    UiStrings.T("Reading expired", "监测结果已过期"), pendingTrip != 0 ? NodeTone.Danger : NodeTone.Warn);
+            }
+            if (stale)
+            {
+                for (int i = 1; i < readings.Length; i++)
+                    readings[i] = new GuardReading(readings[i].Label,
+                        UiStrings.T("Awaiting update", "等候更新"), NodeTone.Idle);
+            }
             for (int i = 0; i < cells.Length; i++) cells[i].Present(readings[i]);
+            if (stale)
+            {
+                openDesktopBtn.IsEnabled = openCliBtn.IsEnabled = false;
+                headline.Text = UiStrings.T("Waiting for a fresh monitoring result", "正在等候最新监测结果");
+                subtitle.Text = UiStrings.T("Guard is running. The last update expired, so session protection cannot be confirmed.",
+                    "Guard 仍在运行。上次监测结果已过期，暂时无法确认会话是否受到保护。");
+                SetChip(NodeTone.Warn, UiStrings.T("Monitoring unconfirmed", "监测状态待确认"));
+                RenderTelemetryFallback();
+                return;
+            }
 
             // Loading / Guarding state
             if (!idle)
@@ -980,7 +1058,7 @@ namespace ClaudeGuardNative
             if (r == null)
             {
                 headline.Text = UiStrings.T("Waiting for protection check", "等待执行本地安全核验");
-                subtitle.Text = UiStrings.T("Click Re-check to inspect VPN route, firewall lock, and exit policy.", "点击「重新检查」验证 VPN 路由、防火墙锁定与出口策略");
+                subtitle.Text = UiStrings.T("Check the VPN route, firewall rules and exit policy before launching.", "点击「重新检查」验证 VPN 路由、防火墙锁定与出口策略");
                 SetChip(NodeTone.Idle, UiStrings.T("Unchecked", "未检查"));
                 RenderTelemetryFallback();
                 return;
@@ -1010,7 +1088,7 @@ namespace ClaudeGuardNative
             bool desktopFound = r.DesktopReady || String.Equals(r.Claude, "Desktop verified", StringComparison.OrdinalIgnoreCase);
             bool clientFound = desktopFound || r.CliReady || claudeRunning;
 
-            string vpnLabel = String.IsNullOrWhiteSpace(r.VpnName) ? "VPN / TUN" : r.VpnName;
+            string vpnLabel = String.IsNullOrWhiteSpace(r.VpnName) ? "VPN / TUN" : SafeSummary(r.VpnName);
             string shownIp = ShowFullIp ? r.ExitIp : String.IsNullOrWhiteSpace(r.ExitMaskedIp)
                 ? ExitPolicyStore.MaskIpv4(r.ExitIp) : r.ExitMaskedIp;
 
@@ -1048,12 +1126,12 @@ namespace ClaudeGuardNative
                         ? UiStrings.T("Guard could not start another session", "暂时无法启动新会话")
                         : UiStrings.T("Windows could not start the guarded application", "Windows 未能启动受保护的应用");
                     subtitle.Text = sessionBusy ? GuardMainWindow.DescribeGuardFailure(r) :
-                        UiStrings.T("Check the Windows error in the details, then try again.", "请查看详情中的 Windows 错误，再重新检查。");
+                        UiStrings.T("Review the local diagnostics and try again.", "请查看本机诊断资料，再重新检查。");
                     SetChip(NodeTone.Danger, UiStrings.T("Not launched", "未能启动"));
                 }
                 else if (verifiedObserver)
                 {
-                    headline.Text = UiStrings.T("Claude Desktop is guarded by another Guard instance", "后台正在守护 Claude Desktop");
+                    headline.Text = UiStrings.T("Desktop protection verified at last check", "上次检查确认 Claude Desktop 受到保护");
                     subtitle.Text = regionalBlocked
                         ? UiStrings.T("You can show the existing Desktop window. The Windows language or region check blocks new sessions.",
                             "可以显示现有桌面窗口。Windows 语言或地区检查未通过，不能启动新会话。")
@@ -1063,7 +1141,7 @@ namespace ClaudeGuardNative
                 }
                 else if (verifiedCliSession)
                 {
-                    headline.Text = UiStrings.T("Claude Code is guarded", "正在守护 Claude Code");
+                    headline.Text = UiStrings.T("Claude Code protection verified at last check", "上次检查确认 Claude Code 受到保护");
                     subtitle.Text = regionalBlocked
                         ? UiStrings.T("The existing CLI session is guarded. The language or region check blocks new sessions.",
                             "当前 CLI 会话受到保护。语言或地区检查未通过，不能启动新会话。")
@@ -1103,8 +1181,8 @@ namespace ClaudeGuardNative
                             : UiStrings.T("Ready to launch Claude Desktop", "可以启动 Claude Desktop"))
                         : UiStrings.T("Ready to launch Claude Code", "可以启动 Claude Code");
                     subtitle.Text = UiStrings.T(
-                        "For verified Claude apps, IPv4 uses " + vpnLabel + " and IPv6 is blocked. Monitoring begins when you launch.",
-                        "已核验的 Claude 程序将通过 " + vpnLabel + " 连接公网 IPv4，IPv6 已封锁。启动后才开始守护。");
+                        "Guard is ready. Session monitoring starts when you launch Claude through Guard.",
+                        "Guard 已就绪。通过 Guard 启动 Claude 后，才会开始监测会话。");
                     SetChip(NodeTone.Ok, UiStrings.T("Checks passed", "核验通过"));
                 }
                 else if (proxyConflict)
@@ -1287,7 +1365,7 @@ namespace ClaudeGuardNative
             if (exitOk)
             {
                 valExitMain.Text = String.IsNullOrWhiteSpace(shownIp) ? UiStrings.T("Verified", "已通过") : shownIp;
-                valExitMain.Foreground = BrushFrom("#171A1A");
+                valExitMain.Foreground = BrushFrom("#102544");
                 valExitSub.Text = String.IsNullOrWhiteSpace(r.ExitCountry) ? "" :
                     r.ExitCountry + (String.IsNullOrWhiteSpace(r.ExitColo) ? "" : " / " + r.ExitColo);
             }
@@ -1322,11 +1400,11 @@ namespace ClaudeGuardNative
                 : currentSessionZone == "Auto" ? UiStrings.T("Match exit", "匹配出口") : currentSessionZone;
             valEventSub.Text = r.WindowsTimeZone ?? "";
 
-            valHygieneMain.Text = r.DesktopAutoStart ? UiStrings.T("Enabled", "已启用")
+            valHygieneMain.Text = r.DesktopAutoStart ? UiStrings.T("Auto-start on", "自动启动已开启")
                 : !r.DesktopAutoStartChecked
-                    ? UiStrings.T("Not checked", "未检查") : UiStrings.T("Not detected", "未检测到");
+                    ? UiStrings.T("Not checked", "未检查") : UiStrings.T("No auto-start found", "未检测到自动启动");
             valHygieneMain.SetResourceReference(TextBlock.ForegroundProperty, r.DesktopAutoStart ? "WarnBrush" : "InkBrush");
-            valHygieneSub.Text = "Claude Desktop";
+            valHygieneSub.Text = UiStrings.T("Windows sign-in", "登录 Windows 时");
 
             SyncSubVisibility(valAdapterSub);
             SyncSubVisibility(valExitSub);
@@ -1385,17 +1463,20 @@ namespace ClaudeGuardNative
             StatusTone = tone;
             if (pendingTrip != 0)
             {
+                openDesktopBtn.IsEnabled = openCliBtn.IsEnabled = false;
                 if (tone == NodeTone.Ok || tone == NodeTone.Idle || OverviewSignals.IsMonitoring(currentResult, currentActiveMode) ||
                     (currentResult != null && currentResult.Ready && currentResult.DesktopAutoStart))
                 {
                     headline.Text = UiStrings.T("Protection triggered", "\u5df2\u89e6\u53d1\u7194\u65ad\u4fdd\u62a4");
-                    subtitle.Text = UiStrings.T("View the trip log for the cause and shutdown result. Re-check protection to clear the alert.",
+                    subtitle.Text = UiStrings.T("View the trip log for the cause and shutdown result. Run a fresh check to clear the alert.",
                         "\u67e5\u770b\u7194\u65ad\u8bb0\u5f55\uff0c\u4e86\u89e3\u539f\u56e0\u548c\u8fdb\u7a0b\u9000\u51fa\u60c5\u51b5\u3002\u624b\u52a8\u91cd\u65b0\u68c0\u67e5\u901a\u8fc7\u540e\uff0c\u8b66\u793a\u5c06\u89e3\u9664\u3002");
                 }
                 tone = NodeTone.Danger;
                 text = UiStrings.T("Protection trip", "\u5df2\u7194\u65ad");
             }
             statusChipText.Text = text;
+            headline.Text = SafeSummary(headline.Text);
+            subtitle.Text = SafeSummary(subtitle.Text);
             AutomationProperties.SetName(statusChipText, text);
             string key = tone.ToString();
             statusChipText.SetResourceReference(TextBlock.ForegroundProperty, key + "Brush");
@@ -1448,25 +1529,44 @@ namespace ClaudeGuardNative
             }
 
             string message = String.Join(Environment.NewLine, lines.ToArray());
-            diagnosticText.Text = ShowFullIp ? message : UiStrings.MaskAddresses(message);
+            diagnosticText.Text = message;
             privacySummary.Text = privacyReading != null && privacyReading.Code == "Review"
-                ? UiStrings.T("Review FlClash DNS settings", "请核对 FlClash 的 DNS 设置") : "";
+                ? UiStrings.T("Review FlClash DNS settings in Diagnostics.", "请在诊断资料里查看 FlClash 的 DNS 设置。") : "";
             SyncSubVisibility(privacySummary);
             if (privacyReading != null)
             {
                 if (diagnosticText.Text.Length > 0)
                     diagnosticText.Text += Environment.NewLine + Environment.NewLine;
                 diagnosticText.Text += UiStrings.T(privacyReading.SummaryEn, privacyReading.SummaryZh)
-                    + " · " + privacyReadUtc.Value.ToLocalTime().ToString("HH:mm:ss")
+                    + " · " + LocalTime(privacyReadUtc.Value)
                     + Environment.NewLine + UiStrings.T(privacyReading.DetailEn, privacyReading.DetailZh);
             }
+            diagnosticText.Text = SafeSummary(diagnosticText.Text);
+            regionalSummary.Text = SafeSummary(regionalSummary.Text);
             UpdateDetailsVisibility();
+        }
+
+        private static string SafeSummary(string text)
+        {
+            if (String.IsNullOrWhiteSpace(text)) return "";
+            // The explicit address switch applies to the exit field only.
+            // A provider error may contain a path, credentials or a URL.
+            string[] lines = UiStrings.MaskAddresses(text).Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].TrimEnd('\r');
+                if (System.Text.RegularExpressions.Regex.IsMatch(line,
+                    @"(?i)(?:[a-z]:[\\/]|\\\\|://|@|\b(?:password|bearer|authorization|token|secret|api[_ -]?key)\b|[0-9a-f]{24}|::|(?:[0-9a-f]{1,4}:){3})"))
+                    line = UiStrings.T("Private details hidden", "已隐藏私人资料");
+                lines[i] = line;
+            }
+            return String.Join(Environment.NewLine, lines);
         }
 
         private void RenderExitProbeSummary()
         {
             GuardResult result = CurrentDetailsResult();
-            bool direct = currentActiveMode == "Launch" && OverviewSignals.IsMonitoring(result, currentActiveMode)
+            bool direct = currentActiveMode == "Launch" && freshMonitor && OverviewSignals.IsMonitoring(result, currentActiveMode)
                 && !result.AdoptedSession && result.ExitStatus == "Verified";
             exitProbeSummary.Text = "";
             exitProbeSummary.ToolTip = null;
@@ -1475,10 +1575,10 @@ namespace ClaudeGuardNative
             if (result != null && DateTimeOffset.TryParse(result.ExitCheckedUtc, CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal, out checkedUtc))
             {
-                TimeSpan age = DateTimeOffset.UtcNow - checkedUtc;
+                TimeSpan age = DateTimeOffset.Now - checkedUtc;
                 if (age >= TimeSpan.FromSeconds(-1))
                 {
-                    exitProbeSummary.Text = UiStrings.T("Exit probe ", "出口探测 ") + checkedUtc.ToLocalTime().ToString("HH:mm:ss");
+                    exitProbeSummary.Text = UiStrings.T("Exit probe ", "出口探测 ") + LocalTime(checkedUtc.UtcDateTime);
                     if (result.ExitProbeAttempts > 0)
                     {
                         string attempts = result.ExitProbeAttempts.ToString(CultureInfo.CurrentCulture);
@@ -1499,12 +1599,17 @@ namespace ClaudeGuardNative
                 exitProbeSummary.Text = UiStrings.T("Exit probe time unavailable", "出口探测时间不可用");
             if (direct)
                 exitProbeSummary.ToolTip = UiStrings.T(
-                    "Guard normally checks the exit every 4 seconds. Each attempt has 6 seconds, with up to 3 attempts and 0.5 seconds between them. A confirmed mismatch or an exhausted check stops the session. Exit and local checks expire at 30 seconds. Only a firewall check already in progress can take up to 40 seconds from the previous verified start.",
-                    "正常每 4 秒核验一次出口。每次最多 6 秒，最多 3 次，间隔 0.5 秒。确认出口改变或尝试用尽即停止。从上一次通过检查的开始时间算起，出口和本机检查限时 30 秒。只有正在核验的防火墙规则组可延至 40 秒。");
+                    "Guard normally checks the exit every four seconds. A confirmed change stops the session. Exit and local checks expire after " +
+                        (SessionProtection.EvidenceMilliseconds / 1000) + " seconds. Firewall evidence has a separate limit of " +
+                        (SessionProtection.FirewallEvidenceMilliseconds / 1000) + " seconds.",
+                        "Guard 通常每四秒检查一次出口。确认出口发生变化后便会停止会话。出口和本机检查结果的有效期为 " +
+                        (SessionProtection.EvidenceMilliseconds / 1000) + " 秒，防火墙检查结果的最长有效期为 " +
+                        (SessionProtection.FirewallEvidenceMilliseconds / 1000) + " 秒。");
 
             SyncSubVisibility(exitProbeSummary);
-            if (direct && IsLoaded && IsVisible)
+            if (IsLoaded && IsVisible)
             {
+                RenderClock();
                 if (!exitProbeClock.IsEnabled)
                     exitProbeClock.Start();
             }

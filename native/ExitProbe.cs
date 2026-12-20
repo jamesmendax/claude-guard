@@ -53,7 +53,7 @@ namespace ClaudeGuardNative
         public string AttemptTiming = "";
         public int Attempts;
         [ScriptIgnore] public long AttemptStartedTicks;
-        internal long AttemptFinishedTicks;
+        [ScriptIgnore] public long AttemptFinishedTicks { get; internal set; }
         internal bool AttemptBudgetCanceled;
         public string Host;
         public string Ip;
@@ -335,10 +335,17 @@ namespace ClaudeGuardNative
 
         internal static ExitProbeResult CheckAfterPreflight(ExitPolicy policy, Func<ExitProbeBinding> preflight)
         {
+            return new ProbeTrace("InitialPreflight").Run(
+                () => CheckAfterPreflightCore(policy, preflight), CancellationToken.None);
+        }
+
+        private static ExitProbeResult CheckAfterPreflightCore(ExitPolicy policy, Func<ExitProbeBinding> preflight)
+        {
             ExitPolicy clean = ExitPolicyStore.NormalizeAndValidate(policy);
             ExitProbeBinding binding;
             try
             {
+                ProbeTrace.Stage("PreflightRoute");
                 binding = preflight();
                 if (binding == null || ParseOptionalIpv4(binding.Address) == null ||
                     binding.InterfaceIndex <= 0 || String.IsNullOrWhiteSpace(binding.InterfaceId))
@@ -354,6 +361,47 @@ namespace ClaudeGuardNative
                 };
             }
             return CheckOnInterface(clean, 6000, false, binding.Address, binding.InterfaceIndex, binding.InterfaceId);
+        }
+
+        // Resolve a fresh unambiguous IPv4 locally without a trip through
+        // the same CIM provider currently serving both firewall readers.
+        // Multiple addresses, unsupported interfaces or errors use the original
+        // Windows selector. No address is remembered between calls.
+        public static string SingleAdapterAddress(int expectedIndex, string expectedId)
+        {
+            if (expectedIndex <= 0 || String.IsNullOrWhiteSpace(expectedId)) return null;
+            try
+            {
+                string address = null;
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up ||
+                        !nic.Supports(NetworkInterfaceComponent.IPv4)) continue;
+                    var properties = nic.GetIPProperties();
+                    var ipv4 = properties.GetIPv4Properties();
+                    if (ipv4 == null) return null;
+                    bool selected = ipv4.Index == expectedIndex;
+                    if (selected != String.Equals(nic.Id.Trim('{','}'), expectedId.Trim('{','}'),
+                        StringComparison.OrdinalIgnoreCase)) return null;
+                    foreach (var item in properties.UnicastAddresses)
+                    {
+                        var ip = item.Address;
+                        if (ip.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(ip) ||
+                            ip.Equals(IPAddress.Any)) continue;
+                        string value = ip.ToString();
+                        if (value.StartsWith("169.254.", StringComparison.Ordinal)) continue;
+                        if (!seen.Add(value)) return null;
+                        if (!selected) continue;
+                        if (address != null || item.DuplicateAddressDetectionState != DuplicateAddressDetectionState.Preferred)
+                            return null;
+                        address = value;
+                    }
+                }
+                return address;
+            }
+            catch (NetworkInformationException) { return null; }
+            catch (NotSupportedException) { return null; }
         }
 
         private static int FindSourceInterface(IPAddress address, int expectedIndex, string expectedId)
@@ -624,6 +672,54 @@ namespace ClaudeGuardNative
             }
         }
 
+        // The shared run log owns the bounded queue and drains it at process exit.
+        private sealed class ProbeTrace
+        {
+            [ThreadStatic] internal static ProbeTrace Active;
+            private static long nextId;
+            private readonly long id = Interlocked.Increment(ref nextId);
+            private readonly long parent;
+            private readonly long began = Stopwatch.GetTimestamp();
+            private GuardRunLog.ExitStage latest;
+            internal int Attempt;
+
+            internal ProbeTrace(string source, ProbeTrace origin = null)
+            {
+                parent = origin == null ? 0 : origin.id;
+                Mark(0, source);
+            }
+
+            internal void Mark(int attempt, string stage)
+            {
+                GuardRunLog.RecordExitStage(id, parent, attempt, stage, began, ref latest);
+            }
+
+            internal static void Stage(string stage)
+            {
+                var trace = Active;
+                if (trace != null) trace.Mark(trace.Attempt, stage);
+            }
+
+            internal ExitProbeResult Run(Func<ExitProbeResult> operation, CancellationToken stop)
+            {
+                var previous = Active;
+                Active = this;
+                using (stop.Register(() => Mark(Volatile.Read(ref Attempt), "CancelRequested")))
+                {
+                    try
+                    {
+                        Mark(0, "Running");
+                        var result = operation();
+                        Mark(Attempt, result == null || !result.Ok ? "Failed" : result.PolicyAllowed ? "Verified" : "Rejected");
+                        return result;
+                    }
+                    catch (OperationCanceledException) { Mark(Attempt, "Cancelled"); throw; }
+                    catch { Mark(Attempt, "Faulted"); throw; }
+                    finally { Active = previous; }
+                }
+            }
+        }
+
         // The independent deadline must run even if a platform call stalls.
         public static Task<ExitProbeResult> CheckMonitorAsync(ExitPolicy policy, string localBindIpv4,
             int interfaceIndex, string interfaceId, CancellationToken cancellationToken)
@@ -644,11 +740,16 @@ namespace ClaudeGuardNative
             ExitPolicy snapshot = ExitPolicyStore.NormalizeAndValidate(policy);
             // Do not occupy a shared pool worker while waiting for DNS, socket
             // completions, or TLS. Those completions may themselves need the pool.
-            return Task.Factory.StartNew(delegate
-            {
-                return CheckWithProgress(snapshot, MonitorAttemptMs, true, localBindIpv4, MonitorRetryMs,
-                    null, interfaceIndex, guid.ToString("D"), true, cancellationToken, progress, transport);
-            }, cancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            var trace = transport == null ? new ProbeTrace(progress == null ? "MonitorQueued" : "TrackedMonitorQueued") : null;
+            Func<ExitProbeResult> run = () => CheckWithProgress(snapshot, MonitorAttemptMs, true, localBindIpv4,
+                MonitorRetryMs, null, interfaceIndex, guid.ToString("D"), true, cancellationToken, progress, transport);
+            var task = Task.Factory.StartNew(() => trace == null ? run() : trace.Run(run, cancellationToken),
+                cancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            if (trace != null)
+                task.ContinueWith(done => trace.Mark(Volatile.Read(ref trace.Attempt), "TaskCancelled"),
+                    CancellationToken.None, TaskContinuationOptions.OnlyOnCanceled | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            return task;
         }
 
         public static ExitProbeResult CheckWithProbe(
@@ -671,8 +772,9 @@ namespace ClaudeGuardNative
             Func<int, ExitProbeResult> customProbe, int interfaceIndex = 0, string interfaceId = null,
             bool monitor = false, CancellationToken cancellationToken = default(CancellationToken))
         {
-            return CheckWithProgress(policy, timeoutMs, allowRetryOnTransient, localBindIpv4, retryDelayMs,
-                customProbe, interfaceIndex, interfaceId, monitor, cancellationToken, null);
+            Func<ExitProbeResult> run = () => CheckWithProgress(policy, timeoutMs, allowRetryOnTransient, localBindIpv4,
+                retryDelayMs, customProbe, interfaceIndex, interfaceId, monitor, cancellationToken, null);
+            return customProbe != null ? run() : new ProbeTrace("Initial", ProbeTrace.Active).Run(run, cancellationToken);
         }
 
         private static ExitProbeResult CheckWithProgress(ExitPolicy policy, int timeoutMs, bool allowRetryOnTransient,
@@ -700,6 +802,8 @@ namespace ClaudeGuardNative
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 long attemptStarted = clock();
+                var trace = ProbeTrace.Active;
+                if (trace != null) { Volatile.Write(ref trace.Attempt, attempt); trace.Mark(attempt, "AttemptStart"); }
                 if (progress != null) { progress.Number = attempt; progress.Enter("Start"); }
                 int attemptMs = timeoutMs;
                 ExitProbeResult sample;
@@ -718,8 +822,13 @@ namespace ClaudeGuardNative
                                     return;
                                 progress.Pending = new PendingTls {
                                     Started = clock(), AttemptStarted = attemptStarted, Handshake = handshake,
-                                    Probe = token => ProbeCompanion(runProbe, clean, bindIp, interfaceIndex,
-                                        interfaceId, remote, clock, token)
+                                    Probe = token => {
+                                        Func<ExitProbeResult> companion = () => ProbeCompanion(runProbe, clean, bindIp, interfaceIndex,
+                                            interfaceId, remote, clock, token);
+                                        if (trace == null) return companion();
+                                        var other = new ProbeTrace("Companion", trace) { Attempt = 1 };
+                                        return other.Run(companion, token);
+                                    }
                                 };
                             };
                         }
@@ -732,6 +841,7 @@ namespace ClaudeGuardNative
                 cancellationToken.ThrowIfCancellationRequested();
                 if (sample != null && !String.IsNullOrEmpty(sample.AttemptTiming))
                     timings.Add(sample.AttemptTiming);
+                ProbeTrace.Stage("Evaluate");
                 last = Evaluate(sample, clean);
                 if (RecoverableTls(last)) ++recoverableTls;
                 long finished = clock();
@@ -744,6 +854,7 @@ namespace ClaudeGuardNative
                 last.AttemptStartedTicks = attemptStarted;
                 last.AttemptFinishedTicks = finished;
                 last.Attempts = attempt;
+                if (trace != null) trace.Mark(attempt, last.Ok ? (last.PolicyAllowed ? "AttemptVerified" : "AttemptRejected") : "AttemptFailed");
                 history.Add(DescribeAttempt(last, clean.Enabled));
                 last.AttemptHistory = String.Join(",", history.ToArray());
                 last.AttemptTiming = String.Join(",", timings.ToArray());
@@ -760,6 +871,7 @@ namespace ClaudeGuardNative
 
                 if (attempt < maxAttempts && retryDelayMs > 0)
                 {
+                    ProbeTrace.Stage("RetryWait");
                     if (cancellationToken.CanBeCanceled)
                     {
                         if (cancellationToken.WaitHandle.WaitOne(retryDelayMs))
@@ -850,6 +962,7 @@ namespace ClaudeGuardNative
                     case "HTTP": http = duration; break;
                 }
                 Stage = stage;
+                if (!String.IsNullOrEmpty(stage)) ProbeTrace.Stage(stage);
                 if (Observer != null && !String.IsNullOrEmpty(stage)) Observer.Enter(stage);
                 started = elapsed;
             }
@@ -958,7 +1071,11 @@ namespace ClaudeGuardNative
                         // A socket timeout cannot interrupt Windows certificate work.
                         // This task can only authenticate. Only the waiting caller may
                         // ever send HTTP or accept evidence, and only before the cutoff.
+                        var trace = ProbeTrace.Active;
+                        int attempt = trace == null ? 0 : trace.Attempt;
+                        if (trace != null) trace.Mark(attempt, "TLSQueued");
                         handshake = Task.Run(delegate {
+                            if (trace != null) trace.Mark(attempt, "TLSAuthenticate");
                             Task authentication = tls.AuthenticateAsClientAsync(targetHost, null, SslProtocols.Tls12, true);
                             if (onHandshake != null) onHandshake(remoteIp, authentication);
                             return authentication;
@@ -973,14 +1090,17 @@ namespace ClaudeGuardNative
                         timing.Enter("HTTP", sw.ElapsedMilliseconds);
                         string request = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                             "Host: " + targetHost + "\r\n" +
-                            "User-Agent: ClaudeGuardNative/2.1.3\r\n" +
+                            "User-Agent: ClaudeGuardNative/2.1.10\r\n" +
                             "Accept: text/plain\r\n" +
                             "Connection: close\r\n\r\n";
                         byte[] payload = Encoding.ASCII.GetBytes(request);
+                        ProbeTrace.Stage("HTTPWrite");
                         tls.Write(payload, 0, payload.Length);
                         tls.Flush();
 
+                        ProbeTrace.Stage("HTTPRead");
                         string rawHttp = ReadBoundedAscii(tls, MaxResponseBytes);
+                        ProbeTrace.Stage("HTTPParse");
                         string body = ExtractHttp200Body(rawHttp);
                         timing.Enter("Trace", sw.ElapsedMilliseconds);
                         ExitProbeResult result = ParseTrace(targetHost, body, (int)sw.ElapsedMilliseconds);
@@ -1013,6 +1133,7 @@ namespace ClaudeGuardNative
             catch (Exception error)
             {
                 sw.Stop();
+                if (budget.IsCancellationRequested) ProbeTrace.Stage("NetworkBudgetCancelled");
                 bool certificateRejected = Volatile.Read(ref rejectedCertificate) != 0;
                 if (budget.IsCancellationRequested && timing.Stage != "Bind" &&
                     !certificateRejected && ClassifyProbeError(error, false) != "Authentication")
@@ -1026,6 +1147,15 @@ namespace ClaudeGuardNative
             string targetHost, int elapsedMs, string attemptTiming)
         {
             string reason = ClassifyProbeError(error, certificateRejected);
+            switch (reason)
+            {
+                case "Certificate": ProbeTrace.Stage("Failure.Certificate"); break;
+                case "Authentication": ProbeTrace.Stage("Failure.Authentication"); break;
+                case "Timeout": ProbeTrace.Stage("Failure.Timeout"); break;
+                case "Reset": ProbeTrace.Stage("Failure.Reset"); break;
+                case "Transport": ProbeTrace.Stage("Failure.Transport"); break;
+                default: ProbeTrace.Stage("Failure.Other"); break;
+            }
             bool authenticationFailed = reason == "Authentication" || reason == "Certificate";
             return new ExitProbeResult
             {

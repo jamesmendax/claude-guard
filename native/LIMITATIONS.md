@@ -6,7 +6,7 @@ A successful exit probe concerns a specific HTTPS request. It cannot establish t
 
 ## Freshness
 
-Guard measures evidence age from the start of the last successful relevant check. The ordinary live limits are 30 seconds for exit checks, local checks and each idle firewall group. A firewall read in progress normally has a 45-second limit. During separate concurrent reads, a group can have up to 50 seconds from its previous proof, depending on when its current read started. The other group keeps its own clock. Lost replies, retries, elapsed time and partial results cannot renew a different group. A confirmed change can stop the session immediately. A busy provider or a genuine loss of connectivity may still cause a stop.
+Guard measures evidence age from the start of a successful check. The normal exit, local and idle firewall deadlines are 30 seconds. The initial firewall evidence window is 45 seconds. An active verified group read has separate time limits. Its read time is capped at 40 seconds and the age of the previous proof at 75 seconds. The applicable stop may be earlier. Preparing a second reader never renews either group. The primary continues checking both groups until a safe transfer. Guard can stop a client sooner if a check fails or the verified exit changes.
 
 At launch, the firewall evidence must be less than 13 seconds old. The admission and running checks have different purposes. A status screen or a diagnostic observation does not authorize a client to run.
 
@@ -25,7 +25,8 @@ Review the application trip history and the local event file under `%LOCALAPPDAT
 Use Windows PowerShell 5.1 after building the matching pair. The following tests use generated data and do not require a Claude account. Run the commands from the native source directory.
 
 ```powershell
-$exe = Join-Path $PWD.Path '.build\ClaudeGuardNativeConsole-2.1.3-x64.exe'
+$exe = Join-Path $PWD.Path '.build\ClaudeGuardNativeConsole-2.1.10-x64.exe'
+.\Test-PeerHandoff.ps1 -ImageFile $exe
 .\Test-FirewallTail.ps1 -ConsoleExe $exe
 .\Test-FirewallMonitor.ps1 -ConsoleExe $exe
 .\Test-SessionProtection.ps1

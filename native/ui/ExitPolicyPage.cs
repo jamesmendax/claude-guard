@@ -24,7 +24,6 @@ namespace ClaudeGuardNative
             CheckFailed
         }
 
-        private readonly TextBlock titleText = new TextBlock();
         private readonly TextBlock subtitleText = new TextBlock();
         private readonly CheckBox enabledToggle = new CheckBox();
 
@@ -99,8 +98,7 @@ namespace ClaudeGuardNative
             this.readPolicy = readPolicy;
             this.probeExit = probeExit;
             this.savePolicy = savePolicy;
-            Margin = new Thickness(32, 24, 30, 18);
-            body = PageLayout.CreateBody(this);
+            body = OrbitDetailLayout.Body(this);
 
             BuildHeader();
             BuildFormCard();
@@ -117,48 +115,22 @@ namespace ClaudeGuardNative
 
         private void BuildHeader()
         {
-            var header = new Grid { Margin = new Thickness(0, 0, 0, 14) };
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var left = new StackPanel();
-            titleText.FontSize = 28;
-            titleText.FontWeight = FontWeights.Bold;
-            titleText.Foreground = BrushFrom("#171A1A");
-            titleText.TextWrapping = TextWrapping.Wrap;
-            subtitleText.FontSize = 13.5;
-            subtitleText.Foreground = BrushFrom("#5E6363");
-            subtitleText.Margin = new Thickness(0, 3, 0, 0);
-            subtitleText.TextWrapping = TextWrapping.Wrap;
-            left.Children.Add(titleText);
-            left.Children.Add(subtitleText);
-            Grid.SetColumn(left, 0);
-            header.Children.Add(left);
-
+            OrbitDetailLayout.Intro(subtitleText);
             enabledToggle.SetResourceReference(StyleProperty, "HardwareToggleStyle");
             enabledToggle.FontWeight = FontWeights.SemiBold;
-            enabledToggle.Foreground = BrushFrom("#171A1A");
-            enabledToggle.VerticalAlignment = VerticalAlignment.Top;
-            enabledToggle.Margin = new Thickness(12, 4, 0, 0);
+            enabledToggle.Foreground = BrushFrom("#102544");
+            enabledToggle.VerticalAlignment = VerticalAlignment.Center;
+            enabledToggle.HorizontalAlignment = HorizontalAlignment.Right;
             enabledToggle.Checked += delegate { TrackDraftEdit(); UpdateEnableLabel(); };
             enabledToggle.Unchecked += delegate { TrackDraftEdit(); UpdateEnableLabel(); };
-            Grid.SetColumn(enabledToggle, 1);
-            header.Children.Add(enabledToggle);
-
+            var header = OrbitDetailLayout.Pair(subtitleText, enabledToggle, 76, 490);
+            header.Margin = new Thickness(0, 0, 0, 10);
             body.Children.Add(header);
         }
 
         private void BuildFormCard()
         {
-            var card = new Border
-            {
-                Background = BrushFrom("#FFFFFF"),
-                BorderBrush = BrushFrom("#D8DCDB"),
-                BorderThickness = new Thickness(0, 1, 0, 1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(0, 15, 0, 15),
-                Margin = new Thickness(0, 0, 0, 14)
-            };
+            var card = OrbitDetailLayout.Card(false);
 
             AutomationProperties.SetLabeledBy(hostBox, hostLabel);
             AutomationProperties.SetLabeledBy(countriesBox, countriesLabel);
@@ -167,6 +139,13 @@ namespace ClaudeGuardNative
             AutomationProperties.SetLabeledBy(toleranceBox, tolerancePrefix);
 
             var mono = new FontFamily("Cascadia Mono, Consolas, Segoe UI");
+            foreach (TextBox box in new[] { hostBox, countriesBox, ipv4Box })
+            {
+                box.Height = Double.NaN;
+                box.MinHeight = 34;
+                box.TextWrapping = TextWrapping.Wrap;
+                box.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            }
             var stack = new StackPanel();
 
             hostBox.SetResourceReference(StyleProperty, "CleanTextBoxStyle");
@@ -202,7 +181,7 @@ namespace ClaudeGuardNative
                 }
             };
             ipv4CountBadge.FontSize = 12;
-            ipv4CountBadge.Foreground = BrushFrom("#5E6363");
+            ipv4CountBadge.Foreground = BrushFrom("#415D7C");
             ipv4CountBadge.HorizontalAlignment = HorizontalAlignment.Right;
             ipv4CountBadge.VerticalAlignment = VerticalAlignment.Center;
             ipv4CountBadge.Margin = new Thickness(10, 0, 0, 0);
@@ -212,59 +191,30 @@ namespace ClaudeGuardNative
             ipv4Wrap.Children.Add(ipv4CountBadge);
             stack.Children.Add(BuildFieldRow(3, ipv4Label, ipv4Wrap, 11));
 
-            // Split timing & retry tolerance row
-            var split = new Grid();
-            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
             // Keep the legacy interval in the saved format for rollback. A verified
             // session always uses the independent clock, never this older setting.
             var leftCell = BuildInlineMetricInput(intervalPrefix, intervalBox, intervalHint);
             intervalBox.IsReadOnly = true;
             intervalBox.IsTabStop = false;
             intervalBox.Visibility = Visibility.Collapsed;
-            Grid.SetColumn(leftCell, 0);
-            split.Children.Add(leftCell);
-
             var rightCell = BuildInlineMetricInput(tolerancePrefix, toleranceBox, toleranceHint);
-            Grid.SetColumn(rightCell, 2);
-            split.Children.Add(rightCell);
-
-            split.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            split.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            split.SizeChanged += delegate
-            {
-                bool narrow = split.ActualWidth < 442;
-                Grid.SetColumnSpan(leftCell, narrow ? 3 : 1);
-                Grid.SetRow(rightCell, narrow ? 1 : 0);
-                Grid.SetColumn(rightCell, narrow ? 0 : 2);
-                Grid.SetColumnSpan(rightCell, narrow ? 3 : 1);
-                rightCell.Margin = narrow ? new Thickness(0, 6, 0, 0) : new Thickness(0);
-            };
+            var split = OrbitDetailLayout.Pair(leftCell, rightCell, 46, 418);
             stack.Children.Add(BuildFieldRow(4, timingLabel, split, 0));
 
             card.Child = stack;
             body.Children.Add(card);
         }
 
-        private static Grid BuildFieldRow(int index, TextBlock label, UIElement input, double bottomMargin)
+        private static Grid BuildFieldRow(int index, TextBlock label, FrameworkElement input, double bottomMargin)
         {
-            var grid = new Grid { Margin = new Thickness(0, 0, 0, bottomMargin * 1.4) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(199) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
             label.TextWrapping = TextWrapping.Wrap;
             label.FontSize = 13.5;
-            label.Foreground = BrushFrom("#404545");
+            label.FontWeight = FontWeights.SemiBold;
+            label.Foreground = BrushFrom("#102544");
             label.VerticalAlignment = VerticalAlignment.Center;
-            label.Margin = new Thickness(33, 0, 10, 0);
-            grid.Children.Add(PageLayout.Number(index));
-            Grid.SetColumn(label, 0);
-            grid.Children.Add(label);
-
-            Grid.SetColumn(input, 1);
-            grid.Children.Add(input);
+            var grid = OrbitDetailLayout.Pair(label, input, 28, 505);
+            AutomationProperties.SetAutomationId(grid, "ExitField" + index);
+            grid.Margin = new Thickness(0, 0, 0, bottomMargin);
             return grid;
         }
 
@@ -272,20 +222,20 @@ namespace ClaudeGuardNative
         {
             var border = new Border
             {
-                MinHeight = 32,
-                Background = BrushFrom("#FFFFFF"),
-                BorderBrush = BrushFrom("#A6AAA9"),
+                MinHeight = 35,
+                Background = BrushFrom("#F2F8FF"),
+                BorderBrush = BrushFrom("#DEEAF9"),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(1),
-                Padding = new Thickness(9, 0, 9, 0)
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(9, 4, 9, 4)
             };
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             prefix.FontSize = 12;
-            prefix.Foreground = BrushFrom("#404545");
+            prefix.Foreground = BrushFrom("#415D7C");
             prefix.VerticalAlignment = VerticalAlignment.Center;
             prefix.Margin = new Thickness(0, 0, 6, 0);
             Grid.SetColumn(prefix, 0);
@@ -293,7 +243,11 @@ namespace ClaudeGuardNative
 
             box.SetResourceReference(StyleProperty, "CleanTextBoxStyle");
             box.SetResourceReference(FocusVisualStyleProperty, "GuardFocus");
-            box.Height = 26;
+            box.Height = Double.NaN;
+            box.MinHeight = 30;
+            box.Width = 44;
+            box.Padding = new Thickness(4, 0, 4, 0);
+            box.TextAlignment = TextAlignment.Center;
             box.Margin = new Thickness(0, 2, 5, 2);
             box.FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI");
             box.FontWeight = FontWeights.SemiBold;
@@ -302,7 +256,7 @@ namespace ClaudeGuardNative
 
             hint.TextWrapping = TextWrapping.Wrap;
             hint.FontSize = 12;
-            hint.Foreground = BrushFrom("#5E6363");
+            hint.Foreground = BrushFrom("#415D7C");
             hint.HorizontalAlignment = HorizontalAlignment.Right;
             hint.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(hint, 2);
@@ -314,19 +268,7 @@ namespace ClaudeGuardNative
 
         private void BuildProbeCard()
         {
-            var box = new Border
-            {
-                Background = BrushFrom("#F5F6F3"),
-                BorderBrush = BrushFrom("#D8DCDB"),
-                BorderThickness = new Thickness(0, 1, 0, 1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(14, 11, 14, 11)
-            };
-
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
+            var box = OrbitDetailLayout.Card(true);
             var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             var head = new DockPanel { VerticalAlignment = VerticalAlignment.Center };
             probeTitle.TextWrapping = TextWrapping.Wrap;
@@ -341,82 +283,53 @@ namespace ClaudeGuardNative
             head.Children.Add(probeTitle);
 
             probeDetail.FontSize = 12;
-            probeDetail.Foreground = BrushFrom("#5E6363");
+            probeDetail.Foreground = BrushFrom("#415D7C");
             probeDetail.Margin = new Thickness(0, 3, 12, 0);
             probeDetail.TextWrapping = TextWrapping.Wrap;
 
             left.Children.Add(head);
             left.Children.Add(probeDetail);
-            Grid.SetColumn(left, 0);
-            grid.Children.Add(left);
-
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            addIpBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
-            addIpBtn.Margin = new Thickness(0, 0, 8, 0);
+            var btns = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            OrbitDetailLayout.ButtonStyle(addIpBtn, "SmallSecondaryButtonStyle", "AddIp");
             addIpBtn.IsEnabled = false;
             addIpBtn.Click += delegate { AddObservedIp(); };
 
-            testBtn.SetResourceReference(StyleProperty, "SmallSecondaryButtonStyle");
+            OrbitDetailLayout.ButtonStyle(testBtn, "SmallSecondaryButtonStyle", "Test");
             testBtn.Click += delegate { RunLiveProbe(); };
 
             btns.Children.Add(addIpBtn);
             btns.Children.Add(testBtn);
-            Grid.SetColumn(btns, 1);
-            grid.Children.Add(btns);
-
-            box.Child = grid;
+            box.Child = OrbitDetailLayout.Pair(left, btns, 57, 530);
             body.Children.Add(box);
         }
 
         private void BuildDock()
         {
-            var dock = new Border
-            {
-                BorderBrush = BrushFrom("#D8DCDB"),
-                BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(0, 12, 0, 0)
-            };
-
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
             showFullIpToggle.SetResourceReference(StyleProperty, "HardwareToggleStyle");
             showFullIpToggle.VerticalAlignment = VerticalAlignment.Center;
             showFullIpToggle.Checked += delegate { PublishIpPreference(); };
             showFullIpToggle.Unchecked += delegate { PublishIpPreference(); };
-            Grid.SetColumn(showFullIpToggle, 0);
-            grid.Children.Add(showFullIpToggle);
-
-            var right = new StackPanel { Orientation = Orientation.Horizontal };
-            resetBtn.SetResourceReference(StyleProperty, "SecondaryButtonStyle");
-            resetBtn.Margin = new Thickness(0, 0, 8, 0);
+            var right = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
+            OrbitDetailLayout.ButtonStyle(resetBtn, "SecondaryButtonStyle", "Reset");
             resetBtn.Click += delegate { ResetToDefaults(); };
 
-            saveBtn.SetResourceReference(StyleProperty, "PrimaryButtonStyle");
+            OrbitDetailLayout.ButtonStyle(saveBtn, "PrimaryButtonStyle", "Save");
             saveBtn.Click += delegate { SavePolicy(); };
 
             right.Children.Add(resetBtn);
             right.Children.Add(saveBtn);
-            Grid.SetColumn(right, 2);
-            grid.Children.Add(right);
-
-            dock.Child = grid;
-            Grid.SetRow(dock, 1);
-            Children.Add(dock);
+            body.Children.Add(OrbitDetailLayout.Pair(showFullIpToggle, right, 38, 485));
         }
 
         internal void ApplyLocalization()
         {
-            titleText.Text = UiStrings.T("Public exit verification policy", "公网出口核验策略");
             subtitleText.Text = UiStrings.T(
-                "Check the public exit against your country and IPv4 rules. The direct TLS probe bypasses the system proxy.",
-                "按国家和 IPv4 规则核对公网出口。TLS 探测会直连目标域名，绕过系统代理。");
+                "An approved IPv4 address is required. Any country rules must also match. The TLS check bypasses the system proxy.",
+                "启动前须核准 IPv4 出口地址。若指定了国家或地区，出口也须符合条件。TLS 检查不经过系统代理。");
             UpdateEnableLabel();
 
             hostLabel.Text = UiStrings.T("Probe target host", "探测目标域名");
-            countriesLabel.Text = UiStrings.T("Allowed countries (ISO)", "允许国家码 (ISO)");
+            countriesLabel.Text = UiStrings.T("ISO country codes (optional)", "国家或地区的 ISO 代码（选填）");
             ipv4Label.Text = UiStrings.T("Approved IPv4 addresses", "获准的 IPv4 地址");
             timingLabel.Text = UiStrings.T("Session protection", "会话防护");
 
@@ -425,12 +338,12 @@ namespace ClaudeGuardNative
             intervalHint.ToolTip = UiStrings.T(
                 "Up to three attempts of 6 seconds each with 0.5 seconds between them. Guard stops at a mismatch, failed final attempt or expiry, whichever comes first.",
                 "每次最多 6 秒，间隔 0.5 秒，最多 3 次。确认出口不符、尝试用尽或核验过期，任一情况出现即停止。");
-            tolerancePrefix.Text = UiStrings.T("Attempts", "总尝试");
-            toleranceHint.Text = UiStrings.T("1–5 at launch, up to 3 in use", "启动 1–5 次，运行最多 3 次");
+            tolerancePrefix.Text = UiStrings.T("Attempts", "尝试次数");
+            toleranceHint.Text = UiStrings.T("1–5 at launch, up to 3 during use", "启动时 1–5 次，使用时最多 3 次");
             AutomationProperties.SetName(intervalBox, UiStrings.T("Previous version interval", "旧版间隔"));
             AutomationProperties.SetName(toleranceBox, UiStrings.T("Total attempts for temporary errors", "短暂故障的总尝试次数"));
 
-            addIpBtn.Content = UiStrings.T("Add current IPv4", "加入当前 IPv4");
+            addIpBtn.Content = UiStrings.T("Add to draft", "加入草稿");
             testBtn.Content = UiStrings.T("Probe now", "立即探测");
             showFullIpToggle.Content = UiStrings.T("Show full IPv4", "显示完整 IPv4");
             resetBtn.Content = UiStrings.T("Reset defaults", "恢复默认");
@@ -592,7 +505,7 @@ namespace ClaudeGuardNative
                 ExitPolicy clean = BuildDraftPolicy();
                 if (clean.Enabled && clean.AllowedIpv4s.Length == 0)
                 {
-                    MessageBox.Show(
+                    OrbitDialog.Show(
                         UiStrings.T(
                             "Approve at least one exact IPv4 address. A country alone can be used for diagnostics only.",
                             "请先确认至少一个完整的 IPv4 地址。只填国家代码可用于检查，不能启动应用。"),
@@ -612,7 +525,7 @@ namespace ClaudeGuardNative
             }
             catch (Exception error)
             {
-                MessageBox.Show(FormatProbeText(error.Message), "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+                OrbitDialog.Show(FormatProbeText(error.Message), "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
@@ -689,8 +602,8 @@ namespace ClaudeGuardNative
                     SetProbeBanner("#E93821", UiStrings.T("Failed to load policy", "加载策略失败"), probeNoticeDetail);
                     return;
                 case ProbeNotice.PolicySaved:
-                    SetProbeBanner("#166149", UiStrings.T("Policy saved", "出口策略已保存"),
-                        UiStrings.T("Check the overview for the latest exit verification.", "请在概览中查看最新的出口核验结果。"));
+                    SetProbeBanner("#00765F", UiStrings.T("Policy saved", "出口策略已保存"),
+                    UiStrings.T("Check the connection page for the latest result.", "请到连接页查看最新的出口检查结果。"));
                     return;
                 case ProbeNotice.DraftChanged:
                     SetProbeBanner("#787F7E", UiStrings.T("Unsaved changes", "更改尚未保存"),
@@ -719,8 +632,9 @@ namespace ClaudeGuardNative
                 }
                 SetProbeBanner(
                     "#787F7E",
-                    UiStrings.T("Ready for live IPv4 TLS probe", "就绪 · 点击「立即探测」实测当前出口"),
-                    UiStrings.T("Read-only request directly over IPv4 TLS (no system proxy).", "直接经由 TUN 发起只读 IPv4 TLS 探测，不走系统代理，不发送账号信息。"));
+                UiStrings.T("Ready to check the exit", "可以检查出口"),
+                UiStrings.T("The encrypted IPv4 check bypasses the system proxy. It does not save an approval.",
+                    "加密的 IPv4 检查不经过系统代理。检查不会自动批准出口。"));
                 return;
             }
             if (!lastProbe.Ok)
@@ -742,7 +656,7 @@ namespace ClaudeGuardNative
             }
             string head = (lastProbe.PolicyAllowed ? UiStrings.T("Passed · ", "实测通过 · ") : UiStrings.T("Blocked · ", "策略拦截 · ")) + ipText + geo;
             string detail = UiStrings.T("TLS 1.2 verified · ", "TLS 1.2 证书校验通过 · ") + lastProbe.LatencyMs + " ms · " + lastProbe.Message;
-            SetProbeBanner(lastProbe.PolicyAllowed ? "#166149" : "#E93821", head, detail);
+            SetProbeBanner(lastProbe.PolicyAllowed ? "#00765F" : "#E93821", head, detail);
         }
 
         private void AddObservedIp()
@@ -761,7 +675,7 @@ namespace ClaudeGuardNative
             }
             catch (Exception error)
             {
-                MessageBox.Show(FormatProbeText(error.Message), "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
+                OrbitDialog.Show(FormatProbeText(error.Message), "Claude Guard", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
@@ -769,7 +683,7 @@ namespace ClaudeGuardNative
         {
             probeLed.Fill = BrushFrom(dotHex);
             probeTitle.Text = FormatProbeText(title);
-            probeTitle.Foreground = dotHex == "#166149" ? BrushFrom("#166149") : (dotHex == "#E93821" ? BrushFrom("#C92C1A") : BrushFrom("#171A1A"));
+            probeTitle.Foreground = dotHex == "#00765F" ? BrushFrom("#00765F") : (dotHex == "#E93821" ? BrushFrom("#BC1839") : BrushFrom("#102544"));
             probeDetail.Text = FormatProbeText(detail);
         }
 

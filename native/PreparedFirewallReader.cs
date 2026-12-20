@@ -274,6 +274,12 @@ namespace ClaudeGuardNative
             private readonly Stopwatch age;
             private readonly Task<bool> response;
             private int consumed;
+            private int startupClaimed;
+
+            internal bool ClaimStartup()
+            {
+                return Outcome == "Verified" && Interlocked.CompareExchange(ref startupClaimed, 1, 0) == 0;
+            }
             private long responseStart;
             private volatile bool policyRejected;
             private long verifiedStart;

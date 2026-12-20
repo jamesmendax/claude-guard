@@ -15,113 +15,6 @@ using System.Windows.Forms;
 
 namespace ClaudeGuardNative
 {
-    // Shared with the encrypted DNS dialog. Keep native Tab, mnemonic and focus behavior.
-    internal static class SwissDialog
-    {
-        internal static readonly Color Ink = Color.FromArgb(23, 26, 26);
-        internal static readonly Color Paper = Color.FromArgb(253, 253, 252);
-        internal static readonly Color Muted = Color.FromArgb(94, 99, 99);
-        internal static readonly Color SubtleSurface = Color.FromArgb(245, 246, 243);
-        internal static readonly Color Rule = Color.FromArgb(166, 170, 169);
-        private static readonly Color Divider = Color.FromArgb(216, 220, 219);
-
-        internal static void Style(Form form, int height)
-        {
-            // These dialogs are authored in 96-DPI units. Scale the completed layout once,
-            // including the initial client area and footer, before the first display.
-            form.SuspendLayout();
-            form.BackColor = Paper;
-            form.ForeColor = Ink;
-            form.Font = new Font("Segoe UI", 10F, FontStyle.Regular, GraphicsUnit.Point);
-            form.AutoScaleDimensions = new SizeF(96F, 96F);
-            form.AutoScaleMode = AutoScaleMode.Dpi;
-            form.ClientSize = new Size(666, height);
-        }
-
-        internal static void StyleButton(Button button, bool primary)
-        {
-            button.AutoSize = true;
-            button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            button.MinimumSize = new Size(0, 34);
-            button.Padding = new Padding(9, 2, 9, 2);
-            button.FlatStyle = FlatStyle.Flat;
-            button.UseVisualStyleBackColor = false;
-            button.FlatAppearance.BorderColor = primary ? Ink : Rule;
-            button.FlatAppearance.BorderSize = 1;
-            button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(51, 57, 57) : Color.FromArgb(236, 238, 234);
-            button.FlatAppearance.MouseDownBackColor = primary ? Color.Black : Color.FromArgb(219, 223, 221);
-            button.ForeColor = primary ? Color.White : Ink;
-            button.BackColor = primary ? Ink : Paper;
-            if (primary)
-            {
-                button.EnabledChanged += delegate
-                {
-                    button.BackColor = button.Enabled ? Ink : SubtleSurface;
-                    button.FlatAppearance.BorderColor = button.Enabled ? Ink : Divider;
-                };
-            }
-        }
-
-        internal static void StyleChoice(ComboBox selector)
-        {
-            selector.DrawMode = DrawMode.OwnerDrawFixed;
-            selector.BackColor = Paper;
-            selector.ForeColor = Ink;
-            selector.DrawItem += delegate(object sender, DrawItemEventArgs e)
-            {
-                e.DrawBackground();
-                if (e.Index >= 0 && e.Index < selector.Items.Count)
-                {
-                    var area = Rectangle.Inflate(e.Bounds, -3, 0);
-                    TextRenderer.DrawText(e.Graphics, selector.GetItemText(selector.Items[e.Index]),
-                        e.Font, area, e.ForeColor, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
-                        TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                }
-                e.DrawFocusRectangle();
-            };
-            EventHandler updateHeight = delegate { selector.ItemHeight = selector.Font.Height + 4; };
-            selector.FontChanged += updateHeight;
-            selector.HandleCreated += updateHeight;
-        }
-
-        internal static Label Section(string text, Control parent)
-        {
-            return new Label
-            {
-                AutoSize = true, Text = text,
-                Font = new Font(parent.Font.FontFamily, 14F, FontStyle.Bold),
-                ForeColor = Ink, Margin = new Padding(3, 1, 3, 15)
-            };
-        }
-
-        internal static Control FooterRule()
-        {
-            return new Panel
-            {
-                Height = 1,
-                Anchor = AnchorStyles.Left | AnchorStyles.Right,
-                BackColor = Divider,
-                Margin = new Padding(3, 5, 3, 8)
-            };
-        }
-
-        internal static void WrapText(Label label, Control container)
-        {
-            label.AutoSize = true;
-            label.UseMnemonic = false;
-            label.Dock = DockStyle.Top;
-            EventHandler updateWidth = delegate
-            {
-                int width = container.ClientSize.Width - container.Padding.Horizontal - label.Margin.Horizontal;
-                var maximum = new Size(Math.Max(1, width), 0);
-                if (label.MaximumSize != maximum)
-                    label.MaximumSize = maximum;
-            };
-            container.ClientSizeChanged += updateWidth;
-            updateWidth(container, EventArgs.Empty);
-        }
-    }
-
     internal sealed class RegionalSettingsWindow : Form
     {
         private const uint GetDefaultInputLanguage = 0x0059;
@@ -144,7 +37,7 @@ namespace ClaudeGuardNative
         private readonly Label message = new Label
         {
             AccessibleName = UiStrings.T("Regional settings status", "区域设置状态"),
-            ForeColor = SwissDialog.Muted,
+            ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : OrbitForms.Muted,
             Margin = new Padding(3, 9, 3, 5)
         };
         private string currentOverride;
@@ -157,9 +50,9 @@ namespace ClaudeGuardNative
         internal RegionalSettingsWindow(string edgePath)
         {
             Text = UiStrings.T("Windows regional settings", "Windows 区域设置");
-            SwissDialog.Style(this, 480);
-            SwissDialog.StyleChoice(keyboards);
-            SwissDialog.StyleButton(apply, true);
+            OrbitForms.Style(this, 480);
+            OrbitForms.StyleChoice(keyboards);
+            OrbitForms.StyleButton(apply, true);
             MinimumSize = SizeFromClientSize(new Size(560, 390));
             StartPosition = FormStartPosition.CenterParent;
             ShowInTaskbar = false;
@@ -182,20 +75,27 @@ namespace ClaudeGuardNative
             content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            AddFullRow(content, SwissDialog.Section(UiStrings.T("Region and language", "区域与语言"), this), 0);
-            overview.BackColor = SwissDialog.SubtleSurface;
-            overview.ForeColor = SwissDialog.Ink;
-            overview.BorderStyle = BorderStyle.FixedSingle;
+            AddFullRow(content, OrbitForms.Section(UiStrings.T("Region and language", "区域与语言"), this), 0);
+            overview.BackColor = SystemInformation.HighContrast ? SystemColors.Window : OrbitForms.Paper;
+            overview.ForeColor = ForeColor;
+            overview.Margin = new Padding(14, 10, 10, 10);
+            content.CellPaint += delegate(object sender, TableLayoutCellPaintEventArgs paint)
+            {
+                if (paint.Row == 1)
+                    using (var brush = new SolidBrush(overview.BackColor))
+                        paint.Graphics.FillRectangle(brush, paint.CellBounds);
+            };
+            overview.BorderStyle = BorderStyle.None;
             // Let the percentage row shrink. The native text box scrolls its contents.
             overview.AutoSize = false;
-            keyboards.Margin = new Padding(3, 7, 10, 3);
+            keyboards.Margin = new Padding(3, 6, 10, 3);
             AddFullRow(content, overview, 1);
             AddFullRow(content, new Label { AutoSize = true, Text = UiStrings.T("Default &input method", "默认输入法(&I)"), Margin = new Padding(3, 12, 0, 5) }, 2);
             content.Controls.Add(keyboards, 0, 3);
             content.Controls.Add(apply, 1, 3);
-            SwissDialog.WrapText(message, content);
+            OrbitForms.WrapText(message, content);
             AddFullRow(content, message, 4);
-            AddFullRow(content, SwissDialog.FooterRule(), 5);
+            AddFullRow(content, OrbitForms.FooterRule(), 5);
 
             var links = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty, WrapContents = true };
             links.Controls.Add(refresh);
@@ -240,8 +140,7 @@ namespace ClaudeGuardNative
 
         private static Button MakeButton(string caption)
         {
-            var button = new Button { Text = caption };
-            SwissDialog.StyleButton(button, false);
+            var button = new OrbitForms.ActionButton { Text = caption };
             return button;
         }
 
