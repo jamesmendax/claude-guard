@@ -23,8 +23,8 @@ using Microsoft.Win32.SafeHandles;
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.1.10.0")]
-[assembly: AssemblyFileVersion("2.1.10.0")]
+[assembly: AssemblyVersion("2.1.24.0")]
+[assembly: AssemblyFileVersion("2.1.24.0")]
 
 namespace ClaudeGuardNative
 {
@@ -121,7 +121,7 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.1.10";
+        internal const string VersionText = "2.1.24";
         internal const string DisplayVersion = VersionText;
 
         internal static ExitProbeResult CheckExit(ExitPolicy policy)
@@ -807,7 +807,7 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
             return String.Equals(Application.ExecutablePath, installed, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static string GetCurrentRefreshConsole()
+        internal static string GetCurrentRefreshConsole()
         {
             string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Claude Guard Native");
             string directory = Path.Combine(root, DisplayVersion);
@@ -1382,24 +1382,14 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
                 return GuardUpdates.Admin(args[1], args[0] == "--updates-manual-admin");
             if (args.Length == 1 && (args[0] == "--protect-updates" || args[0] == "--update-state"))
                 return GuardUpdates.Inspect(args[0] == "--protect-updates");
+            if (args.Length == 5 && args[0] == "--desktop-maintenance-admin")
+                return DesktopMaintenance.Admin(args[1], args[2], args[3], args[4]);
             if (args.Length == 1 && args[0] == "--manual-desktop-update")
-            {
-                if (GuardEngine.IsElevated() || !GuardEngine.InstalledForMonitorCheck()) return 2;
-                ConsoleCancelEventHandler keep = delegate(object sender, ConsoleCancelEventArgs e) { e.Cancel = true; };
-                Console.CancelKeyPress += keep;
-                try
-                {
-                    Console.WriteLine("Manual update only. Close Desktop after checking for updates. Keep this console open.");
-                    Environment.SetEnvironmentVariable("DISABLE_AUTOUPDATER", null);
-                    return Report(GuardEngine.Run("Launch", null, null, manualUpdate: true));
-                }
-                catch (Exception ex)
-                {
-                    Console.Error.WriteLine("Run --protect-updates before resuming normal work. " + ex.Message);
-                    return 1;
-                }
-                finally { Console.CancelKeyPress -= keep; }
-            }
+                return DesktopMaintenance.Command("update");
+            if (args.Length == 1 && args[0] == "--check-desktop-update")
+                return DesktopMaintenance.Command("check");
+            if (args.Length == 1 && (args[0] == "--desktop-auto-on" || args[0] == "--desktop-auto-off"))
+                return DesktopMaintenance.Command(args[0] == "--desktop-auto-on" ? "allow" : "pause");
             if (args[0] == "--verify-local-monitor" && args.Length == 1)
             {
                 if (GuardEngine.IsElevated() || !GuardEngine.InstalledForMonitorCheck()) return 2;
@@ -1586,6 +1576,7 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
             TextWriter writer = exitCode == 0 ? Console.Out : Console.Error;
             writer.WriteLine("Claude Guard Native " + GuardEngine.DisplayVersion);
             writer.WriteLine("  --update-state | --protect-updates | --restore-updates | --manual-desktop-update");
+            writer.WriteLine("  --check-desktop-update | --desktop-auto-on | --desktop-auto-off");
             writer.WriteLine("  --status [--cli]");
             writer.WriteLine("  --verify-local-monitor | --observe-startup | --observe-monitor (idle only, redirect output)");
             writer.WriteLine("  --prewarm | --prewarm-status | --stop-prewarm");

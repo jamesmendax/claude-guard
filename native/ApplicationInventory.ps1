@@ -198,17 +198,151 @@ function Initialize-GuardApplicationInterop {
             }
         }
 
+        // A new NTFS ChangeTime is a reason to re-read the executable. It is not
+        // evidence on its own that the bytes verified before launch changed.
+        // Only the signed main Store image has a session-scoped content proof.
+        private static DesktopImageProof activeDesktop;
+
+        private static string ReadRevision(Microsoft.Win32.SafeHandles.SafeFileHandle handle)
+        {
+            FileIdentity id;
+            FileTimes times;
+            if (!GetFileInformationByHandle(handle, out id) ||
+                !GetFileInformationByHandleEx(handle, 0, out times, (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(FileTimes))))
+                return null;
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0}:{1}:{2}:{3}:{4}:{5}:{6}:{7}",
+                id.VolumeSerial, id.IndexHigh, id.IndexLow, id.SizeHigh, id.SizeLow, times.CreationTime, times.WriteTime, times.ChangeTime);
+        }
+
         public static string FileRevision(string path)
         {
-            using (var handle = OpenPath(path))
+            DesktopImageProof proof = System.Threading.Interlocked.CompareExchange(ref activeDesktop, null, null);
+            if (proof != null && proof.Covers(path)) return proof.Verify(path);
+            using (var handle = OpenPath(path)) return ReadRevision(handle);
+        }
+
+        public static DesktopImageProof BindDesktopImage(string alias, string actual, string signedRevision)
+        {
+            if (string.IsNullOrEmpty(alias) || string.IsNullOrEmpty(actual) ||
+                string.IsNullOrEmpty(signedRevision) || signedRevision.Split(':').Length != 8 ||
+                !actual.EndsWith(@"\app\Claude.exe", System.StringComparison.OrdinalIgnoreCase) ||
+                !alias.EndsWith(@"\app\Claude.exe", System.StringComparison.OrdinalIgnoreCase))
+                throw new System.InvalidOperationException("Missing signed Desktop image evidence.");
+            var proof = new DesktopImageProof(alias, actual, signedRevision);
+            if (System.Threading.Interlocked.CompareExchange(ref activeDesktop, proof, null) != null)
+                throw new System.InvalidOperationException("A Desktop image proof is already active.");
+            return proof;
+        }
+
+        public sealed class DesktopImageProof : System.IDisposable
+        {
+            private readonly string alias, actual, signedRevision;
+            private readonly byte[] digest;
+            private readonly object sync = new object();
+            private string accepted;
+            private volatile bool closed;
+            private bool failed;
+
+            internal DesktopImageProof(string aliasPath, string finalPath, string revision)
             {
-                FileIdentity id;
-                FileTimes times;
-                if (!GetFileInformationByHandle(handle, out id) ||
-                    !GetFileInformationByHandleEx(handle, 0, out times, (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(FileTimes))))
-                    return null;
-                return string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0}:{1}:{2}:{3}:{4}:{5}:{6}:{7}",
-                    id.VolumeSerial, id.IndexHigh, id.IndexLow, id.SizeHigh, id.SizeLow, times.CreationTime, times.WriteTime, times.ChangeTime);
+                alias = aliasPath;
+                actual = finalPath;
+                signedRevision = revision;
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                digest = Capture(alias, revision);
+                accepted = signedRevision;
+                Observe("DesktopImage bound bytesVerified=True elapsedMs={0}", watch.ElapsedMilliseconds);
+            }
+
+            internal bool Covers(string path)
+            {
+                return string.Equals(path, alias, System.StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(path, actual, System.StringComparison.OrdinalIgnoreCase);
+            }
+
+            private void RequireBound(string path, string revision)
+            {
+                if (string.IsNullOrEmpty(revision) || !Covers(path) ||
+                    !string.Equals(FinalPath(path), actual, System.StringComparison.OrdinalIgnoreCase))
+                    throw new System.InvalidOperationException("The Desktop image no longer resolves to its signed location.");
+                using (var peer = OpenPath(path))
+                    if (ReadRevision(peer) != revision)
+                        throw new System.InvalidOperationException("The Desktop image changed while obtaining a handle.");
+            }
+
+            private byte[] Capture(string path, string before)
+            {
+                using (var stream = new System.IO.FileStream(path, System.IO.FileMode.Open,
+                    System.IO.FileAccess.Read, System.IO.FileShare.Read, 131072, System.IO.FileOptions.SequentialScan))
+                {
+                    if (ReadRevision(stream.SafeFileHandle) != before || stream.Length <= 0)
+                        throw new System.InvalidOperationException("The Desktop image is not the signed file.");
+                    RequireBound(alias, before);
+                    RequireBound(actual, before);
+                    byte[] value;
+                    long size = stream.Length;
+                    using (var sha = new System.Security.Cryptography.SHA256Cng())
+                        value = sha.ComputeHash(stream);
+                    if (stream.Position != size || stream.Length != size ||
+                        ReadRevision(stream.SafeFileHandle) != before)
+                        throw new System.InvalidOperationException("The Desktop image changed while verifying its contents.");
+                    RequireBound(actual, before);
+                    RequireBound(alias, before);
+                    return value;
+                }
+            }
+
+            public string Verify(string path)
+            {
+                lock (sync)
+                {
+                    if (closed || failed || !Covers(path))
+                        throw new System.InvalidOperationException("The Desktop image proof is not active.");
+                    try
+                    {
+                        string revision;
+                        using (var handle = OpenPath(path))
+                        {
+                            revision = ReadRevision(handle);
+                            if (string.IsNullOrEmpty(revision) ||
+                                !string.Equals(FinalPath(path), actual, System.StringComparison.OrdinalIgnoreCase))
+                                throw new System.InvalidOperationException("The verified Desktop image path changed.");
+                        }
+                        if (revision == accepted) return signedRevision;
+
+                        int last = signedRevision.LastIndexOf(':');
+                        if (last < 1 || revision.LastIndexOf(':') != last ||
+                            string.CompareOrdinal(signedRevision, 0, revision, 0, last + 1) != 0)
+                        {
+                            Observe("DesktopImage difference=identityOrWrite accepted=False");
+                            throw new System.InvalidOperationException("The identity, size or write time of the Desktop image changed.");
+                        }
+                        var watch = System.Diagnostics.Stopwatch.StartNew();
+                        byte[] next = Capture(path, revision);
+                        bool same = next.Length == digest.Length;
+                        for (int i = 0; same && i < next.Length; ++i) same = next[i] == digest[i];
+                        Observe("DesktopImage difference=metadata previous={0} observed={1} bytesMatch={2} elapsedMs={3}",
+                            accepted.Substring(last + 1), revision.Substring(last + 1), same, watch.ElapsedMilliseconds);
+                        if (!same) throw new System.InvalidOperationException("The signed Desktop image contents changed.");
+                        // Publish the same binding to the inventory and process readers
+                        // only after full-byte equality, including the signer certificate.
+                        if (closed) throw new System.InvalidOperationException("The Desktop image proof expired.");
+                        accepted = revision;
+                        return signedRevision;
+                    }
+                    catch (System.Exception ex)
+                    {
+                        failed = true;
+                        Observe("DesktopImage refused type={0} hr={1}", ex.GetType().Name, ex.HResult);
+                        throw;
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                closed = true;
+                System.Threading.Interlocked.CompareExchange(ref activeDesktop, null, this);
             }
         }
 
@@ -885,13 +1019,14 @@ function Receive-GuardSignatureCheck($Checks, [string]$Path) {
 }
 
 function Get-GuardInstallationExecutables([string]$Root) {
-    $pending = [Collections.Generic.Stack[string]]::new()
-    $pending.Push($Root)
+    $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pending.Push([IO.DirectoryInfo]::new($Root))
     while ($pending.Count -gt 0) {
-        foreach ($item in (Get-ChildItem -LiteralPath $pending.Pop() -Force -ErrorAction Stop)) {
+        # Include hidden and system entries. Skip reparse points before recursing.
+        foreach ($item in $pending.Pop().EnumerateFileSystemInfos()) {
             if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            if ($item.PSIsContainer) {
-                $pending.Push($item.FullName)
+            if ($item -is [IO.DirectoryInfo]) {
+                $pending.Push($item)
             } elseif ($item.Extension -ieq '.exe') {
                 $item.FullName
             }
@@ -1019,8 +1154,28 @@ function Close-GuardInventoryRows($Rows) {
 function Get-GuardRegisteredCoworkServices {
     $filter = "Name='CoworkVMServiceStore' OR Name='CoworkVMService'"
     $services = $null
+    $kind = 'Management'
+    $start = [Diagnostics.Stopwatch]::GetTimestamp()
     try {
-        $null = Get-CimInstance Win32_Service -Filter $filter -ErrorAction Stop -OutVariable services
+        if ('ClaudeGuardNative.ServiceInventory' -as [type]) {
+            try {
+                $services = [ClaudeGuardNative.ServiceInventory]::Read()
+                $kind = 'ServiceManager'
+            } catch {
+                # Failure is never evidence that a service is missing.
+                $kind = 'ManagementFallback'
+                if ($script:RecordGuardRun) {
+                    [ClaudeGuardNative.GuardRunLog]::Write('Inventory.ServiceRetry', $_.Exception.GetBaseException().GetType().Name)
+                }
+            }
+        }
+        if ($kind -ne 'ServiceManager') {
+            $null = Get-CimInstance Win32_Service -Filter $filter -ErrorAction Stop -OutVariable services
+        }
+        if ($script:RecordGuardRun) {
+            $elapsed = [int](1000.0 * ([Diagnostics.Stopwatch]::GetTimestamp() - $start) / [Diagnostics.Stopwatch]::Frequency)
+            [ClaudeGuardNative.GuardRunLog]::Write('Inventory.Services', "source=$kind ms=$elapsed rows=$(@($services).Count)")
+        }
         foreach ($service in $services) {
             if ($service.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM')) { continue }
             if ($service.PathName -notmatch '^\s*(?:"([^"]+)"|(.+?\.exe))(?=\s|$)') { continue }
@@ -1050,6 +1205,7 @@ function Get-GuardInventory {
 }
 
 function Get-GuardInventoryWithSignatures($Checks) {
+    $watch = if ($script:RecordGuardRun) { [Diagnostics.Stopwatch]::StartNew() }
     $earlyCli = Get-Command -Name 'claude.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($earlyCli) { Start-GuardSignatureCheck $Checks $earlyCli.Path }
     $programs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -1062,9 +1218,12 @@ function Get-GuardInventoryWithSignatures($Checks) {
     $packages = [Collections.Generic.List[object]]::new()
     $local = [Environment]::GetFolderPath('LocalApplicationData')
     $directFamily = 'Claude_pzs8sxrjxfjjc'
-    $directPublisher = 'CN="Anthropic, PBC", O="Anthropic, PBC", L=San Francisco, S=California, C=US, SERIALNUMBER=4860621, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.2=Delaware, OID.1.3.6.1.4.1.311.60.2.1.3=US'
+    $directPublisher = 'C' + 'N="Anthropic, PBC", O="Anthropic, PBC", L=San Francisco, S=California, C=US, SERIALNUMBER=4860621, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.2=Delaware, OID.1.3.6.1.4.1.311.60.2.1.3=US'
     $families = @('AnthropicPBC.Claude_fnn82j28hfe8t', $directFamily)
-    foreach ($package in (Get-AppxPackage -ErrorAction Stop | Where-Object PackageFamilyName -In $families)) {
+    if ($watch) { [ClaudeGuardNative.GuardRunLog]::Write('Inventory.PackageStart', "setupMs=$($watch.ElapsedMilliseconds)") }
+    $registered = @(Get-AppxPackage -Name '*Claude*' -ErrorAction Stop | Where-Object PackageFamilyName -In $families)
+    if ($watch) { [ClaudeGuardNative.GuardRunLog]::Write('Inventory.Packages', "elapsedMs=$($watch.ElapsedMilliseconds) rows=$($registered.Count)") }
+    foreach ($package in $registered) {
         # Windows labels valid publisher-signed MSIX packages outside the Store as Developer.
         $direct = [string]$package.SignatureKind -eq 'Developer' -and $package.PackageFamilyName -ceq $directFamily -and
             $package.Publisher -ceq $directPublisher -and $package.IsDevelopmentMode -eq $false
@@ -1088,6 +1247,7 @@ function Get-GuardInventoryWithSignatures($Checks) {
         $root = [IO.Path]::GetFullPath($package.InstallLocation).TrimEnd('\')
         $resolvedRoot = [ClaudeGuardNative.ApplicationInterop]::FinalPath($root)
         Add-GuardInstallInventory $root $programs $roots
+        if ($watch) { [ClaudeGuardNative.GuardRunLog]::Write('Inventory.PackageFiles', "elapsedMs=$($watch.ElapsedMilliseconds) items=$($programs.Count)") }
         $packages.Add([pscustomobject]@{
             Family = $package.PackageFamilyName
             Root = $root
@@ -1138,6 +1298,7 @@ function Get-GuardInventoryWithSignatures($Checks) {
         }
     }
 
+    if ($watch) { [ClaudeGuardNative.GuardRunLog]::Write('Inventory.DesktopFiles', "elapsedMs=$($watch.ElapsedMilliseconds) items=$($programs.Count)") }
     foreach ($path in $desktopPaths) {
         $resolved = [ClaudeGuardNative.ApplicationInterop]::FinalPath($path)
         $registeredPath = $directDesktops[$path]
@@ -1172,6 +1333,7 @@ function Get-GuardInventoryWithSignatures($Checks) {
             $null = $programs.Add($cliPath)
         }
     }
+    if ($watch) { [ClaudeGuardNative.GuardRunLog]::Write('Inventory.PublisherChecks', "elapsedMs=$($watch.ElapsedMilliseconds) items=$($programs.Count)") }
     $services = @(Get-GuardRegisteredCoworkServices)
     foreach ($service in $services) {
         $null = $programs.Add($service.Path)
@@ -1189,6 +1351,43 @@ function Get-GuardInventoryWithSignatures($Checks) {
         Packages = $packages.ToArray()
         InstallationRoots = @($roots | Sort-Object)
         Services = $services
+    }
+}
+
+function Get-GuardConcurrentInventory {
+    $value = Get-GuardInventory
+    $receipts = @{}
+    foreach ($path in $value.Programs) {
+        $resolved = [ClaudeGuardNative.ApplicationInterop]::FinalPath($path)
+        $revision = [ClaudeGuardNative.ApplicationInterop]::FileRevision($path)
+        $checked = $script:GuardSignatureCache[$path]
+        if (!$revision -or !$resolved -or $value.Programs -inotcontains $resolved -or
+            ($checked -and $checked.Valid -and $checked.Revision -cne $revision)) {
+            if ($script:RecordGuardRun) {
+                $kind = if ($path -in $value.DesktopProcessPaths) { 'Desktop' }
+                    elseif ($path -in $value.DesktopCodePaths) { 'Worker' }
+                    elseif ($path -in $value.CliProcessPaths) { 'Cli' } else { 'Other' }
+                [ClaudeGuardNative.GuardRunLog]::Write('Inventory.Rejected', "kind=$kind revision=$([bool]$revision) resolved=$([bool]$resolved) covered=$($value.Programs -icontains $resolved) signed=$([bool]$checked.Valid) match=$($checked.Revision -ceq $revision)")
+            }
+            throw 'An installation identity changed during discovery.'
+        }
+        $receipts.Add($path, @($resolved, $revision))
+    }
+    [pscustomobject]@{ Inventory=$value; Files=$receipts }
+}
+
+function Assert-GuardInventoryReceipt($value) {
+    if (!$value -or !$value.Inventory -or !$value.Files -or
+        $value.Files.Count -ne @($value.Inventory.Programs).Count) {
+        throw 'Missing file identities for the installation inventory.'
+    }
+    foreach ($path in $value.Inventory.Programs) {
+        $pair = $value.Files[$path]
+        if ($pair.Count -ne 2 -or !$pair[0] -or !$pair[1] -or
+            [ClaudeGuardNative.ApplicationInterop]::FinalPath($path) -ine $pair[0] -or
+            [ClaudeGuardNative.ApplicationInterop]::FileRevision($path) -cne $pair[1]) {
+            throw 'An installed file changed before its inventory was accepted.'
+        }
     }
 }
 

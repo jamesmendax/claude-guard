@@ -31,6 +31,9 @@ namespace ClaudeGuardNative
         private readonly SafeFileHandle port;
         private readonly Dictionary<int, SafeWaitHandle> members = new Dictionary<int, SafeWaitHandle>();
         private readonly HashSet<int> exitedProcessIds = new HashSet<int>();
+        private readonly HashSet<int> arrivalIds = new HashSet<int>();
+        private readonly HashSet<int> repeatedIds = new HashSet<int>();
+        private readonly HashSet<int> repeatedExits = new HashSet<int>();
         private uint admissions;
         private SafeWaitHandle primaryThread;
         private bool membershipVerified;
@@ -170,8 +173,11 @@ namespace ClaudeGuardNative
 
         public uint GetActiveProcessCount()
         {
+            long begin = Stopwatch.GetTimestamp();
             ObserveMembers();
-            return ReadAccounting().ActiveProcesses;
+            Accounting totals = ReadAccounting();
+            LogAccounting("Job.Census", totals, begin);
+            return totals.ActiveProcesses;
         }
 
         private Accounting ReadAccounting()
@@ -197,46 +203,112 @@ namespace ClaudeGuardNative
             }
         }
 
+        private void LogAccounting(string operation, Accounting counts, long begin)
+        {
+            if (!GuardRunLog.Recording) return;
+            int unopened = 0, resolved = 0;
+            foreach (var member in members)
+                if (member.Value == null)
+                {
+                    ++unopened;
+                    if (HasUniqueExit(member.Key)) ++resolved;
+                }
+            GuardRunLog.Write(operation, "active=" + counts.ActiveProcesses + " total=" + counts.TotalProcesses +
+                " admissions=" + admissions + " distinctExits=" + exitedProcessIds.Count +
+                " repeatedIds=" + repeatedIds.Count + " pinned=" + (members.Count - unopened) +
+                " unopened=" + unopened + " uniqueReceipts=" + resolved + " ms=" +
+                (Stopwatch.GetTimestamp() - begin) * 1000L / Stopwatch.Frequency);
+        }
+
+        private bool HasUniqueExit(int id)
+        {
+            return id > 0 && arrivalIds.Contains(id) && !repeatedIds.Contains(id) &&
+                exitedProcessIds.Contains(id) && !repeatedExits.Contains(id);
+        }
+
+        private bool Settled(uint active, uint total, bool rootSignaled, int rootId, bool portDrained)
+        {
+            if (!portDrained || active != 0 || !rootSignaled || total == 0 || admissions > total) return false;
+            if (total == admissions)
+            {
+                // Zero active members alone is insufficient. Each open handle
+                // must signal. An unopened identity needs its own unambiguous
+                // private-port exit. Reuse elsewhere is irrelevant to that proof.
+                bool complete = true;
+                foreach (var entry in members)
+                    if (entry.Value != null || !HasUniqueExit(entry.Key)) { complete = false; break; }
+                if (complete) return true;
+            }
+            // Retain the lost-arrival path only if distinct private-port exits
+            // account for every process charged to this job, including its root.
+            if (exitedProcessIds.Count != total || !exitedProcessIds.Contains(rootId)) return false;
+            foreach (var member in members)
+                if (member.Value != null || !exitedProcessIds.Contains(member.Key) ||
+                    repeatedIds.Contains(member.Key)) return false;
+            return true;
+        }
+
+        // A final read closes the gap after the last sleep. No extra stop or grace period.
+        private static bool PollConfirmation(int limit, Func<long> elapsed, Action stop,
+            Func<bool, bool> sample, Action<int> pause)
+        {
+            do
+            {
+                stop();
+                if (sample(false)) return true;
+                long left = limit - elapsed();
+                if (left <= 0) break;
+                pause((int)Math.Min(20L, left));
+            } while (elapsed() < limit);
+            return sample(true);
+        }
+
         public void StopAndConfirm(int milliseconds)
         {
+            long begin = Stopwatch.GetTimestamp();
             Stopwatch clock = Stopwatch.StartNew();
-            Accounting counts;
-            do
+            Accounting counts = new Accounting();
+            int probes = 0;
+            long firstZero = -1;
+            bool final = false, drained = false, rootSignaled = false;
+            bool confirmed = PollConfirmation(milliseconds, () => clock.ElapsedMilliseconds, () =>
             {
                 if (!TerminateJobObject(job, 1)) throw LastError("terminate the guarded CLI job");
                 if (!membershipVerified) throw new InvalidOperationException("Windows did not verify CLI job membership.");
-                ObserveMembers();
+            }, last =>
+            {
+                final = last;
+                probes++;
+                drained = ObserveMembers();
                 counts = ReadAccounting();
-                // Windows can decrement ActiveProcesses before a process handle signals. Delivery
-                // of NEW_PROCESS is also best effort. Require both independent forms of evidence.
-                if (counts.ActiveProcesses == 0 && counts.TotalProcesses == admissions && members.Count == 0) return;
-                if (HasCompleteExitReceipts(counts)) return;
-                Thread.Sleep(20);
-            } while (clock.ElapsedMilliseconds < milliseconds);
+                if (counts.ActiveProcesses == 0 && firstZero < 0) firstZero = clock.ElapsedMilliseconds;
+                rootSignaled = Root != null && Root.WaitForExit(0);
+                return Settled(counts.ActiveProcesses, counts.TotalProcesses,
+                    rootSignaled, Root == null ? 0 : Root.Id, drained);
+            }, Thread.Sleep);
+            if (GuardRunLog.Recording)
+            {
+                int waiting = 0, unique = 0;
+                foreach (var member in members)
+                    if (member.Value != null)
+                    {
+                        waiting++;
+                        if (HasUniqueExit(member.Key)) unique++;
+                    }
+                GuardRunLog.Write("Job.ExitProof", "probes=" + probes + " final=" + final +
+                    " firstZeroMs=" + firstZero + " drained=" + drained + " rootSignaled=" + rootSignaled +
+                    " waitTimeouts=" + waiting + " pinnedUniqueReceipts=" + unique);
+            }
+            LogAccounting(confirmed ? "Job.Confirmed" : "Job.Unconfirmed", counts, begin);
+            if (confirmed) return;
             throw new TimeoutException(String.Format(
                 "Windows did not confirm exit of every guarded process (active={0}, total={1}, arrival notices={2}, distinct exit notices={3}, pending identities={4}).",
                 counts.ActiveProcesses, counts.TotalProcesses, admissions, exitedProcessIds.Count, members.Count));
         }
 
-        private bool HasCompleteExitReceipts(Accounting counts)
+        private bool ObserveMembers()
         {
-            // New-process notifications can be lost, and opening an observed process may be denied.
-            // Distinct exits on this private job's port must account for every charged process.
-            // PID reuse and duplicate packets can only reduce the number of distinct IDs.
-            if (counts.ActiveProcesses != 0 || counts.TotalProcesses == 0 || admissions > counts.TotalProcesses ||
-                exitedProcessIds.Count != counts.TotalProcesses || Root == null ||
-                !exitedProcessIds.Contains(Root.Id) || !Root.WaitForExit(0)) return false;
-            foreach (KeyValuePair<int, SafeWaitHandle> member in members)
-            {
-                // ObserveMembers has removed every signaled handle. A null entry means we could
-                // not open the process, so its own authenticated exit notification is required.
-                if (member.Value != null || !exitedProcessIds.Contains(member.Key)) return false;
-            }
-            return true;
-        }
-
-        private void ObserveMembers()
-        {
+            bool drained = false;
             // Cap each drain so continuous child creation cannot starve the VPN monitor.
             for (int i = 0; i < 1024; i++)
             {
@@ -244,18 +316,20 @@ namespace ClaudeGuardNative
                 IntPtr key, data;
                 if (!GetQueuedCompletionStatus(port, out message, out key, out data, 0))
                 {
-                    if (Marshal.GetLastWin32Error() == WaitTimeout) break;
+                    if (Marshal.GetLastWin32Error() == WaitTimeout) { drained = true; break; }
                     throw LastError("read guarded CLI process notifications");
                 }
                 if (key != new IntPtr(1)) throw new InvalidOperationException("Unexpected CLI job notification source.");
                 if (message == JobObjectMsgExitProcess || message == JobObjectMsgAbnormalExitProcess)
                 {
-                    if (data != IntPtr.Zero) exitedProcessIds.Add(data.ToInt32());
+                    if (data != IntPtr.Zero && !exitedProcessIds.Add(data.ToInt32()))
+                        repeatedExits.Add(data.ToInt32());
                     continue;
                 }
                 if (message != JobObjectMsgNewProcess) continue;
                 int id = data.ToInt32();
                 checked { admissions++; }
+                if (!arrivalIds.Add(id)) repeatedIds.Add(id);
                 if (!members.ContainsKey(id)) members.Add(id, null);
             }
 
@@ -296,6 +370,8 @@ namespace ClaudeGuardNative
                 member.Dispose();
                 members.Remove(id);
             }
+            // Reaching the batch cap is not an empty-port observation.
+            return drained;
         }
 
         public void Dispose()

@@ -18,14 +18,14 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: AssemblyTitle("Claude Guard Native Setup")]
 [assembly: AssemblyProduct("Claude Guard Native")]
-[assembly: AssemblyVersion("2.1.10.0")]
-[assembly: AssemblyFileVersion("2.1.10.0")]
+[assembly: AssemblyVersion("2.1.24.0")]
+[assembly: AssemblyFileVersion("2.1.24.0")]
 
 namespace ClaudeGuardSetup
 {
     internal static class Installer
     {
-        private const string VersionText = "2.1.10";
+        private const string VersionText = "2.1.24";
         private const string Title = "Claude Guard Native " + VersionText;
         private const string Gui = "ClaudeGuardNative-" + VersionText + "-x64.exe";
         private const string ConsoleFile = "ClaudeGuardNativeConsole-" + VersionText + "-x64.exe";

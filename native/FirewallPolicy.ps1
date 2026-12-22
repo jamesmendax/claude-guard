@@ -160,37 +160,81 @@ function Get-GuardFirewallFilters($Rules, [Func[bool]]$MonitorStopRequested, [sw
     $filters
 }
 
-function Get-GuardRecordedActiveRules([string[]]$Names, [Func[bool]]$MonitorStopRequested) {
+function Get-GuardActiveRuleQuery([string[]]$Query, [switch]$AllowMissing) {
+    if (!$AllowMissing) {
+        Get-NetFirewallRule -PolicyStore ActiveStore -Name $Query -ErrorAction Stop
+        return
+    }
+
+    # A deleted recorded name is recoverable. Provider failures are not.
+    $queryErrors = @()
+    $results = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name $Query -ErrorAction SilentlyContinue -ErrorVariable queryErrors)
+    foreach ($queryError in $queryErrors) {
+        if ($queryError.FullyQualifiedErrorId -ne 'CmdletizationQuery_NotFound_InstanceID,Get-NetFirewallRule') {
+            throw $queryError
+        }
+    }
+    $results
+}
+
+function Get-GuardRecordedActiveRules([string[]]$Names, [Func[bool]]$MonitorStopRequested, [switch]$AllowMissing) {
     if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
+    if (!$Names.Count) { return }
     $wanted = [Collections.Generic.HashSet[string]]::new($Names, [StringComparer]::OrdinalIgnoreCase)
+    if ($wanted.Count -ne $Names.Count) {
+        throw [IO.InvalidDataException]::new('Unexpected duplicate recorded firewall membership.')
+    }
     $generations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($name in $Names) {
         if ($name -cnotmatch '^(ClaudeGuardNative-Block-[a-f0-9]{32})-[0-9]+$') {
-            return @(Get-NetFirewallRule -PolicyStore ActiveStore -Name $Names -ErrorAction Stop)
+            # Retain exact lookups when the recorded membership includes legacy names.
+            $generations.Clear()
+            break
         }
         $null = $generations.Add($Matches[1] + '-*')
     }
-    if ($generations.Count -lt $Names.Count) {
-        try {
-            # One provider query for a multi-generation installation. Never
-            # turn wildcard matches into extra policy members.
-            $patterns = if ($generations.Count -gt 1) { 'ClaudeGuardNative-Block-*' } else { [string[]]$generations }
-            $selected = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name ([string[]]$patterns) -ErrorAction Stop |
-                Where-Object { $wanted.Contains([string]$_.Name) })
-        } catch {
-            $selected = @()
-            if ($ExecutionContext.SessionState.PSVariable.GetValue('RecordGuardRun')) {
-                [ClaudeGuardNative.GuardRunLog]::Write('Rules.Fallback', "expected=$($Names.Count) hr=$($_.Exception.GetBaseException().HResult)")
+    if ($generations.Count -and ($AllowMissing -or $generations.Count -lt $Names.Count)) {
+        # One query for one generation or for the Guard namespace. Wildcard
+        # matches outside the exact recorded membership supply no evidence.
+        $pattern = if ($generations.Count -gt 1) { 'ClaudeGuardNative-Block-*' } else { [string[]]$generations }
+        $found = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $selected = [Collections.Generic.List[object]]::new()
+        foreach ($rule in @(Get-GuardActiveRuleQuery $pattern -AllowMissing)) {
+            $identity = [string]$rule.Name
+            if (!$wanted.Contains($identity)) {
+                if ($rule -is [Microsoft.Management.Infrastructure.CimInstance]) { $rule.Dispose() }
+                continue
             }
+            if (!$found.Add($identity)) {
+                throw [IO.InvalidDataException]::new('Windows returned an ambiguous effective firewall rule.')
+            }
+            $selected.Add($rule)
         }
         if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
-        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($rule in $selected) {
-            if (!$seen.Add([string]$rule.Name)) { throw 'Windows returned an ambiguous effective firewall rule.' }
-        }
-        if ($selected.Count -eq $Names.Count) { return $selected }
+        if ($AllowMissing -or $selected.Count -eq $Names.Count) { return $selected }
     }
-    Get-NetFirewallRule -PolicyStore ActiveStore -Name $Names -ErrorAction Stop
+
+    # Read the complete requested membership again after an incomplete strict
+    # wildcard read. Keep every provider query within its exact-name quota.
+    $selected = [Collections.Generic.List[object]]::new()
+    $batchSize = 16
+    for ($offset = 0; $offset -lt $Names.Count; $offset += $batchSize) {
+        if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
+        $last = [Math]::Min($offset + $batchSize, $Names.Count) - 1
+        [string[]]$batch = $Names[$offset..$last]
+        $remaining = [Collections.Generic.HashSet[string]]::new($batch, [StringComparer]::OrdinalIgnoreCase)
+        foreach ($rule in @(Get-GuardActiveRuleQuery $batch -AllowMissing:$AllowMissing)) {
+            if (!$remaining.Remove([string]$rule.Name)) {
+                throw [IO.InvalidDataException]::new('Windows returned an unexpected or ambiguous effective firewall rule.')
+            }
+            $selected.Add($rule)
+        }
+        if (!$AllowMissing -and $remaining.Count) {
+            throw [IO.InvalidDataException]::new('Windows is missing a recorded firewall rule.')
+        }
+    }
+    if ($MonitorStopRequested) { Assert-GuardStudioRunActive $MonitorStopRequested }
+    $selected
 }
 
 function Get-GuardFirewallKey([string]$Alias, [string]$Program, [string]$Package, [string]$RemoteAddress) {
@@ -332,23 +376,13 @@ function Get-GuardReusableRules($Specifications, [string[]]$CandidateNames) {
     $required = Get-GuardFirewallRequirements $Specifications
     if (!$required.Count) { return }
 
-    # Parts of a saved generation may have been deleted. Other provider errors
-    # mean the effective store could not be read and must abort the update.
-    $queryErrors = @()
-    $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name $names -ErrorAction SilentlyContinue -ErrorVariable queryErrors)
-    foreach ($queryError in $queryErrors) {
-        if ($queryError.FullyQualifiedErrorId -ne 'CmdletizationQuery_NotFound_InstanceID,Get-NetFirewallRule') {
-            throw $queryError
-        }
-    }
-    $candidates = @($rules | Group-Object Name | Where-Object Count -EQ 1 |
-        ForEach-Object { $_.Group[0] } | Where-Object Name -In $names)
+    $candidates = @(Get-GuardRecordedActiveRules $names -AllowMissing)
     if (!$candidates.Count) { return }
-    $filters = Get-GuardFirewallFilters $candidates
+    $filters = Get-GuardFirewallFilters $candidates -Effective
     foreach ($rule in $candidates) {
         try {
             $key = Get-GuardEffectiveRuleKey $rule $filters $required
-        } catch {
+        } catch [IO.InvalidDataException] {
             continue
         }
         if ($required.ContainsKey($key)) {

@@ -1,7 +1,7 @@
 # Documentation addresses in the fixtures are synthetic and do not identify a live exit.
 #Requires -Version 5.1
 [CmdletBinding()]
-param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.10-x64.exe'))
+param([string]$ConsoleExe = (Join-Path $PSScriptRoot '.build\ClaudeGuardNativeConsole-2.1.24-x64.exe'))
 
 $ErrorActionPreference = 'Stop'
 

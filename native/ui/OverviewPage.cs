@@ -40,7 +40,7 @@ namespace ClaudeGuardNative
             return (mode == "Launch" || mode == "Adopt") && result != null && result.Ok && result.SessionMonitored &&
                 result.ShutdownStatus != "Unconfirmed" && !result.ProcessIdentityFailure &&
                 Is(result.Route, "VPN route verified") && Is(result.Firewall, "Effective blocks verified") &&
-                (Is(result.ExitStatus, "Verified") || Is(result.ExitStatus, "Disabled")) &&
+                (Is(result.ExitStatus, "Verified") || Is(result.ExitStatus, "Disabled") || Is(result.ExitStatus, "Retrying")) &&
                 (String.IsNullOrEmpty(result.ProxyIssue) || Is(result.ProxyIssue, "None"));
         }
 
@@ -77,6 +77,8 @@ namespace ClaudeGuardNative
             // There is no generic Internet test. A local route or adapter name is
             // not evidence of connectivity. A failed probe is not proof of an outage.
             string label = UiStrings.T("Exit connectivity", "出口连通性");
+            if (Is(r.ExitStatus, "Retrying"))
+                return new GuardReading(label, UiStrings.T("Retrying", "\u6b63\u5728\u91cd\u8bd5"), NodeTone.Warn);
             if (Is(r.ExitStatus, "Verified") || (Is(r.ExitStatus, "Policy mismatch") &&
                 (!String.IsNullOrWhiteSpace(r.ExitMaskedIp) || !String.IsNullOrWhiteSpace(r.ExitIp))))
                 return new GuardReading(label, UiStrings.T("Target reached", "目标可达"), NodeTone.Ok);
@@ -92,6 +94,8 @@ namespace ClaudeGuardNative
         private static GuardReading Policy(GuardResult r)
         {
             string label = UiStrings.T("Exit verification", "出口核验");
+            if (Is(r.ExitStatus, "Retrying"))
+                return new GuardReading(label, UiStrings.T("Awaiting proof", "\u7b49\u5019\u6838\u9a8c"), NodeTone.Warn);
             if (Is(r.ExitStatus, "Policy mismatch"))
                 return new GuardReading(label, UiStrings.T("Mismatch", "策略不匹配"), NodeTone.Danger);
             if (Is(r.ExitStatus, "Probe failed"))
@@ -1011,7 +1015,14 @@ namespace ClaudeGuardNative
             // Loading / Guarding state
             if (!idle)
             {
-                if (monitored)
+                if (monitored && r.ExitStatus == "Retrying")
+                {
+                    headline.Text = UiStrings.T("Rechecking the exit", "\u6b63\u5728\u91cd\u65b0\u6838\u9a8c\u51fa\u53e3");
+                    subtitle.Text = UiStrings.T("The current session is still running. Guard needs a fresh reply within 90 seconds of the last verified sample.",
+                        "\u5f53\u524d\u4f1a\u8bdd\u4ecd\u5728\u8fd0\u884c\u3002\u4ece\u4e0a\u6b21\u901a\u8fc7\u6838\u9a8c\u7684\u53d6\u6837\u65f6\u95f4\u8d77\uff0c90 \u79d2\u5185\u5fc5\u987b\u6536\u5230\u65b0\u7684\u6709\u6548\u56de\u4fe1\u3002");
+                    SetChip(NodeTone.Warn, UiStrings.T("Retrying", "\u6b63\u5728\u91cd\u8bd5"));
+                }
+                else if (monitored)
                 {
                     headline.Text = r.AdoptedSession
                         ? UiStrings.T("Guarding the existing Claude session", "正在守护已有的 Claude 会话")
@@ -1374,6 +1385,12 @@ namespace ClaudeGuardNative
                 valExitMain.Text = UiStrings.TranslateStatus(r.ExitStatus);
                 valExitMain.Foreground = BrushFrom("#C92C1A");
                 valExitSub.Text = String.IsNullOrWhiteSpace(shownIp) ? "" : shownIp;
+            }
+            else if (r.ExitStatus == "Retrying")
+            {
+                valExitMain.Text = UiStrings.T("Retrying", "\u6b63\u5728\u91cd\u8bd5");
+                valExitMain.Foreground = BrushFrom("#B45309");
+                valExitSub.Text = UiStrings.T("Waiting for a new reply", "\u7b49\u5019\u65b0\u7684\u56de\u4fe1");
             }
             else if (exitMissing)
             {

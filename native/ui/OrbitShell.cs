@@ -20,7 +20,7 @@ namespace ClaudeGuardNative
         {
             None, Pending, Stale, StopUnknown, Stopped, Identity, Busy, Proxy, Adapter, Route, ExitMismatch,
             ExitExpired, LocalExpired, RuleExpired, LocalProof, ChangedPolicy, ProbeInterrupted, Monitor,
-            ExitTimeout, LaunchDeadline, ExitMissing, Firewall, Approval, Region, Zone, Client, Startup, Missing, Other
+            ExitTimeout, LaunchDeadline, ExitMissing, Firewall, Approval, Region, Zone, Client, Startup, Missing, Other, Retrying
         }
 
         private sealed class OrbitEntry
@@ -732,6 +732,7 @@ namespace ClaudeGuardNative
                 return OrbitIssue.LaunchDeadline;
             if (r.ExitFailureStage == "Deadline" && !String.IsNullOrEmpty(r.AdmissionTiming) &&
                 !r.AdoptedSession && r.ShutdownStatus == "NotAttempted") return OrbitIssue.LaunchDeadline;
+            if (r.ExitStatus == "Retrying" && r.SessionMonitored) return OrbitIssue.Retrying;
             if (r.ExitStatus == "Probe failed") return OrbitIssue.ExitTimeout;
             if (r.ShutdownStatus == "Confirmed" && !r.Ok) return OrbitIssue.Stopped;
             if (r.GuardReason == "capacity") return OrbitIssue.Busy;
@@ -777,6 +778,7 @@ namespace ClaudeGuardNative
                 case OrbitIssue.Route: return OrbitT("Guard could not verify the VPN route. Open protection details to review the connection.", "Guard \u65e0\u6cd5\u786e\u8ba4 VPN \u8def\u7ebf\u3002\u8bf7\u6253\u5f00\u9632\u62a4\u8be6\u60c5\u67e5\u770b\u8fde\u63a5\u3002");
                 case OrbitIssue.ExitMismatch: return OrbitT("The network exit did not match the saved rules. Review the connection before launching.", "\u7f51\u7edc\u51fa\u53e3\u4e0e\u4fdd\u5b58\u7684\u89c4\u5219\u4e0d\u7b26\u3002\u8bf7\u5148\u6838\u5bf9\u8fde\u63a5\u518d\u542f\u52a8\u3002");
                 case OrbitIssue.LaunchDeadline: return OrbitT("The startup checks took too long. Guard kept the app closed.", "\u542f\u52a8\u68c0\u67e5\u8017\u65f6\u8fc7\u957f\uff0cGuard \u6ca1\u6709\u653e\u884c\u3002");
+                case OrbitIssue.Retrying: return OrbitT("The session is still running. Guard is rechecking the exit within 90 seconds of the last verified sample.", "\u4f1a\u8bdd\u4ecd\u5728\u8fd0\u884c\u3002Guard \u6b63\u5728\u91cd\u65b0\u6838\u9a8c\u51fa\u53e3\uff0c\u4ece\u4e0a\u6b21\u901a\u8fc7\u6838\u9a8c\u7684\u53d6\u6837\u65f6\u95f4\u8d77\u6700\u591a\u7b49 90 \u79d2\u3002");
                 case OrbitIssue.ExitTimeout: return OrbitT("Guard could not verify the network exit. Check the connection and try again.", "Guard \u65e0\u6cd5\u6838\u5b9e\u7f51\u7edc\u51fa\u53e3\u3002\u8bf7\u68c0\u67e5\u8fde\u63a5\u540e\u518d\u8bd5\u3002");
                 case OrbitIssue.ExitMissing: return OrbitT("Exit verification is required. Review the exit policy and check again.", "\u9700\u8981\u6838\u5b9e\u7f51\u7edc\u51fa\u53e3\u3002\u8bf7\u67e5\u770b\u51fa\u53e3\u89c4\u5219\u540e\u518d\u68c0\u67e5\u3002");
                 case OrbitIssue.Firewall: return OrbitT("Firewall coverage has not been verified. Open protection details to review the rules.", "\u9632\u706b\u5899\u7684\u4fdd\u62a4\u8303\u56f4\u5c1a\u672a\u6838\u5b9e\u3002\u8bf7\u6253\u5f00\u9632\u62a4\u8be6\u60c5\u67e5\u770b\u89c4\u5219\u3002");
@@ -1043,6 +1045,7 @@ namespace ClaudeGuardNative
         {
             switch (lastResult.ExitStatus)
             {
+                case "Retrying": return 3;
                 case "Verified": return 1;
                 case "Policy mismatch": return -2;
                 case "Probe failed": return -1;
@@ -1371,6 +1374,9 @@ namespace ClaudeGuardNative
             rows.Children.Add(OrbitLineContents("Desktop", OrbitT("How it opens", "\u6253\u5f00\u65b9\u5f0f"), mode, null, false));
             var zone = OrbitAddRow(rows, "SessionZone", "Activity", OrbitT("Session time zone", "\u672c\u6b21\u4f7f\u7528\u7684\u65f6\u533a"),
                 OrbitT("Review the time zone in system settings", "\u5728\u7cfb\u7edf\u8bbe\u7f6e\u67e5\u770b\u65f6\u533a\u9009\u9879"), delegate { NavigateOrbit(3); });
+            OrbitAddRow(rows, "DesktopUpdateSettings", "Check", OrbitT("Desktop updates", "\u684c\u9762\u5e94\u7528\u66f4\u65b0"),
+                OrbitT("Update now or manage automatic updates", "\u7acb\u5373\u66f4\u65b0\u6216\u7ba1\u7406\u81ea\u52a8\u66f4\u65b0"),
+                delegate { OrbitShow(OrbitPage.Settings); });
             var actions = new StackPanel { Orientation = Orientation.Horizontal };
             actions.Children.Add(OrbitLink("Details", OrbitPageName(OrbitPage.Details), "Next", OrbitDetailsPage));
             actions.Children.Add(OrbitRecheck());
@@ -1689,9 +1695,81 @@ namespace ClaudeGuardNative
             return OrbitT("Guard could not read the sign-in setting.", "Guard 无法读取登录启动设置。");
         }
 
+        private void OrbitDesktopUpdates(StackPanel body)
+        {
+            var rows = new StackPanel();
+            var card = OrbitCard(rows);
+            card.Margin = new Thickness(0, 0, 0, 14);
+            body.Children.Add(card);
+
+            var state = OrbitText("", 16, OrbitSlate, false);
+            OrbitIdentify(state, "DesktopUpdateStatus");
+            rows.Children.Add(OrbitLineContents("Check",
+                OrbitT("Claude Desktop updates", "Claude Desktop \u66f4\u65b0"), state, null, false));
+            OrbitDivide(rows);
+
+            var actions = new WrapPanel { Margin = new Thickness(21, 12, 18, 8) };
+            rows.Children.Add(actions);
+            var updateNow = OrbitPill("DesktopUpdateNow", OrbitT("Update now", "\u7acb\u5373\u66f4\u65b0"),
+                "Check", true, delegate { OrbitRequestDesktopUpdate(null); });
+            updateNow.MinHeight = 44;
+            updateNow.Padding = new Thickness(17, 4, 17, 4);
+            updateNow.Margin = new Thickness(0, 0, 20, 8);
+            updateNow.VerticalAlignment = VerticalAlignment.Center;
+            actions.Children.Add(updateNow);
+
+            var preferences = new StackPanel
+            {
+                Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            actions.Children.Add(preferences);
+            string label = OrbitT("Automatic updates", "\u81ea\u52a8\u66f4\u65b0");
+            var caption = OrbitText(label, 16, OrbitInk, true);
+            caption.Margin = new Thickness(0, 0, 10, 0);
+            preferences.Children.Add(caption);
+            var tabs = OrbitTabs(preferences);
+            string onText = OrbitT("On", "\u5f00");
+            string offText = OrbitT("Off", "\u5173");
+            var on = OrbitTab(tabs, "DesktopAutoUpdateOn", onText,
+                delegate { OrbitRequestDesktopUpdate(true); });
+            var off = OrbitTab(tabs, "DesktopAutoUpdateOff", offText,
+                delegate { OrbitRequestDesktopUpdate(false); });
+            on.Height = off.Height = 34;
+            on.MinWidth = off.MinWidth = 52;
+            on.Padding = off.Padding = new Thickness(13, 0, 13, 0);
+            AutomationProperties.SetLabeledBy(on, caption);
+            AutomationProperties.SetLabeledBy(off, caption);
+            AutomationProperties.SetHelpText(on,
+                OrbitT("Turn on automatic updates for Claude Desktop", "\u5f00\u542f Claude Desktop \u81ea\u52a8\u66f4\u65b0"));
+            AutomationProperties.SetHelpText(off,
+                OrbitT("Turn off automatic updates for Claude Desktop", "\u5173\u95ed Claude Desktop \u81ea\u52a8\u66f4\u65b0"));
+
+            orbitBindings.Add(delegate
+            {
+                bool? automatic = DesktopAutoUpdateEnabled();
+                state.Text = DesktopUpdateStateText() ?? String.Empty;
+                caption.Text = automatic.HasValue ? label : label +
+                    OrbitT(" (not verified)", "\uff08\u672a\u6838\u5b9e\uff09");
+                updateNow.IsEnabled = DesktopUpdateActionAllowed(true);
+                on.IsEnabled = off.IsEnabled = DesktopUpdateActionAllowed(false);
+                OrbitMarkTab(on, automatic == true, onText, automatic == true ? "Good" : null);
+                OrbitMarkTab(off, automatic == false, offText, automatic == false ? "Good" : null);
+            });
+        }
+
+        private void OrbitRequestDesktopUpdate(bool? automatic)
+        {
+            if (!DesktopUpdateActionAllowed(!automatic.HasValue)) return;
+            if (automatic.HasValue && DesktopAutoUpdateEnabled() == automatic) return;
+            RequestDesktopUpdateAction(automatic);
+            OrbitUpdate();
+        }
+
         private void OrbitSettings(StackPanel body)
         {
             OrbitHeader(body, OrbitPage.Settings, orbitStartupReader());
+            OrbitDesktopUpdates(body);
             var rows = OrbitGroup(body);
             OrbitAddRow(rows, "System", "Settings", OrbitPageName(OrbitPage.System),
                 OrbitT("Time zone, firewall, shortcuts and maintenance", "\u65f6\u533a\u3001\u9632\u706b\u5899\u3001\u5feb\u6377\u65b9\u5f0f\u548c\u7ef4\u62a4"), delegate { NavigateOrbit(3); });

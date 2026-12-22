@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -240,13 +241,90 @@ namespace ClaudeGuardNative
         public static PendingCoverage BeginCoverage(string[] names, string[] aliases, string[] programs,
             string[] packages, string[] remotes, bool[] enforced, Func<bool> monitorStopRequested, int segment)
         {
+            return BeginCoverage(names, aliases, programs, packages, remotes, enforced,
+                monitorStopRequested, segment, false);
+        }
+
+        public static PendingCoverage BeginCoverage(string[] names, string[] aliases, string[] programs,
+            string[] packages, string[] remotes, bool[] enforced, Func<bool> monitorStopRequested, int segment, bool wantMap)
+        {
             if (segment < 0 || segment > 2) return null;
             try
             {
                 if (monitorStopRequested != null && monitorStopRequested()) return null;
-                return new PendingCoverage(Pack(names, aliases, programs, packages, remotes, enforced), segment);
+                return new PendingCoverage(Pack(names, aliases, programs, packages, remotes, enforced), segment, wantMap);
             }
             catch (Exception) { return null; }
+        }
+
+        // A prepared result and its rule membership travel on the same authenticated
+        // connection. The latter contains no timestamps, provider objects or verdicts.
+        // Bind the ordered names to this request, including all legacy scopes. An
+        // absent or unsupported map simply leaves full local verification available.
+        private static byte[] ExportMembership(Hashtable source, string contract, string[] names)
+        {
+            if (source == null || names.Length < 32) return null;
+            Hashtable copy = SessionFirewall.CopyMap(contract, source);
+            var keys = (Hashtable)copy["KeysById"];
+            var required = (Hashtable)copy["Required"];
+            if (keys.Count != names.Length) return null;
+            using (var data = new MemoryStream())
+            using (var writer = new BinaryWriter(data, Utf8))
+            {
+                WriteValue(writer, contract, 64);
+                foreach (string name in names)
+                {
+                    string key = keys[name] as string;
+                    if (String.IsNullOrEmpty(key) || key.Split((char)31).Length != 4) return null;
+                    WriteValue(writer, key, 34000);
+                    writer.Write((byte)(!required.ContainsKey(key) ? 0 : (bool)required[key] ? 1 : 2));
+                }
+                return data.Length <= MaxBytes ? data.ToArray() : null;
+            }
+        }
+
+        private static Hashtable ImportMembership(byte[] data, byte[] snapshot, string contract)
+        {
+            if (data == null || data.Length == 0 || data.Length > MaxBytes ||
+                String.IsNullOrEmpty(contract) || contract.Length != 64) return null;
+            string[] names;
+            PSObject[] scopes;
+            Unpack(snapshot, out names, out scopes);
+            var keys = new Hashtable(StringComparer.OrdinalIgnoreCase);
+            var required = new Hashtable(StringComparer.OrdinalIgnoreCase);
+            var flags = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+            using (var reader = new BinaryReader(new MemoryStream(data, false), Utf8))
+            {
+                using (var hash = SHA256.Create())
+                    if (ReadValue(reader, 64) != BitConverter.ToString(hash.ComputeHash(snapshot)).Replace("-", ""))
+                        return null;
+                foreach (string name in names)
+                {
+                    string key = ReadValue(reader, 34000);
+                    byte flag = reader.ReadByte(), prior;
+                    if (flag > 2 || key.Split((char)31).Length != 4 ||
+                        (flags.TryGetValue(key, out prior) && prior != flag)) return null;
+                    flags[key] = flag;
+                    keys.Add(name, key);
+                    if (flag != 0) required[key] = flag == 1;
+                }
+                if (reader.BaseStream.Position != reader.BaseStream.Length) return null;
+            }
+            foreach (PSObject spec in scopes)
+            {
+                string remote = (string)spec.Properties["RemoteAddress"].Value;
+                string key = String.Join("\u001f", (string)spec.Properties["Alias"].Value,
+                    (string)spec.Properties["Program"].Value, (string)spec.Properties["Package"].Value,
+                    String.IsNullOrEmpty(remote) ? "Any" : remote);
+                if (!required.ContainsKey(key) || (bool)required[key] != (bool)spec.Properties["RequireEnforced"].Value)
+                    return null;
+            }
+            Hashtable map = SessionFirewall.CopyMap(contract, new Hashtable {
+                { "Contract", contract }, { "KeysById", keys }, { "Required", required }
+            });
+            // The serial primary owns its own ReadAt, never the standby's clock.
+            map.Remove("PeerIdentityStart");
+            return map;
         }
 
         public sealed class PendingCoverage
@@ -258,6 +336,10 @@ namespace ClaudeGuardNative
             public string Outcome { get; private set; }
             public int ElapsedMs { get { return (int)Math.Min(999999L, age.ElapsedMilliseconds); } }
             public int BudgetMs { get { return completeWaitMs; } }
+            private int dispatchAgeMs = -1, replyAgeMs = -1, consumeAgeMs = -1;
+            public int DispatchAgeMs { get { return Volatile.Read(ref dispatchAgeMs); } }
+            public int ReplyAgeMs { get { return Volatile.Read(ref replyAgeMs); } }
+            public int ConsumeAgeMs { get { return Volatile.Read(ref consumeAgeMs); } }
             public void ReserveFallback(int budgetMs)
             {
                 // The live budget starts here, not when Complete starts polling.
@@ -280,15 +362,32 @@ namespace ClaudeGuardNative
             {
                 return Outcome == "Verified" && Interlocked.CompareExchange(ref startupClaimed, 1, 0) == 0;
             }
+            internal bool StartupMatches(byte[] current)
+            {
+                return Volatile.Read(ref startupClaimed) == 1 && Outcome == "Verified" &&
+                    VerifiedStart > 0 && current != null && snapshot != null &&
+                    current.Length == snapshot.Length && Matches(current, 0, snapshot);
+            }
             private long responseStart;
             private volatile bool policyRejected;
+            private volatile byte[] membership;
+
+            public Hashtable ConfirmedMembership(string contract)
+            {
+                // Complete already compared the entire new snapshot byte for byte.
+                if (Outcome != "Verified" || VerifiedStart <= 0 || Segment == 0) return null;
+                try { return ImportMembership(membership, snapshot, contract); }
+                catch (Exception) { return null; }
+            }
             private long verifiedStart;
 
             public long VerifiedStart { get { return Interlocked.Read(ref verifiedStart); } }
 
             internal PendingCoverage(byte[] snapshot) : this(snapshot, 0) { }
 
-            internal PendingCoverage(byte[] snapshot, int segment)
+            internal PendingCoverage(byte[] snapshot, int segment) : this(snapshot, segment, false) { }
+
+            internal PendingCoverage(byte[] snapshot, int segment, bool wantMap)
             {
                 byte op;
                 switch (segment)
@@ -304,16 +403,28 @@ namespace ClaudeGuardNative
                 // Do not duplicate a slow in-flight segment with an immediate full scan.
                 completeWaitMs = segment == 0 ? 6000 : 12000;
                 age = Stopwatch.StartNew();
-                response = Task.Factory.StartNew(() =>
+                var receipt = new TaskCompletionSource<bool>();
+                response = receipt.Task;
+                Task.Factory.StartNew(() =>
                 {
-                    long remaining = LifetimeMs - age.ElapsedMilliseconds;
-                    if (remaining <= 0) return false;
-                    long workerStarted;
-                    if (!Request(op, snapshot, out workerStarted, requestBudgetMs: (int)remaining,
-                        onRejected: delegate { policyRejected = true; })) return false;
-                    if (workerStarted <= 0) return false;
-                    responseStart = workerStarted;
-                    return true;
+                    try
+                    {
+                        Volatile.Write(ref dispatchAgeMs, ElapsedMs);
+                        long remaining = LifetimeMs - age.ElapsedMilliseconds;
+                        if (remaining <= 0) return;
+                        long workerStarted;
+                        Action<byte[]> save = null;
+                        if (wantMap && segment != 0) save = bytes => membership = bytes;
+                        Request(op, snapshot, out workerStarted, requestBudgetMs: (int)remaining,
+                            onRejected: delegate { policyRejected = true; }, onMap: save,
+                            onReceipt: started =>
+                            {
+                                responseStart = started;
+                                Volatile.Write(ref replyAgeMs, ElapsedMs);
+                                receipt.TrySetResult(true);
+                            });
+                    }
+                    finally { receipt.TrySetResult(false); }
                 }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
             }
 
@@ -321,6 +432,7 @@ namespace ClaudeGuardNative
                 string[] remotes, bool[] enforced, Func<bool> monitorStopRequested)
             {
                 if (Interlocked.Exchange(ref consumed, 1) != 0) return false;
+                Volatile.Write(ref consumeAgeMs, ElapsedMs);
 
                 var wait = Stopwatch.StartNew();
                 try
@@ -451,7 +563,8 @@ namespace ClaudeGuardNative
         }
 
         private static bool Request(byte op, byte[] payload, out long verifiedStart,
-            Func<bool> monitorStopRequested = null, int requestBudgetMs = RequestMs, Action onRejected = null)
+            Func<bool> monitorStopRequested = null, int requestBudgetMs = RequestMs, Action onRejected = null,
+            Action<byte[]> onMap = null, Action<long> onReceipt = null)
         {
             verifiedStart = 0;
             try
@@ -481,7 +594,8 @@ namespace ClaudeGuardNative
                         bool bound = Matches(reply, 1, Stamp.Value) && Matches(reply, 33, nonce);
                         bool verified = reply[0] == 1 && bound;
                         if (bound && timedCoverage && reply[0] == 2 && onRejected != null) onRejected();
-                        Transfer(pipe, new byte[] { 1 }, true, clock, budget);
+                        bool wantMap = verified && IsSegmentOperation(op) && onMap != null;
+                        Transfer(pipe, new byte[] { wantMap ? (byte)2 : (byte)1 }, true, clock, budget);
                         if (op == Shutdown) return verified && WaitForSingleObject(process, 2500) == 0;
                         if (!verified || WaitForSingleObject(process, 0) != 258) return false;
                         if (timedCoverage)
@@ -489,6 +603,22 @@ namespace ClaudeGuardNative
                             long started = BitConverter.ToInt64(reply, StandardReplyBytes);
                             if (started <= 0 || started > Stopwatch.GetTimestamp()) return false;
                             verifiedStart = started;
+                            // Publish the authenticated primary reply before optional data.
+                            // A missing or delayed map cannot cost a verified pass.
+                            if (onReceipt != null) onReceipt(started);
+                            if (wantMap)
+                            {
+                                var size = new byte[4];
+                                Transfer(pipe, size, false, clock, budget, monitorStopRequested);
+                                int length = BitConverter.ToInt32(size, 0);
+                                if (length > 0 && length <= MaxBytes)
+                                {
+                                    var map = new byte[length];
+                                    Transfer(pipe, map, false, clock, budget, monitorStopRequested);
+                                    onMap(map);
+                                }
+                                Transfer(pipe, new byte[] { 1 }, true, clock, budget);
+                            }
                         }
                         return true;
                     }
@@ -561,8 +691,9 @@ namespace ClaudeGuardNative
             return op == Coverage || op == RebuildCoverage || IsSegmentOperation(op);
         }
 
-        private static bool Verify(Runspace session, byte op, byte[] payload)
+        private static bool Verify(Runspace session, byte op, byte[] payload, out byte[] membership)
         {
+            membership = null;
             using (var shell = PowerShell.Create())
             {
                 shell.Runspace = session;
@@ -581,9 +712,38 @@ namespace ClaudeGuardNative
                     shell.AddCommand("Assert-GuardCoverage").AddParameter("Specifications", specs)
                         .AddParameter("RuleNames", names).AddParameter("Segment", segment).AddParameter("Contract", contract);
                     GuardEngine.Invoke(shell);
+                    if (segment != 0)
+                    {
+                        try
+                        {
+                            object raw = session.SessionStateProxy.GetVariable("GuardVerifiedRuleMap");
+                            membership = ExportMembership(PSObject.AsPSObject(raw).BaseObject as Hashtable, contract, names);
+                        }
+                        catch (Exception) { membership = null; }
+                    }
                 }
                 return true;
             }
+        }
+
+        // A client-free observation has no authenticated worker pipe. Read
+        // both groups now using the same validator, with no caller-supplied
+        // timestamps and no reusable pass/fail flags.
+        internal static long[] ReadObservationPair(Runspace session, byte[] payload)
+        {
+            if (session == null || payload == null) throw new ArgumentNullException();
+            byte[] scope = (byte[])payload.Clone();
+            var stamps = new long[4];
+            for (int group = 0; group < 2; group++)
+            {
+                byte[] map;
+                stamps[group * 2] = Stopwatch.GetTimestamp();
+                if (!Verify(session, group == 0 ? CoverageFirst : CoverageSecond, scope, out map) ||
+                    map == null || map.Length == 0)
+                    throw new InvalidOperationException("Unverified observation group.");
+                stamps[group * 2 + 1] = Stopwatch.GetTimestamp();
+            }
+            return stamps;
         }
 
         // Pipe handling is concurrent, but all verification and its runspace stay on one worker thread.
@@ -607,6 +767,7 @@ namespace ClaudeGuardNative
                 internal bool Finished;
                 internal bool Passed;
                 internal bool Rejected;
+                internal byte[] Membership;
 
                 internal Read(byte operation, byte[] payload)
                 {
@@ -694,8 +855,9 @@ namespace ClaudeGuardNative
                 return Math.Max(0L, SegmentIdleMs - SinceMilliseconds(segmentFinished));
             }
 
-            internal bool Check(byte op, byte[] payload, out long started, out bool rejected)
+            internal bool Check(byte op, byte[] payload, out long started, out bool rejected, out byte[] membership)
             {
+                membership = null;
                 started = 0;
                 rejected = false;
                 int budget = IsLive(op) ? SegmentRequestMs : RequestMs;
@@ -738,6 +900,7 @@ namespace ClaudeGuardNative
                         if (!Fresh(first.Started, maxAge) || (second != null && !Fresh(second.Started, maxAge)))
                             return false;
                         started = second == null ? first.Started : Math.Min(first.Started, second.Started);
+                        if (IsSegmentOperation(op)) membership = first.Membership;
                         return true;
                     }
                     finally
@@ -818,7 +981,7 @@ namespace ClaudeGuardNative
                     byte[] digest = null;
                     try
                     {
-                        passed = Verify(session, item.Operation, item.Payload);
+                        passed = Verify(session, item.Operation, item.Payload, out item.Membership);
                         if (passed && IsSegmentOperation(item.Operation))
                             using (var sha = SHA256.Create()) digest = sha.ComputeHash(item.Payload);
                     }
@@ -944,8 +1107,9 @@ namespace ClaudeGuardNative
                 bool ok = WaitForSingleObject(peer, 0) == 258 && (op == Shutdown || initialized.WaitOne(0));
                 long started = 0;
                 bool rejected = false;
+                byte[] membership = null;
                 if (ok && (coverage || op == Profiles))
-                    ok = queue.Check(op, payload, out started, out rejected);
+                    ok = queue.Check(op, payload, out started, out rejected, out membership);
 
                 bool timedCoverage = IsCoverageOperation(op);
                 byte[] reply = new byte[timedCoverage ? SegmentReplyBytes : StandardReplyBytes];
@@ -954,10 +1118,19 @@ namespace ClaudeGuardNative
                 Buffer.BlockCopy(header, 33, reply, 33, 16);
                 if (timedCoverage && reply[0] == 1)
                     Buffer.BlockCopy(BitConverter.GetBytes(started), 0, reply, StandardReplyBytes, sizeof(long));
-                Transfer(pipe, reply, true, Stopwatch.StartNew(), TransferMs);
-                // Disconnect discards unread Windows pipe data. Keep this instance until the client has the reply.
+                var send = Stopwatch.StartNew();
+                Transfer(pipe, reply, true, send, TransferMs);
+                // Acknowledge the verdict first. Only live readers without a
+                // mapping request a second, separately acknowledged transfer.
                 byte[] received = new byte[1];
-                Transfer(pipe, received, false, Stopwatch.StartNew(), TransferMs);
+                Transfer(pipe, received, false, send, TransferMs);
+                if (received[0] == 2 && reply[0] == 1 && IsSegmentOperation(op))
+                {
+                    int count = membership == null ? 0 : membership.Length;
+                    Transfer(pipe, BitConverter.GetBytes(count), true, send, TransferMs);
+                    if (count > 0) Transfer(pipe, membership, true, send, TransferMs);
+                    Transfer(pipe, received, false, send, TransferMs);
+                }
                 return op == Shutdown && reply[0] == 1 && received[0] == 1;
             }
         }

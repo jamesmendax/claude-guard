@@ -69,6 +69,29 @@ namespace ClaudeGuardNative
             return user;
         }
 
+        // The optional public policy is managed only after explicit enrolment.
+        internal static bool? ReadAutomatic()
+        {
+            string state = Inspect();
+            if (state == "manual") return true;
+            if (state == "guard-off") return false;
+            return null;
+        }
+        internal static void SetAutomatic(bool enabled)
+        {
+            if (!ReadAutomatic().HasValue)
+                throw new InvalidOperationException("No Guard-owned Desktop update setting.");
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(Path, true))
+            {
+                string before = State(key);
+                if ((before != "manual" && before != "guard-off") || before != Inspect())
+                    throw new InvalidOperationException("The existing policy changed.");
+                key.SetValue(Value, enabled ? 0 : 1, RegistryValueKind.DWord);
+            }
+            if (ReadAutomatic() != enabled)
+                throw new InvalidOperationException("The setting could not be verified.");
+        }
+
         internal static bool Enrolled(string state)
         {
             return state == "guard-off" || state == "manual" || state == "empty" || state == "guard-conflict";

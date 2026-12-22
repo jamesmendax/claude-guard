@@ -3,7 +3,7 @@
 param([string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
-$version = '2.1.10'
+$version = '2.1.24'
 $buildFolder = [IO.Path]::GetFullPath($OutputDirectory)
 $corePath = Join-Path $buildFolder 'NetworkCore.ps1'
 $coreFiles = @(
@@ -34,6 +34,7 @@ $compilerArguments = @(
     '/nologo', '/platform:x64', '/optimize+', '/warnaserror+', '/codepage:65001',
     "/reference:$automation",
     '/reference:System.Windows.Forms.dll',
+    '/reference:System.Runtime.Serialization.dll',
     '/reference:System.Drawing.dll',
     '/reference:System.Web.Extensions.dll',
     '/reference:System.Xaml.dll',
@@ -44,6 +45,7 @@ $compilerArguments = @(
     "/win32icon:$(Join-Path $PSScriptRoot 'assets\Orbit2.ico')",
     "/resource:$($corePath),NetworkCore.ps1",
     "/resource:$consentBuildPath,GuardConsentBuild",
+    "/resource:$(Join-Path $PSScriptRoot 'DesktopStore.ps1'),DesktopStore.ps1",
     "/resource:$(Join-Path $PSScriptRoot 'NativeGuard.ps1'),NativeGuard.ps1",
     "/resource:$(Join-Path $PSScriptRoot 'NativeSession.ps1'),NativeSession.ps1",
     "/resource:$(Join-Path $PSScriptRoot 'NativeDns.ps1'),NativeDns.ps1",
@@ -57,6 +59,12 @@ $compilerArguments = @(
     "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit3.png'),Orbit3.png",
     "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit3.ico'),Orbit3.ico",
     (Join-Path $PSScriptRoot 'Program.cs'),
+    (Join-Path $PSScriptRoot 'DesktopMaintenance.cs'),
+    (Join-Path $PSScriptRoot 'ServiceInventory.cs'),
+    (Join-Path $PSScriptRoot 'InventoryRound.cs'),
+    (Join-Path $PSScriptRoot 'ExitRecovery.cs'),
+    (Join-Path $PSScriptRoot 'IndependentExit.cs'),
+    (Join-Path $PSScriptRoot 'ui\DesktopUpdateActions.cs'),
     (Join-Path $PSScriptRoot 'GuardMutex.cs'),
     (Join-Path $PSScriptRoot 'WorkerVersionLock.cs'),
     (Join-Path $PSScriptRoot 'DesktopUpdatePolicy.cs'),

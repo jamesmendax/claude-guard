@@ -8,8 +8,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') { throw 'Use a fresh powershell.exe -STA process.' }
-$gui = Join-Path $BuildDirectory 'ClaudeGuardNative-2.1.10-x64.exe'
-$console = Join-Path $BuildDirectory 'ClaudeGuardNativeConsole-2.1.10-x64.exe'
+$gui = Join-Path $BuildDirectory 'ClaudeGuardNative-2.1.24-x64.exe'
+$console = Join-Path $BuildDirectory 'ClaudeGuardNativeConsole-2.1.24-x64.exe'
 if ($ScreenshotDirectory) {
     $ScreenshotDirectory = [IO.Path]::GetFullPath($ScreenshotDirectory)
     $null = [IO.Directory]::CreateDirectory($ScreenshotDirectory)

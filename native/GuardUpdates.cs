@@ -70,7 +70,7 @@ namespace ClaudeGuardNative
         {
             string state = DesktopUpdatePolicy.Inspect();
             if (!DesktopUpdatePolicy.Enrolled(state)) return null;
-            if (state != "guard-off")
+            if (state != "guard-off" && state != "manual")
                 throw new InvalidOperationException("Update protection is incomplete. Run --protect-updates before launching.");
             ConfigureCliEnvironment();
             // A standalone CLI has no embedded Desktop worker to protect.
@@ -79,7 +79,7 @@ namespace ClaudeGuardNative
             try
             {
                 if (gate.HasFolders && !gate.Locked) gate.Set(true);
-                if (DesktopUpdatePolicy.Inspect() != "guard-off")
+                if (DesktopUpdatePolicy.Inspect() != state)
                     throw new InvalidOperationException("Desktop update policy changed during verification.");
                 return gate;
             }

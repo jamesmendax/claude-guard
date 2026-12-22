@@ -128,8 +128,100 @@ namespace ClaudeGuardNative
 
         private bool IsStopping() { return stopping || owner.FirewallStopping; }
 
-        // A seed is data, never script text. The prefetch is a typed, single-use
-        // transport operation, not a PowerShell object shared between runspaces.
+        // The primary loads the actual scripts before admission starts. Its
+        // private runspace waits here without any scope, job or proof clock.
+        public sealed class PrimaryRequest
+        {
+            public string Seed { get; internal set; }
+            public string Contract { get; internal set; }
+            public bool Segmented { get; internal set; }
+            public PreparedFirewallReader.PendingCoverage First { get; internal set; }
+            public long Queued { get; internal set; }
+        }
+
+        private long primaryQueued;
+        private bool primaryReady, primaryReleased, primaryFailed;
+        private PrimaryRequest primaryRequest;
+
+        private void PrimaryStage(string stage)
+        {
+            if (!GuardRunLog.Recording) return;
+            long stamp = Stopwatch.GetTimestamp();
+            GuardRunLog.Write("FirewallPrimary", "session=" + owner.LogSession + " stage=" + stage +
+                " ticks=" + stamp + " elapsedMs=" + (stamp - primaryQueued) * 1000L / Stopwatch.Frequency);
+        }
+
+        public void PreparePrimary()
+        {
+            lock (lifecycle)
+            {
+                if (stopping || thread != null || primaryFailed)
+                    throw new InvalidOperationException("Invalid firewall preparation.");
+                if (Interlocked.Increment(ref readers) > MaximumReaders)
+                {
+                    Interlocked.Decrement(ref readers);
+                    throw new InvalidOperationException("No independent firewall reader slot is available.");
+                }
+                try
+                {
+                    primaryQueued = Stopwatch.GetTimestamp();
+                    thread = new Thread(new ThreadStart(delegate { Run(null, null, false, null, 0L); }))
+                        { IsBackground = true, Name = "Guard firewall verification" };
+                    PrimaryStage("Queued");
+                    thread.Start();
+                }
+                catch
+                {
+                    thread = null;
+                    primaryFailed = true;
+                    Interlocked.Decrement(ref readers);
+                    throw;
+                }
+            }
+        }
+
+        // A failed preparation cannot release a client. Check cancellation
+        // outside the lock. No transport request is aging during this wait.
+        public void RequirePrimaryReady(Func<bool> cancelled)
+        {
+            for (;;)
+            {
+                if (cancelled != null && cancelled()) throw new OperationCanceledException();
+                lock (lifecycle)
+                {
+                    if (stopping || thread == null || primaryFailed || primaryReleased)
+                        throw new InvalidOperationException("The firewall reader did not prepare.");
+                    if (primaryReady) return;
+                    if (Stopwatch.GetTimestamp() - primaryQueued >= 30L * Stopwatch.Frequency)
+                        throw new TimeoutException("The firewall reader did not finish loading.");
+                    Monitor.Wait(lifecycle, 100);
+                }
+            }
+        }
+
+        // Called only by the loaded primary script. The owner may dispose
+        // before launch. FirewallStopping is deliberately true before MarkLive.
+        public PrimaryRequest AwaitPrimary()
+        {
+            PrimaryRequest request;
+            lock (lifecycle)
+            {
+                if (stopping) return null;
+                if (thread == null || primaryReady || primaryReleased || primaryFailed)
+                    throw new InvalidOperationException("Invalid firewall reader rendezvous.");
+                PrimaryStage("Ready");
+                primaryReady = true;
+                Monitor.PulseAll(lifecycle);
+                while (!stopping && !primaryReleased) Monitor.Wait(lifecycle);
+                primaryReady = false;
+                request = primaryRequest;
+                primaryRequest = null;
+            }
+            if (IsStopping()) return null;
+            PrimaryStage("Released");
+            return request;
+        }
+
         public void Start(string seed, string contract, bool segmented,
             PreparedFirewallReader.PendingCoverage first, long queued)
         {
@@ -138,27 +230,16 @@ namespace ClaudeGuardNative
                 throw new InvalidOperationException("The verified firewall scope is missing.");
             lock (lifecycle)
             {
-                if (IsStopping() || thread != null) throw new InvalidOperationException("Invalid firewall worker lifetime.");
-                if (Interlocked.Increment(ref readers) > MaximumReaders)
-                {
-                    Interlocked.Decrement(ref readers);
-                    throw new InvalidOperationException("No independent firewall reader slot is available.");
-                }
-                try
-                {
-                    activeSeed = seed;
-                    activeContract = contract;
-                    owner.EnterFirewall("Start");
-                    thread = new Thread(new ThreadStart(delegate { Run(seed, contract, segmented, first, queued); }))
-                        { IsBackground = true, Name = "Guard firewall verification" };
-                    thread.Start();
-                }
-                catch
-                {
-                    thread = null;
-                    Interlocked.Decrement(ref readers);
-                    throw;
-                }
+                if (IsStopping() || !primaryReady || primaryFailed || primaryReleased)
+                    throw new InvalidOperationException("The firewall reader is not available.");
+                activeSeed = seed;
+                activeContract = contract;
+                owner.EnterFirewall("Start");
+                primaryRequest = new PrimaryRequest {
+                    Seed = seed, Contract = contract, Segmented = segmented, First = first, Queued = queued
+                };
+                primaryReleased = true;
+                Monitor.PulseAll(lifecycle);
             }
         }
 
@@ -186,7 +267,7 @@ namespace ClaudeGuardNative
             return wrapped == null ? input : wrapped.BaseObject;
         }
 
-        private static Hashtable CopyMap(string contract, Hashtable verified)
+        internal static Hashtable CopyMap(string contract, Hashtable verified)
         {
             if (verified == null || String.IsNullOrEmpty(contract) ||
                 !String.Equals(Scalar(verified["Contract"]) as string, contract, StringComparison.Ordinal))
@@ -264,16 +345,32 @@ namespace ClaudeGuardNative
             }
         }
 
-        // A fresh full proof is still required even if preparation was fast.
+        // A fresh complete verification is required even when the peer is warm.
         // Copy the current map only at the point of transfer. A cold or failed
         // runspace never takes the second group away from the serial reader.
         public bool TryStartPeer(string seed, string contract, Hashtable verified)
+        {
+            return AssignPeer(seed, contract, verified, false);
+        }
+
+        public bool TryStartVerifiedPair(string seed, string contract, Hashtable verified)
+        {
+            return AssignPeer(seed, contract, verified, true);
+        }
+
+        public bool TryJoinVerifiedFirst(string seed, string contract, Hashtable verified, long started)
+        {
+            if (started <= 0) throw new ArgumentOutOfRangeException("started");
+            return AssignPeer(seed, contract, verified, true, started);
+        }
+
+        private bool AssignPeer(string seed, string contract, Hashtable verified, bool pair, long started = 0)
         {
             lock (lifecycle)
             {
                 if (IsStopping() || thread == null || assignedMap != null || seed != activeSeed || contract != activeContract)
                     throw new InvalidOperationException("Invalid firewall peer lifetime.");
-                if (peer == null) PreparePeer();
+                if (peer == null && !pair) PreparePeer();
                 if (peer == null) return false;
                 if (!peerReady || !owner.CanStartFirewallPeer())
                 {
@@ -282,11 +379,19 @@ namespace ClaudeGuardNative
                 }
                 Hashtable map = CopyMap(contract, verified);
                 if (!owner.CanStartFirewallPeer()) return false;
-                owner.EnableFirewallLanes();
+                if (pair)
+                {
+                    if (started != 0)
+                    {
+                        if (!owner.TryJoinDirectFirst(started)) return false;
+                    }
+                    else if (!owner.TryEnableVerifiedPair()) return false;
+                }
+                else owner.EnableFirewallLanes();
                 assignedMap = map;
                 Monitor.PulseAll(lifecycle);
             }
-            PeerStage("Assigned");
+            PeerStage(started != 0 ? "JoinedFirst" : pair ? "AssignedPair" : "Assigned");
             return true;
         }
 
@@ -302,17 +407,17 @@ namespace ClaudeGuardNative
         {
             try
             {
-                if (IsStopping()) return;
-                if (standby) PeerStage("ThreadStarted");
+                if (stopping || (standby && IsStopping())) return;
+                if (standby) PeerStage("ThreadStarted"); else PrimaryStage("ThreadStarted");
                 using (Runspace session = RunspaceFactory.CreateRunspace(
                     GuardEngine.CreateSessionState("CimCmdlets", "NetAdapter", "NetTCPIP", "NetSecurity")))
                 {
                     try
                     {
-                        if (standby) PeerStage("ModuleOpen");
+                        if (standby) PeerStage("ModuleOpen"); else PrimaryStage("ModuleOpen");
                         session.Open();
-                        if (standby) PeerStage("ModuleReady");
-                        if (IsStopping()) return;
+                        if (standby) PeerStage("ModuleReady"); else PrimaryStage("ModuleReady");
+                        if (stopping || (standby && IsStopping())) return;
                         session.SessionStateProxy.SetVariable("GuardPreparedFirewall", true);
                         using (PowerShell shell = PowerShell.Create())
                         {
@@ -322,9 +427,9 @@ namespace ClaudeGuardNative
                                 if (standby) PeerStage("LoadCore");
                                 shell.AddScript(GuardEngine.ReadResource("NetworkCore.ps1"), false);
                                 GuardEngine.Invoke(shell);
-                                if (standby) PeerStage("CoreReady");
+                                if (standby) PeerStage("CoreReady"); else PrimaryStage("CoreReady");
                                 shell.Commands.Clear();
-                                if (IsStopping()) return;
+                                if (stopping || (standby && IsStopping())) return;
                                 shell.AddScript(GuardEngine.ReadResource("NativeGuard.ps1"), false)
                                     .AddParameter("Mode", "WatchFirewall")
                                     .AddParameter("Protection", owner)
@@ -356,7 +461,20 @@ namespace ClaudeGuardNative
             catch { UnexpectedEnd(standby); }
             finally
             {
-                if (!standby) Interlocked.Decrement(ref readers);
+                if (!standby)
+                {
+                    bool failed;
+                    lock (lifecycle)
+                    {
+                        failed = !primaryReleased && !stopping;
+                        if (failed) primaryFailed = true;
+                        primaryReady = false;
+                        primaryRequest = null;
+                        Monitor.PulseAll(lifecycle);
+                    }
+                    if (failed) PrimaryStage("PreparationFailed");
+                    Interlocked.Decrement(ref readers);
+                }
                 else Interlocked.Decrement(ref peerReaders);
                 FirewallProgressBuffer progress = !standby ? primaryProgress : peerProgress;
                 if (progress != null)

@@ -5,7 +5,7 @@ using System.Threading;
 namespace ClaudeGuardNative
 {
     /// <summary>
-    /// Event-driven Windows IP Helper watcher using NotifyRouteChange2 and NotifyIpInterfaceChange.
+    /// Windows IP Helper watcher for routes, interfaces and unicast addresses.
     /// Wakes session verification immediately when any route or IP interface state changes,
     /// avoiding unnecessary delay while falling back cleanly to timed polling if registration fails.
     /// </summary>
@@ -37,6 +37,14 @@ namespace ClaudeGuardNative
             out IntPtr notificationHandle);
 
         [DllImport("iphlpapi.dll", ExactSpelling = true)]
+        private static extern uint NotifyUnicastIpAddressChange(
+            ushort family,
+            InterfaceChangeCallback callback,
+            IntPtr callerContext,
+            [MarshalAs(UnmanagedType.U1)] bool initialNotification,
+            out IntPtr notificationHandle);
+
+        [DllImport("iphlpapi.dll", ExactSpelling = true)]
         private static extern uint CancelMibChangeNotify2(IntPtr notificationHandle);
 
         private readonly AutoResetEvent signal = new AutoResetEvent(false);
@@ -44,12 +52,25 @@ namespace ClaudeGuardNative
         private readonly InterfaceChangeCallback interfaceDelegate;
         private IntPtr routeHandle = IntPtr.Zero;
         private IntPtr interfaceHandle = IntPtr.Zero;
+        private IntPtr addressHandle = IntPtr.Zero;
         private long eventCount;
         private int disposed;
 
         public bool IsActive
         {
-            get { return routeHandle != IntPtr.Zero || interfaceHandle != IntPtr.Zero; }
+            get { return routeHandle != IntPtr.Zero || interfaceHandle != IntPtr.Zero || addressHandle != IntPtr.Zero; }
+        }
+
+        // A partial registration is useful for waking ordinary checks.
+        // A temporary retry window requires all three change notifications.
+        internal long StabilityStamp
+        {
+            get
+            {
+                long current = EventCount;
+                return Thread.VolatileRead(ref disposed) == 0 && routeHandle != IntPtr.Zero &&
+                    interfaceHandle != IntPtr.Zero && addressHandle != IntPtr.Zero ? current : -1;
+            }
         }
 
         public long EventCount
@@ -75,6 +96,15 @@ namespace ClaudeGuardNative
                 IntPtr rh;
                 if (NotifyRouteChange2(AddressFamilyUnspec, routeDelegate, IntPtr.Zero, false, out rh) == NoError)
                     routeHandle = rh;
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+
+            try
+            {
+                IntPtr ah;
+                if (NotifyUnicastIpAddressChange(AddressFamilyUnspec, interfaceDelegate, IntPtr.Zero, false, out ah) == NoError)
+                    addressHandle = ah;
             }
             catch (DllNotFoundException) { }
             catch (EntryPointNotFoundException) { }
@@ -159,6 +189,15 @@ namespace ClaudeGuardNative
                 catch (EntryPointNotFoundException) { }
             }
 
+            IntPtr ah = Interlocked.Exchange(ref addressHandle, IntPtr.Zero);
+            if (ah != IntPtr.Zero)
+            {
+                try { CancelMibChangeNotify2(ah); }
+                catch (DllNotFoundException) { }
+                catch (EntryPointNotFoundException) { }
+            }
+            GC.KeepAlive(routeDelegate);
+            GC.KeepAlive(interfaceDelegate);
             signal.Dispose();
         }
     }

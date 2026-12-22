@@ -12,7 +12,7 @@ namespace ClaudeGuardNative
     // Four seconds is a sampling cadence, never a fresh allowance after a failed request.
     // Evidence clocks use elapsed time from the START of their last successful observation.
     // A dedicated thread can cut the job even when DNS, HTTPS, WMI or the UI is stuck.
-    public sealed class SessionProtection : IDisposable
+    public sealed partial class SessionProtection : IDisposable
     {
         public const int SampleMilliseconds = 4000;
         // A stalled reader or probe cannot hold a live session open indefinitely.
@@ -24,6 +24,7 @@ namespace ClaudeGuardNative
         private const int FirewallIdleMilliseconds = 30000;
         public const int FirewallEvidenceMilliseconds = 45000;
         private int firewallReadMask;
+        private int confirmedSerialSegments;
         private long firewallSlowRecoveries;
         private bool splitFirewall;
         private long firstLaneStart, secondLaneStart;
@@ -49,7 +50,14 @@ namespace ClaudeGuardNative
                     (firewallReadMask & segment) != 0) return 0;
                 long t = now();
                 long prior = segment == 1 ? lastFirewallFirst : lastFirewallSecond;
-                long left = prior + Ticks(LaneTurnMilliseconds) - t;
+                // Only the joining primary still carries the two serial limits.
+                // While its filters are actually being queried, let it use the
+                // provider first. B still has the entire dispatch reserve, and
+                // takes its turn as soon as A releases the provider.
+                int turn = segment == 2 && directFirstStart != 0
+                    ? FirewallIdleMilliseconds - DispatchReserveMilliseconds
+                    : LaneTurnMilliseconds;
+                long left = prior + Ticks(turn) - t;
                 if (left <= 0) return 0;
                 int other = 3 - segment;
                 if ((firewallReadMask & other) != 0 &&
@@ -156,28 +164,65 @@ namespace ClaudeGuardNative
             }
         }
 
-        // Promote only a completed, fresh, live full pass. A handoff or a
-        // queued worker never marks either group as in progress.
+        // A full local proof, or two separately confirmed live segments,
+        // can hand work to a ready pair. Keep both original proof clocks.
         public void EnableFirewallLanes()
+        {
+            EnableLanes(false);
+        }
+
+        internal bool TryEnableVerifiedPair()
+        {
+            return EnableLanes(true);
+        }
+
+        // Only the primary thread can invite a standby during a real
+        // direct read. A queued request never qualifies as a direct read.
+        private long directFirstStart;
+        private Thread directFirstThread;
+        internal bool TryJoinDirectFirst(long started)
+        {
+            if (started <= 0) throw new ArgumentOutOfRangeException("started");
+            return EnableLanes(true, started);
+        }
+
+        private bool EnableLanes(bool pair, long started = 0)
         {
             Cause cause;
             long t;
             lock (gate)
             {
                 if (splitFirewall || !running || !live || closing || failure != null ||
-                    !firewallSegmentsArmed || firewallReadMask != 0 || fullOk == 0 ||
-                    lastFirewallFirst != lastFirewallSecond)
-                    throw new InvalidOperationException(failure ?? "A live full firewall verification is required.");
+                    !firewallSegmentsArmed || firewallReadMask != (started == 0 ? 0 : 1))
+                    throw new InvalidOperationException(failure ?? "Unexpected serial firewall reader.");
+                if (started != 0 && (!pair || started != directFirstStart || started <= lastFirewallFirst ||
+                    directFirstThread != Thread.CurrentThread))
+                    throw new InvalidOperationException("Unmatched primary firewall observation.");
+                if (!pair && (fullOk == 0 || lastFirewallFirst != lastFirewallSecond))
+                    throw new InvalidOperationException("A live full firewall verification is required.");
                 t = now();
                 cause = Timeout(t);
                 if (cause == Cause.None)
                 {
-                    // A reader without a first step must never inherit the
-                    // route stage and timestamp of the previous serial pass.
-                    firstTrace.Step = new ExitProbe.Progress.Frame { Stage = "Dispatch", Start = t };
+                    if (pair && (confirmedSerialSegments != 3 ||
+                        FirewallDue() - t <= Ticks(DispatchReserveMilliseconds))) return false;
+                    if (started != 0)
+                    {
+                        if (t < started || t - started >= Ticks(FirewallIdleMilliseconds - DispatchReserveMilliseconds))
+                            return false;
+                        firstLaneStart = started;
+                        firstTrace.Reader = Thread.CurrentThread;
+                        firstTrace.ReadNumber = serialTrace.ReadNumber;
+                        firstTrace.Queue = serialTrace.Queue;
+                        firstTrace.Ordinal = serialTrace.Ordinal;
+                        firstTrace.Preparation = serialTrace.Preparation;
+                        firstTrace.Direct = serialTrace.Direct;
+                        firstTrace.Step = serialTrace.Step;
+                    }
+                    else firstTrace.Step = new ExitProbe.Progress.Frame { Stage = "Dispatch", Start = t };
                     secondTrace.Step = new ExitProbe.Progress.Frame { Stage = "Dispatch", Start = t };
                     splitFirewall = true;
-                    return;
+                    return true;
                 }
             }
             Trip(cause, null, t);
@@ -260,6 +305,10 @@ namespace ClaudeGuardNative
         private long FirewallGroupDue(int group)
         {
             long prior = group == 1 ? lastFirewallFirst : lastFirewallSecond;
+            // The first serial read never gains time from the handoff, even
+            // after valid class callbacks. Retain its original proof and read limits.
+            if (group == 1 && splitFirewall && directFirstStart != 0)
+                return Math.Min(prior + Ticks(FirewallEvidenceMilliseconds), directFirstStart + Ticks(FirewallIdleMilliseconds));
             if (live && splitFirewall && (verifiedClasses & laneProfiles & firewallReadMask & group) != 0)
             {
                 long current = group == 1 ? firstLaneStart : secondLaneStart;
@@ -280,18 +329,36 @@ namespace ClaudeGuardNative
         // Selection by itself never renews a proof or changes a deadline.
         public int PlanLocalFirewallRead(int proposed)
         {
+            return SelectSerialScope(proposed, 0);
+        }
+
+        // A failed transport does not verify anything. The next local read
+        // can keep the outstanding scope only while the other group has
+        // room to wait. The caller must have a matching verified mapping.
+        public int PlanFirewallRetry(int proposed)
+        {
+            return SelectSerialScope(proposed, proposed);
+        }
+
+        private int SelectSerialScope(int proposed, int expectedMask)
+        {
             if (proposed != 1 && proposed != 2) throw new ArgumentOutOfRangeException("proposed");
             lock (gate)
             {
-                if (!running || !live || closing || failure != null || !firewallSegmentsArmed || splitFirewall || firewallReadMask != 0)
-                    throw new InvalidOperationException(failure ?? "No idle pair of firewall proofs.");
-                const int peerReserveMilliseconds = 15000;
+                if (!running || !live || closing || failure != null || !firewallSegmentsArmed || splitFirewall || firewallReadMask != expectedMask)
+                    throw new InvalidOperationException(failure ?? "Mismatched serial firewall request.");
+                // A retry also needs room for the next preflight and dispatch.
+                int peerReserveMilliseconds = expectedMask == 0 ? 15000 : RetryReserveMilliseconds;
                 long peerStart = proposed == 1 ? lastFirewallSecond : lastFirewallFirst;
                 return now() - peerStart >= Ticks(FirewallIdleMilliseconds - peerReserveMilliseconds) ? 0 : proposed;
             }
         }
 
-        public void BeginFirewallRead(int segment)
+        public void BeginFirewallRead(int segment) { BeginSerialRead(segment, false); }
+
+        public long BeginDirectFirst() { return BeginSerialRead(1, true); }
+
+        private long BeginSerialRead(int segment, bool direct)
         {
             if (segment < 0 || segment > 2) throw new ArgumentOutOfRangeException("segment");
             Cause cause;
@@ -307,14 +374,16 @@ namespace ClaudeGuardNative
                 if (cause == Cause.None)
                 {
                     firewallReadMask = segment == 0 ? 3 : segment;
+                    directFirstStart = direct ? t : 0;
+                    directFirstThread = direct ? Thread.CurrentThread : null;
                     ++serialTrace.ReadNumber;
                     // Prepared or approved replies carry their own measured
                     // start, known only at confirmation. This is the request.
-                    row = Round(serialTrace, segment, 0, t);
+                    row = Round(serialTrace, segment, directFirstStart, t);
                     Monitor.Pulse(gate);
                 }
             }
-            if (cause == Cause.None) { GuardRunLog.RecordRound("FirewallRequest", row); return; }
+            if (cause == Cause.None) { GuardRunLog.RecordRound("FirewallRequest", row); return t; }
             Trip(cause, null, t);
             throw new InvalidOperationException(Describe(cause));
         }
@@ -326,7 +395,7 @@ namespace ClaudeGuardNative
         private readonly Action fixtureStop;
         private readonly ExitProbe.MonitorTransport fixtureTransport;
         private bool companionInvalidated;
-        private long companionStarted, companionReplaced, companionDenied;
+        private long companionStarted, companionReplaced, companionDenied, finalStarted, finalReplaced;
         private ExitProbeResult last;
         private ExitProbeResult rejected;
         private volatile ExitProbe.Progress inFlight;
@@ -355,10 +424,34 @@ namespace ClaudeGuardNative
             }
         }
 
+        // A serial segment goes straight to the provider if a worker
+        // wait would consume the next dispatch window. The selected scope
+        // is decided separately by the *other* group's remaining time.
+        public bool PreferLocalFirewallRead(int proposed)
+        {
+            if (proposed < 0 || proposed > 2) throw new ArgumentOutOfRangeException("proposed");
+            int left = FirewallRemainingMs();
+            return left <= (proposed != 0 ? 15000 : 12000);
+        }
+
         // The inactive group can have a shorter deadline than a full check.
         // Budget the handoff against BOTH clocks, without arming any new read.
         // Only a reader may change its active bit. Neither clock is renewed here.
-        public int PreparedWaitBudgetMs()
+        private const int RetryReserveMilliseconds = 17000;
+        private const int RetryDispatchMilliseconds = 1500;
+
+        public int PreparedWaitBudgetMs() { return WaitForPrepared(0); }
+
+        // The caller has a complete authenticated map for this contract.
+        // Preserve time for the outstanding group before its peer needs a
+        // simultaneous check. Do not extend any proof or reader deadline.
+        public int MappedWaitBudgetMs(int segment)
+        {
+            if (segment != 1 && segment != 2) throw new ArgumentOutOfRangeException("segment");
+            return WaitForPrepared(segment);
+        }
+
+        private int WaitForPrepared(int mapped)
         {
             lock (gate)
             {
@@ -369,6 +462,18 @@ namespace ClaudeGuardNative
                 // The five additional seconds belong to full verification and the second contract check.
                 // Never spend the extra time waiting for the same background request.
                 long handoff = Math.Min(FirewallDue() - Ticks(500), fullDue - Ticks(19000));
+                if (mapped != 0)
+                {
+                    if (mapped != firewallReadMask)
+                        throw new InvalidOperationException("The pending firewall group changed.");
+                    long peer = mapped == 1 ? lastFirewallSecond : lastFirewallFirst;
+                    long latest = peer + Ticks(FirewallIdleMilliseconds - RetryReserveMilliseconds);
+                    // If a group retry is already impossible, the full-read
+                    // budget still applies. Never relabel a late response.
+                    if (latest > t)
+                        handoff = Math.Min(handoff, Math.Max(t + Ticks(100), latest - Ticks(RetryDispatchMilliseconds)));
+                }
+
                 return (int)Math.Max(0L, Math.Min(15000L, (handoff - t) * 1000L / Stopwatch.Frequency));
             }
         }
@@ -528,6 +633,20 @@ namespace ClaudeGuardNative
         private string address, interfaceId, openingIp, openingCountry;
         private int index;
         private long lastLocal, lastRemote, requestedAt;
+        private long lastExitCompleted;
+
+        // Keep the four-second start cadence for normal samples. A slow success
+        // must not trigger another TLS connection on the same scheduler tick.
+        // Time spent waiting still counts against the original proof clock.
+        private bool ExitSampleDue(long t)
+        {
+            if (requestedAt > 0) return true;
+            if (recovery != null && recovery.Retrying) return t >= recovery.NotBefore;
+            long age = t - lastRemote;
+            if (age < Ticks(SampleMilliseconds)) return false;
+            return lastExitCompleted == 0 || t - lastExitCompleted >= Ticks(1000) ||
+                age >= Ticks(EvidenceMilliseconds - 3 * ExitProbe.MonitorAttemptMs - 2000);
+        }
         private long localCompleted, checkedRound, checkedUntil;
         private long lastFirewallFirst, lastFirewallSecond;
         private bool firewallSegmentsArmed;
@@ -552,11 +671,12 @@ namespace ClaudeGuardNative
         // rejected admission is not a live cutoff. Only the owner marks handoff.
         private volatile bool live;
         private volatile bool wasLive;
-        public void MarkLive() { wasLive = true; live = true; }
+        public void MarkLive() { lock (gate) { wasLive = true; live = true; } }
 
         // Aggregate accepted live checks in memory. The launch owner reads the
         // final counters after monitoring ends. No network or file I/O in Watch.
         private long okCount, secondTry, thirdTry, totalLatency, overThree, localCount, groupCount;
+        private long recoveredRounds, recoveredAttempts;
         private int maxLatency, maxExitGap, maxLocalGap, maxGroupGap;
         private static int GapMs(long start, long end)
         {
@@ -576,7 +696,8 @@ namespace ClaudeGuardNative
                     groupCount == 0 ? -1 : maxFirewallRead, maxProcessRead, directPasses, approvedPasses,
                     maxPreparedWait, maxDirectCheck, maxApprovedCheck, firewallSlowRecoveries,
                     companionStarted, companionReplaced, companionDenied)
-                    + String.Format(CultureInfo.InvariantCulture, " latePreparedOk={0} preparedFallbacks={1} directOnlyReads={2}", preparedLateOk, preparedFallbacks, directOnlyReads);
+                    + String.Format(CultureInfo.InvariantCulture, " latePreparedOk={0} preparedFallbacks={1} directOnlyReads={2} finalStarted={3} finalReplaced={4} recoveredRounds={5} recoveredAttempts={6}",
+                        preparedLateOk, preparedFallbacks, directOnlyReads, finalStarted, finalReplaced, recoveredRounds, recoveredAttempts);
             }
         }
         public void MarkEnded()
@@ -617,9 +738,12 @@ namespace ClaudeGuardNative
         public void ReportShutdown(string status, string reason, long detectedAt, string proxy)
         {
             if (!live || (status != "Confirmed" && status != "Unconfirmed")) return;
+            bool existingTrip;
+            var phase = localStep;
             lock (gate)
             {
-                if (tripCause == Cause.None)
+                existingTrip = tripCause != Cause.None;
+                if (!existingTrip)
                 {
                     switch (reason)
                     {
@@ -637,7 +761,8 @@ namespace ClaudeGuardNative
             }
             PublishTrip(status);
             GuardRunLog.Write("ReportShutdown", status + " cause=" + TripCauseName +
-                " observedCheck=" + reason + " detectedAt=" + detectedAt);
+                " observedCheck=" + (existingTrip ? "ExistingTrip" : reason) +
+                " ownerPhase=" + (phase == null ? "Unknown" : phase.Stage) + " detectedAt=" + detectedAt);
         }
 
         internal SessionProtection() { now = Stopwatch.GetTimestamp; }
@@ -645,8 +770,40 @@ namespace ClaudeGuardNative
         // A separate installed diagnostic can exercise the real timers and
         // transport without receiving a process handle or a client job.
         private readonly bool observationOnly;
+        private bool finishRequested, observationComplete;
         private SessionProtection(bool observe) : this() { observationOnly = observe; }
         internal static SessionProtection CreateObservation() { return new SessionProtection(true); }
+
+        private long[] observedStartup;
+        private long independentRequests;
+        private ExitProbeResult observedIndependent;
+
+        // A diagnostic cannot have a client, a job, or a source of
+        // synthetic time. A caller can neither supply nor edit the proof.
+        internal long[] ReadObservationPair(System.Management.Automation.Runspaces.Runspace reader, byte[] scope)
+        {
+            lock (gate)
+            {
+                if (!observationOnly || running || closing || failure != null || fixtureStop != null ||
+                    firewallSegmentsArmed || observedStartup != null || job != null || adopted.Count != 0)
+                    throw new InvalidOperationException("An unused client-free observation is required.");
+                observedStartup = PreparedFirewallReader.ReadObservationPair(reader, scope);
+                return (long[])observedStartup.Clone();
+            }
+        }
+
+        internal string ObservationExitDetails()
+        {
+            lock (gate)
+            {
+                if (!observationOnly) throw new InvalidOperationException("Not a diagnostic monitor.");
+                var proof = observedIndependent;
+                return "requests=" + independentRequests.ToString(CultureInfo.InvariantCulture) +
+                    (proof == null ? "" : " result=" + proof.AttemptHistory + " durationMs=" +
+                        GapMs(proof.AttemptStartedTicks, proof.AttemptFinishedTicks).ToString(CultureInfo.InvariantCulture) +
+                        " cancelled=" + proof.AttemptBudgetCanceled.ToString());
+            }
+        }
 
         // Complete a client-free observation against the LIVE deadlines.
         // A real client cannot use this method to stop its watchdog.
@@ -656,8 +813,21 @@ namespace ClaudeGuardNative
             long t;
             lock (gate)
             {
-                if (!observationOnly || !running || !live || closing || failure != null)
+                if (!observationOnly || !running || !live || closing || failure != null || finishRequested)
                     throw new InvalidOperationException(failure ?? "No active diagnostic monitor.");
+                if (thread != null)
+                {
+                    // Watch owns the final verdict. A finished worker or pending
+                    // confirmation may already contain a decisive mismatch.
+                    finishRequested = true;
+                    Monitor.PulseAll(gate);
+                    while (!closing && failure == null && live && thread.IsAlive)
+                        Monitor.Wait(gate, 100);
+                    if (!observationComplete || failure != null)
+                        throw new InvalidOperationException(failure ?? "Diagnostic observation interrupted.");
+                    return;
+                }
+                // Isolated, clock-only fixtures have no asynchronous workers.
                 t = now();
                 cause = Timeout(t);
                 if (cause == Cause.None)
@@ -792,6 +962,27 @@ namespace ClaudeGuardNative
                 !Expired(local, t, 6500);
         }
 
+        private PreparedFirewallReader.PendingCoverage startupFirst, startupSecond;
+
+        // The original admission results only identify the rows to check.
+        // They never satisfy either live read or start the independent lanes.
+        public System.Collections.Hashtable TakeStartupMembership(string contract, string[] names,
+            string[] aliases, string[] programs, string[] packages, string[] remotes, bool[] enforced)
+        {
+            PreparedFirewallReader.PendingCoverage first, second;
+            lock (gate)
+            {
+                if (!live || failure != null || closing || splitFirewall) return null;
+                first = startupFirst;
+                second = startupSecond;
+                startupFirst = startupSecond = null;
+            }
+            if (first == null || second == null) return null;
+            byte[] scope = PreparedFirewallReader.Pack(names, aliases, programs, packages, remotes, enforced);
+            if (!first.StartupMatches(scope) || !second.StartupMatches(scope)) return null;
+            return second.ConfirmedMembership(contract) ?? first.ConfirmedMembership(contract);
+        }
+
         public void ArmVerifiedStartup(PreparedFirewallReader.PendingCoverage first, long a, long aDone,
             PreparedFirewallReader.PendingCoverage second, long b, long bDone, long local)
         {
@@ -808,6 +999,8 @@ namespace ClaudeGuardNative
                 lastFirewallFirst = a;
                 lastFirewallSecond = b;
                 finalLocalStart = local;
+                startupFirst = first;
+                startupSecond = second;
                 firewallSegmentsArmed = true;
             }
         }
@@ -874,6 +1067,17 @@ namespace ClaudeGuardNative
                 if (StartupFirewallExpired(t) || (finalLocalStart != 0 &&
                     (target == null || localStart != finalLocalStart || initial.AttemptStartedTicks < localStart)))
                     throw new InvalidOperationException("Prelaunch firewall segment verification is too old to safely resume the client. Check again.");
+                if (observationOnly && observedStartup != null)
+                {
+                    long[] pair = observedStartup;
+                    if (firewallSegmentsArmed || initial.AttemptStartedTicks < localStart ||
+                        !ValidStartupPair(pair[0], pair[1], pair[2], pair[3], localStart, t))
+                        throw new InvalidOperationException("Stale or incomplete observation group.");
+                    lastFirewallFirst = pair[0];
+                    lastFirewallSecond = pair[2];
+                    firewallSegmentsArmed = true;
+                    observedStartup = null;
+                }
                 policy = snapshot;
                 job = target;
                 address = localAddress;
@@ -945,7 +1149,18 @@ namespace ClaudeGuardNative
 
         private Cause Timeout(long t)
         {
-            if (Expired(lastRemote, t)) return Cause.ExitExpired;
+            if (lastRemote <= 0 || t < lastRemote) return Cause.ExitExpired;
+            if (recovery != null && recovery.Retrying)
+            {
+                if (t >= recovery.StopAt) return Cause.ExitExpired;
+                if (recovery.Network != NetworkRevision()) return Cause.RouteChanged;
+                if (!uniqueLocalBinding) return Cause.BindingChanged;
+                if (Expired(lastLocal, t, RecentLocalMs)) return Cause.LocalExpired;
+                if (Expired(lastFirewallFirst, t, FirewallIdleMilliseconds)) return Cause.Firewall1Expired;
+                if (Expired(lastFirewallSecond, t, FirewallIdleMilliseconds)) return Cause.Firewall2Expired;
+                if (!ReservationCurrent(t)) return Cause.ExitUnverified;
+            }
+            if (t >= ExitDue(t)) return Cause.ExitExpired;
             if (lastLocal <= 0 || t < lastLocal || t >= LocalDue()) return Cause.LocalExpired;
             if (!firewallSegmentsArmed) return Cause.None;
             if (lastFirewallFirst <= 0 || t < lastFirewallFirst || t >= FirewallGroupDue(1)) return Cause.Firewall1Expired;
@@ -977,6 +1192,7 @@ namespace ClaudeGuardNative
                 case Cause.ExitRejected: return "The verified exit changed or was rejected.";
                 case Cause.ExitUnverified: return "The exit was not verified after the allowed attempts.";
                 case Cause.ExitStale: return "The exit check is stale.";
+                case Cause.RouteChanged: return "The network changed while exit verification was pending.";
                 default: return "The independent protection monitor failed.";
             }
         }
@@ -1000,6 +1216,12 @@ namespace ClaudeGuardNative
         // The caller supplies the start of a *complete* successful local poll, never a heartbeat.
         public void ConfirmLocal(long started, string verifiedLocal, int verifiedIndex, string verifiedId, bool recheck)
         {
+            ConfirmObservedLocal(started, verifiedLocal, verifiedIndex, verifiedId, recheck, fixtureTransport != null);
+        }
+
+        public void ConfirmObservedLocal(long started, string verifiedLocal, int verifiedIndex,
+            string verifiedId, bool recheck, bool unique)
+        {
             Cause cause;
             long t, previousStart = 0, previousCompletion = 0;
             bool checkedBinding = false;
@@ -1011,10 +1233,12 @@ namespace ClaudeGuardNative
                 if (cause == Cause.None && (started < lastLocal || started < localCompleted ||
                     (checkedRound != 0 && checkedRound != started) || Expired(started,t, LocalEvidenceMilliseconds)))
                     cause = Cause.LocalInvalid;
-                if (cause == Cause.None && !SameLocalBinding(verifiedLocal, verifiedIndex, verifiedId))
+                if (cause == Cause.None && (!SameLocalBinding(verifiedLocal, verifiedIndex, verifiedId) ||
+                    (!unique && recovery != null && recovery.Retrying)))
                     cause = Cause.BindingChanged;
                 if (cause == Cause.None)
                 {
+                    uniqueLocalBinding = unique;
                     if (live) { ++localCount; maxLocalGap = Math.Max(maxLocalGap, GapMs(lastLocal, t)); }
                     previousStart = lastLocal;
                     previousCompletion = localCompleted;
@@ -1083,6 +1307,11 @@ namespace ClaudeGuardNative
                             ++firewallSlowRecoveries;
                         ++groupCount;
                         if (segment == 0) ++fullOk;
+                        // Admission, a full pass, queueing and partial progress
+                        // are never substitutes for two live segment receipts.
+                        if (!lane)
+                            confirmedSerialSegments = segment == 0 ? 0 :
+                                (confirmedSerialSegments | (firewallReadMask == segment ? segment : 0));
                         if (segment != 2) { ++firstOk; maxFirstGap = Math.Max(maxFirstGap, GapMs(lastFirewallFirst, t)); }
                         if (segment != 1) { ++secondOk; maxSecondGap = Math.Max(maxSecondGap, GapMs(lastFirewallSecond, t)); }
                         maxGroupGap = Math.Max(maxFirstGap, maxSecondGap);
@@ -1099,7 +1328,13 @@ namespace ClaudeGuardNative
                         firewallReadMask &= ~segment;
                     }
                     else firewallReadMask = 0;
-                    if (segment != 2) { lastFirewallFirst = started; firstCompleted = lane ? t : 0; }
+                    if (segment != 2)
+                    {
+                        lastFirewallFirst = started;
+                        firstCompleted = lane ? t : 0;
+                        directFirstStart = 0;
+                        directFirstThread = null;
+                    }
                     if (segment != 1) { lastFirewallSecond = started; secondCompleted = lane ? t : 0; }
                     Monitor.Pulse(gate);
                 }
@@ -1112,7 +1347,7 @@ namespace ClaudeGuardNative
 
         private int DeadlineWait(long t, int nominal)
         {
-            long due = Math.Min(lastRemote + Ticks(EvidenceMilliseconds), LocalDue());
+            long due = Math.Min(ExitDue(t), LocalDue());
             if (firewallSegmentsArmed)
                 due = Math.Min(due, FirewallDue());
             return (int)Math.Min(nominal, Math.Max(1L, (due - t) * 1000L / Stopwatch.Frequency));
@@ -1135,42 +1370,118 @@ namespace ClaudeGuardNative
             return response.TransientFailure ? Cause.None : Cause.ExitUnverified;
         }
 
+        private static bool IndependentAvailable(ExitProbe.Progress round)
+        {
+            return round != null && round.Independent != null && !round.IndependentDispatched;
+        }
+
         private bool CanStartCompanion(ExitProbe.Progress round, ExitProbe.PendingTls pending, long t)
         {
-            return pending != null && live && !closing && failure == null && !companionInvalidated &&
+            // The two remaining checks run in sequence. Reserve the same
+            // windows used by dispatch, including the independent lookup.
+            int reserve = ExitProbe.ConfirmationWindow(IndependentAvailable(round)) +
+                ExitProbe.ConfirmationWindow(false);
+            return pending != null && !round.Recovery && live && !closing && failure == null && !companionInvalidated &&
                 round.Pending == pending && round.Current.Stage == "TLS" && !pending.Handshake.IsCompleted &&
                 t - pending.AttemptStarted < Ticks(ExitProbe.MonitorAttemptMs) &&
-                t - pending.Started >= Ticks(ExitProbe.PendingTlsMs) &&
+                // Keep the usual two-second delay whenever both windows fit.
+                // A pending third handshake and the minimum stagger still apply.
+                (t - pending.Started >= Ticks(ExitProbe.PendingTlsMs) ||
+                    (t - pending.Started >= Ticks(100) &&
+                    t - lastRemote >= Ticks(EvidenceMilliseconds - reserve))) &&
                 (requestedAt == 0 || pending.AttemptStarted >= requestedAt) &&
                 Timeout(t) == Cause.None;
         }
 
-        private Task<ExitProbeResult> StartCompanion(ExitProbe.Progress round, ExitProbe.PendingTls pending)
+        // The first supplemental slot can check the same approved exit through
+        // another operator. A fresh result must still belong to this exact round.
+        private sealed class ExitConfirmation
+        {
+            internal ExitProbe.Progress Round;
+            internal ExitProbe.PendingTls Target;
+            internal long Queued, Due;
+            internal long AttemptStarted;
+            internal bool Final, Dispatched, Independent;
+            internal Task<ExitProbeResult> Work;
+        }
+
+        private ExitConfirmation PlanConfirmation(ExitProbe.Progress round, ExitProbe.PendingTls target, long t, bool final)
+        {
+            bool independent = IndependentAvailable(round);
+            int window = ExitProbe.ConfirmationWindow(independent);
+            return new ExitConfirmation {
+                Round = round, Target = target, Queued = t, Final = final,
+                Independent = independent,
+                AttemptStarted = target == null ? round.IndependentAttempt : target.AttemptStarted,
+                Due = Math.Min(lastRemote + Ticks(EvidenceMilliseconds), t + Ticks(window))
+            };
+        }
+
+        private Task<ExitProbeResult> StartConfirmation(ExitConfirmation check)
         {
             var token = stop.Token;
             var work = Task.Factory.StartNew(delegate
             {
                 lock (gate)
                 {
-                    if (!CanStartCompanion(round, pending, now())) return null;
-                    ++companionStarted;
+                    long t = now();
+                    if (!live || closing || failure != null || companionInvalidated || inFlight != check.Round ||
+                        t < check.Queued || t >= check.Due || Timeout(t) != Cause.None ||
+                        (requestedAt != 0 && check.AttemptStarted < requestedAt)) return null;
+                    if (!check.Final && !CanStartCompanion(check.Round, check.Target, t)) return null;
+                    if (check.Independent)
+                    {
+                        if (check.Round.IndependentDispatched || check.Round.Independent == null ||
+                            check.AttemptStarted != check.Round.IndependentAttempt) return null;
+                        check.Round.IndependentDispatched = true;
+                    }
+                    else if (check.Target == null) return null;
+                    check.Dispatched = true;
+                    if (observationOnly && check.Independent) { ++independentRequests; observedIndependent = null; }
+                    if (check.Final) ++finalStarted;
+                    else ++companionStarted;
                 }
-                return pending.Probe(token);
+                if (check.Independent) return check.Round.Independent(token, check.Due);
+                return check.Target.Probe(token, check.Due, check.Final);
             }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-            // Shutdown can retire the watcher before the worker publishes a fault.
             work.ContinueWith(t => { GC.KeepAlive(t.Exception); }, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             return work;
         }
 
-        private bool CanReplace(ExitProbeResult primary, ExitProbeResult alternate, long launched, long t)
+        // A third primary failure can precede both TLS and a concurrent
+        // check. An independent request has its own DNS lookup and socket.
+        // A same-site retry still requires a completed pinned handshake.
+        private ExitConfirmation AfterPrimary(ExitProbe.Progress round, ExitProbeResult primary, long launched, long t)
         {
-            return live && !companionInvalidated && ExitProbe.RecoverableTls(primary) && primary.Attempts == 3 &&
-                MatchesOpening(alternate) && ExitProbe.ValidCompanionTiming(alternate) &&
-                primary.AttemptStartedTicks >= launched && alternate.AttemptStartedTicks > primary.AttemptStartedTicks &&
-                alternate.AttemptFinishedTicks < primary.AttemptFinishedTicks && primary.AttemptFinishedTicks <= t &&
-                !Expired(alternate.AttemptStartedTicks, t) &&
+            if (round == null || round != inFlight || round.Recovery || round.CompanionScheduled ||
+                !live || closing || failure != null || companionInvalidated ||
+                lastRemote + Ticks(EvidenceMilliseconds) - t < Ticks(2000)) return null;
+            var target = round.Pending;
+            if ((target == null || !target.Handshake.IsCompleted) &&
+                (round.Independent == null || round.IndependentDispatched)) return null;
+            var plan = PlanConfirmation(round, target, t, true);
+            if (!MayConfirm(primary, plan, launched, t)) return null;
+            round.CompanionScheduled = true;
+            return plan;
+        }
+
+        private bool MayConfirm(ExitProbeResult primary, ExitConfirmation check, long launched, long t)
+        {
+            return live && !companionInvalidated && check != null && check.Round == inFlight &&
+                ExitProbe.RecoverableProofLoss(primary) && primary.Attempts == 3 &&
+                primary.AttemptStartedTicks == check.AttemptStarted &&
+                (!check.Independent || check.Round.IndependentAttempt == check.AttemptStarted) &&
+                primary.AttemptStartedTicks >= launched && primary.AttemptStartedTicks < check.Queued &&
+                primary.AttemptFinishedTicks >= primary.AttemptStartedTicks && primary.AttemptFinishedTicks <= t &&
                 (requestedAt == 0 || primary.AttemptStartedTicks >= requestedAt);
+        }
+
+        private bool CanReplace(ExitProbeResult alternate, ExitConfirmation check, long t)
+        {
+            return MatchesOpening(alternate) && ExitProbe.ValidCompanionTiming(alternate) &&
+                alternate.AttemptStartedTicks >= check.Queued && alternate.AttemptFinishedTicks < check.Due &&
+                alternate.AttemptFinishedTicks <= t && !Expired(alternate.AttemptStartedTicks, t);
         }
 
         private void Watch()
@@ -1178,27 +1489,34 @@ namespace ClaudeGuardNative
             try
             {
                 Task<ExitProbeResult> current = null;
-                Task<ExitProbeResult> companion = null;
-                ExitProbe.Progress observed = null, companionRound = null;
+                ExitConfirmation confirmation = null;
+                ExitProbe.Progress observed = null;
                 long launched = 0;
+                string reservationResult = null;
                 for (;;)
                 {
-                    bool begin = false, companionVeto = false;
-                    ExitProbe.PendingTls startCompanion = null;
+                    bool begin = false, companionVeto = false, independentAccepted = false;
+                    bool startingRecovery = false, retrying = false, recovered = false;
+                    long launchRevision = -1, replyDeadline = 0, retryDeadline = 0;
+                    ExitConfirmation start = null;
                     Cause cause;
                     long t;
                     ExitProbeResult deny = null;
                     lock (gate)
                     {
-                        if (closing || failure != null) return;
+                        if (closing || failure != null || (wasLive && !live)) return;
                         bool primaryDone = current != null && current.IsCompleted;
-                        bool companionDone = companion != null && companion.IsCompleted;
+                        bool done = confirmation != null && confirmation.Work.IsCompleted;
                         t = now();
                         cause = Timeout(t);
                         ExitProbeResult alternate = null;
-                        if (cause == Cause.None && companionDone)
+                        if (cause == Cause.None && done)
                         {
-                            ExitProbeResult candidate = companion.Status == TaskStatus.RanToCompletion ? companion.Result : null;
+                            var worker = confirmation.Work;
+                            ExitProbeResult candidate = worker.Status == TaskStatus.RanToCompletion ? worker.Result : null;
+                            if (observationOnly && confirmation.Independent) observedIndependent = candidate;
+                            // A conflicting result can veto even after a primary success.
+                            // It can never authorize another round.
                             if (live)
                             {
                                 cause = CompanionDenial(candidate);
@@ -1208,16 +1526,64 @@ namespace ClaudeGuardNative
                                     companionVeto = true;
                                     deny = candidate;
                                 }
-                                else if (companionRound == observed)
+                                else if (confirmation.Round == observed)
                                     alternate = candidate;
                             }
-                            if (companionRound != observed || current == null || primaryDone || !MatchesOpening(candidate))
+                            // The handshake can finish between planning and
+                            // dispatch. A skipped worker sent no request and
+                            // provided no verdict. Only this same completed
+                            // handshake may still qualify for a final check.
+                            if (confirmation.Round == observed && !confirmation.Final &&
+                                !confirmation.Dispatched && confirmation.Target.Handshake.IsCompleted &&
+                                worker.Status == TaskStatus.RanToCompletion && candidate == null)
                             {
-                                companion = null;
-                                companionRound = null;
+                                observed.CompanionScheduled = false;
+                                confirmation = null;
+                            }
+                            else if (confirmation.Round != observed || current == null)
+                                confirmation = null;
+                        }
+                        if (cause == Cause.None && primaryDone && confirmation == null &&
+                            current.Status == TaskStatus.RanToCompletion)
+                            start = AfterPrimary(observed, current.Result, launched, t);
+                        bool eligible = cause == Cause.None && primaryDone &&
+                            current.Status == TaskStatus.RanToCompletion && MayConfirm(current.Result, confirmation, launched, t);
+                        if (eligible)
+                        {
+                            // A transient result does not disprove the last good exit.
+                            // Do not cancel an in-flight check just because its sibling
+                            // finished first. Never wait on the worker or move a clock.
+                            // An expired deadline invalidates a positive answer. A cancelled
+                            // transport can still be publishing its negative result. Let it
+                            // finish before deciding on the existing final slot. Never overlap
+                            // workers, accept late evidence, reset a timer or block the gate.
+                            bool mayFinish = !confirmation.Final && confirmation.Dispatched &&
+                                confirmation.Target != null && lastRemote + Ticks(EvidenceMilliseconds) - t >= Ticks(2000);
+                            // An independent check may now be the last usable slot. It may
+                            // publish a transport failure, but cannot renew a late receipt.
+                            if (!confirmation.Final && confirmation.Dispatched && recovery == null &&
+                                lastRemote + Ticks(EvidenceMilliseconds) - t < Ticks(2000))
+                                reservationResult = ReserveRecovery(observed, current.Result, t, confirmation, null);
+                            if (!done && (t < confirmation.Due || mayFinish || WaitingForFinalReturn(confirmation, t)))
+                            {
+                                Monitor.Wait(gate, DeadlineWait(t, 25));
+                                continue;
+                            }
+                            // Both paths can encounter the same short tunnel outage.
+                            // At most one fresh, non-overlapping check may use the
+                            // remaining original window. Never repeat a policy denial.
+                            if (done && !confirmation.Final && ExitProbe.RecoverableProofLoss(alternate) &&
+                                alternate.AttemptStartedTicks >= confirmation.Queued &&
+                                alternate.AttemptFinishedTicks >= alternate.AttemptStartedTicks &&
+                                alternate.AttemptFinishedTicks <= t &&
+                                lastRemote + Ticks(EvidenceMilliseconds) - t >= Ticks(2000))
+                            {
+                                start = PlanConfirmation(observed, confirmation.Target, t, true);
                             }
                         }
-                        if (cause == Cause.None && primaryDone)
+                        if (cause == Cause.None && start != null && start.Final && primaryDone)
+                            reservationResult = ReserveRecovery(observed, current.Result, t, start, alternate);
+                        if (cause == Cause.None && primaryDone && start == null)
                         {
                             if (current.IsFaulted || current.IsCanceled)
                             {
@@ -1227,22 +1593,36 @@ namespace ClaudeGuardNative
                             else
                             {
                                 ExitProbeResult response = current.Result;
-                                bool replaced = CanReplace(response, alternate, launched, t);
+                                bool replaced = eligible && !Expired(lastRemote,t) &&
+                                    CanReplace(alternate, confirmation, t);
+                                if (eligible && done && !replaced && StartRecovery(confirmation, alternate, t))
+                                    startingRecovery = true;
                                 if (replaced)
                                 {
                                     alternate.Attempts = response.Attempts;
-                                    alternate.AttemptHistory = response.AttemptHistory + ",Companion.Verified";
+                                    alternate.AttemptHistory = response.AttemptHistory +
+                                        (confirmation.Independent ? ",Independent.Verified" :
+                                         confirmation.Final ? ",Final.Verified" : ",Companion.Verified");
+                                    independentAccepted = confirmation.Independent;
                                     if (!String.IsNullOrEmpty(response.AttemptTiming) && !String.IsNullOrEmpty(alternate.AttemptTiming))
                                         alternate.AttemptTiming = response.AttemptTiming + "," + alternate.AttemptTiming;
-                                    ++companionReplaced;
+                                    if (confirmation.Final) ++finalReplaced;
+                                    else ++companionReplaced;
                                     response = alternate;
                                 }
-                                if (!MatchesOpening(response))
+                                if (startingRecovery)
+                                {
+                                    // No receipt, no clock update. The previous round is finished.
+                                }
+                                else if (!MatchesOpening(response))
                                 {
                                     cause = response != null && response.Ok ?
                                         Cause.ExitRejected : Cause.ExitUnverified;
                                     deny = response;
                                 }
+                                else if (observed.Recovery && (!ReservationCurrent(t) ||
+                                    observed.NetworkAtQueue != NetworkRevision()))
+                                    cause = Cause.ExitUnverified;
                                 else if (response.AttemptStartedTicks < launched || Expired(response.AttemptStartedTicks,t))
                                     cause = Cause.ExitStale;
                                 else if (requestedAt == 0 || response.AttemptStartedTicks >= requestedAt)
@@ -1251,49 +1631,84 @@ namespace ClaudeGuardNative
                                     {
                                         int latency = GapMs(response.AttemptStartedTicks, t);
                                         ++okCount;
-                                        if (response.Attempts == 2) ++secondTry;
-                                        if (response.Attempts == 3 && !replaced) ++thirdTry;
+                                        if (observed.Recovery)
+                                        {
+                                            ++recoveredRounds;
+                                            recoveredAttempts += response.Attempts;
+                                        }
+                                        else if (response.Attempts == 2) ++secondTry;
+                                        else if (response.Attempts == 3 && !replaced) ++thirdTry;
                                         if (latency >= 3000) ++overThree;
                                         totalLatency += latency;
                                         maxLatency = Math.Max(maxLatency, latency);
                                         maxExitGap = Math.Max(maxExitGap, GapMs(lastRemote, t));
                                     }
+                                    recovered = observed.Recovery;
+                                    recovery = null;
+                                    lastProofNetwork = observed.NetworkAtQueue;
                                     lastRemote = response.AttemptStartedTicks;
+                                    lastExitCompleted = t;
                                     last = response;
                                     sequence++;
                                     requestedAt = 0;
                                 }
                             }
                             if (cause == Cause.None) inFlight = null;
+                            if (done) confirmation = null;
                             current = null;
                         }
-                        if (cause == Cause.None)
+                        if (cause == Cause.None && start == null)
                         {
-                            if (current == null && (requestedAt > 0 || t-lastRemote >= Ticks(SampleMilliseconds)))
+                            var pending = observed == null ? null : observed.Pending;
+                            if (observationOnly && finishRequested && current == null &&
+                                confirmation == null && requestedAt == 0)
+                            {
+                                observationComplete = true;
+                                closing = true;
+                                live = false;
+                                Monitor.PulseAll(gate);
+                                return;
+                            }
+                            if (current == null && (!finishRequested || requestedAt > 0) && ExitSampleDue(t))
                             {
                                 begin = true;
                                 launched = t;
+                                retrying = recovery != null && recovery.Retrying;
+                                if (retrying) retryDeadline = recovery.StopAt;
+                                launchRevision = NetworkRevision();
+                                if (live && requestedAt == 0 && !retrying && okCount > 0)
+                                    replyDeadline = lastRemote + Ticks(EvidenceMilliseconds);
                             }
-                            else if (current != null && companion == null && !observed.CompanionScheduled &&
-                                CanStartCompanion(observed, observed.Pending, t))
+                            else if (current != null && confirmation == null && !observed.CompanionScheduled &&
+                                CanStartCompanion(observed, pending, t))
                             {
-                                startCompanion = observed.Pending;
+                                start = PlanConfirmation(observed, pending, t, false);
                                 observed.CompanionScheduled = true;
                             }
                             else
                             {
-                                // No network or PowerShell calls on the deadline thread.
-                                Monitor.Wait(gate, DeadlineWait(t, current == null && companion == null ? 90 : 25));
+                                Monitor.Wait(gate, DeadlineWait(t, current == null && confirmation == null ? 90 : 25));
                             }
                         }
                     }
                     if (cause != Cause.None) { Trip(cause, deny, t, companionVeto); return; }
+                    if (reservationResult != null)
+                        GuardRunLog.Write("ExitProbe.Recovery", "stage=Reserve result=" + reservationResult);
+                    reservationResult = null;
+                    if (startingRecovery) GuardRunLog.Write("ExitProbe.Recovery",
+                        "stage=Granted maxAgeMs=" + RecoveryAgeMs.ToString(CultureInfo.InvariantCulture));
+                    if (recovered) GuardRunLog.Write("ExitProbe.Recovery", "stage=Verified");
+                    if (independentAccepted) GuardRunLog.Write("ExitProbe.IndependentAccepted", "PolicyAndOpeningMatched");
                     if (begin)
                     {
-                        // The async API performs all I/O off this thread. Queue even the API call
-                        // so a blocked worker or type initializer cannot hold up the deadline.
                         var token = stop.Token;
-                        observed = new ExitProbe.Progress(now);
+                        observed = new ExitProbe.Progress(now) {
+                            MatchesSession = MatchesOpening,
+                            NetworkAtQueue = launchRevision, Recovery = retrying, ReplyDeadline = replyDeadline,
+                            RecoveryDeadline = retryDeadline,
+                            BeforeRecoveryAttempt = retrying ? (Func<bool>)AllowRecoveryDispatch : null,
+                            AllowIndependent = !retrying && IndependentExit.CountryKnown(openingCountry)
+                        };
                         observed.Enter("Queue");
                         inFlight = observed;
                         ExitProbe.Progress round = observed;
@@ -1303,15 +1718,15 @@ namespace ClaudeGuardNative
                                 : fixture(token);
                         }, token);
                     }
-                    if (startCompanion != null)
+                    if (start != null)
                     {
-                        companionRound = observed;
-                        try { companion = StartCompanion(observed, startCompanion); }
-                        catch (TaskSchedulerException) { companionRound = null; }
+                        confirmation = start;
+                        try { confirmation.Work = StartConfirmation(start); }
+                        catch (TaskSchedulerException) { confirmation = null; }
                     }
                 }
             }
-            catch { Trip(Cause.MonitorError,null,Stopwatch.GetTimestamp()); }
+            catch { Trip(Cause.MonitorError,null,now()); }
         }
 
         private void Trip(Cause cause, ExitProbeResult response, long t, bool requireLive = false)
@@ -1366,6 +1781,8 @@ namespace ClaudeGuardNative
             Action<long> request = Volatile.Read(ref ResourceCutoff);
             if (request != null) try { request(t); } catch (Exception) { }
             PublishTrip("Pending");
+            if (recovery != null && recovery.Retrying)
+                GuardRunLog.Write("ExitProbe.Recovery", "stage=Stopped cause=" + cause.ToString());
         }
 
         public void Dispose()

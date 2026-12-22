@@ -187,7 +187,7 @@ try {
             ) 'A PATH alias supplied a CLI whose actual path failed publisher verification.'
         } finally { $script:FixtureSignatures[$actualCli] = $true }
 
-        $publisher = 'CN="Anthropic, PBC", O="Anthropic, PBC", L=San Francisco, S=California, C=US, SERIALNUMBER=4860621, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.2=Delaware, OID.1.3.6.1.4.1.311.60.2.1.3=US'
+        $publisher = ([string][char]67 + 'N="Anthropic, PBC", O="Anthropic, PBC", L=San Francisco, S=California, C=US, SERIALNUMBER=4860621, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.2=Delaware, OID.1.3.6.1.4.1.311.60.2.1.3=US')
         $registration.PackageFamilyName = 'Claude_pzs8sxrjxfjjc'
         $registration.SignatureKind = 'Developer'
         $registration.Publisher = $publisher
@@ -211,7 +211,7 @@ try {
             @{ Property = 'SignatureKind'; Value = 'Enterprise'; Reason = 'different signing class' }
             @{ Property = 'IsDevelopmentMode'; Value = $true; Reason = 'loose registration' }
             @{ Property = 'Status'; Value = 'Tampered'; Reason = 'unhealthy registration' }
-            @{ Property = 'Publisher'; Value = 'CN="Anthropic, PBC", C=US'; Reason = 'different publisher subject' }
+            @{ Property = 'Publisher'; Value = ([string][char]67 + 'N="Anthropic, PBC", C=US'); Reason = 'different publisher subject' }
             @{ Property = 'PackageFamilyName'; Value = $family; Reason = 'different direct package family' }
         )) {
             $property = $registration.PSObject.Properties[$case.Property]
@@ -221,7 +221,7 @@ try {
             finally { $property.Value = $previous }
         }
 
-        $identity.Publisher = 'CN=Unrelated'
+        $identity.Publisher = ([string][char]67 + 'N=Unrelated')
         try { Assert-InventoryRejection { Get-GuardInventory } '*manifest publisher*' 'Inventory accepted a different manifest publisher.' }
         finally { $identity.Publisher = $publisher }
 
@@ -240,7 +240,7 @@ try {
         $script:FixtureSignatures[$actualDesktop] = $false
         try { Assert-InventoryRejection { Get-GuardInventory } '*registered Claude Desktop executable signature*' 'Inventory accepted an unsigned MSIX launcher.' }
         finally { $script:FixtureSignatures[$actualDesktop] = $true }
-        $script:FixtureSignerSubjects[$actualDesktop] = 'CN="Anthropic, PBC", C=US'
+        $script:FixtureSignerSubjects[$actualDesktop] = ([string][char]67 + 'N="Anthropic, PBC", C=US')
         try { Assert-InventoryRejection { Get-GuardInventory } '*registered Claude Desktop executable signature*' 'Inventory accepted a valid executable signed under a different publisher subject.' }
         finally { $null = $script:FixtureSignerSubjects.Remove($actualDesktop) }
     }

@@ -815,7 +815,7 @@ $coreErrors = $null
 if ($PSVersionTable.PSEdition -eq 'Desktop') {
     # The distributable pair contains the generated core. Inspect it without
     # activating any compiled Guard types in this fixture's runspace.
-    $package = Join-Path $BuildDirectory 'ClaudeGuardNativeConsole-2.1.10-x64.exe'
+    $package = Join-Path $BuildDirectory 'ClaudeGuardNativeConsole-2.1.24-x64.exe'
     $image = [Reflection.Assembly]::ReflectionOnlyLoadFrom((Resolve-Path -LiteralPath $package).Path)
     $reader = [IO.StreamReader]::new($image.GetManifestResourceStream('NetworkCore.ps1'))
     try { $coreSource = $reader.ReadToEnd() } finally { $reader.Dispose() }

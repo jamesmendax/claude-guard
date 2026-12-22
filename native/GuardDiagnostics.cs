@@ -13,18 +13,18 @@ namespace ClaudeGuardNative
     internal static partial class GuardDiagnostics
     {
         private const int MaxBytes = 65536;
-        private const string ExitAttemptPattern = "(?:Configuration|Route|Bind|DNS|TCP|TLS|HTTP|Trace|Policy)\\.(?:Timeout|Reset|Transport|Authentication|Certificate|Rejected|Invalid|Other|Verified)";
+        private const string ExitAttemptPattern = "(?:Configuration|Route|Bind|DNS|TCP|TLS|HTTP|Trace|Policy)\\.(?:Timeout|Reset|Transport|Authentication|Certificate|Rejected|Invalid|Unavailable|Other|Verified)";
         private static readonly Regex ExitHistoryPattern = new Regex(
-            "\\A" + ExitAttemptPattern + "(?:," + ExitAttemptPattern + "){0,4}(?:,Companion\\.Verified)?\\z", RegexOptions.CultureInvariant);
+            "\\A" + ExitAttemptPattern + "(?:," + ExitAttemptPattern + "){0,11}(?:,(?:Companion|Final|Independent)\\.Verified)?\\z", RegexOptions.CultureInvariant);
         // Each attempt is ordinal/count:DNS/TCP/TLS/HTTP/TLS socket timeout/total. All times are in ms, capped at 999999.
         // Zero destinations means resolution did not complete; -1 means a stage or timeout was not reached.
         // The socket timeout is per operation. It is not a deadline for the whole TLS handshake.
         private const string ExitTimingPattern = "[0-9]{1,6}/[0-9]{1,6}:(?:-1|[0-9]{1,6})(?:/(?:-1|[0-9]{1,6})){4}/[0-9]{1,6}";
         private static readonly Regex ExitAttemptTimingPattern = new Regex(
-            "\\A" + ExitTimingPattern + "(?:," + ExitTimingPattern + "){0,4}\\z", RegexOptions.CultureInvariant);
+            "\\A" + ExitTimingPattern + "(?:," + ExitTimingPattern + "){0,11}\\z", RegexOptions.CultureInvariant);
         private const string ProtectionAge = "(?:-1|[0-9]{1,6})";
         private static readonly Regex StepPattern = new Regex(
-            @"\A[0-3]/(?:Queue|Start|Bind|DNS|TCP|TLS|HTTP|Trace|Retry|Result|Job|QueueRead|Processes|Rules|Inventory|Route|Firewall|Direct(?:Import|Profiles|Rules|Application|Address|Interface|InterfaceType|Port|Security|Service|Validate)|Approved|Scope|Policy|Tick)/[0-9]{1,6}\z", RegexOptions.CultureInvariant);
+            @"\A(?:[0-9]|1[0-2])/(?:Queue|Start|Bind|DNS|TCP|TLS|HTTP|Trace|Retry|Result|Job|QueueRead|Processes|Rules|Inventory|Route|Firewall|Direct(?:Import|Profiles|Rules|Application|Address|Interface|InterfaceType|Port|Security|Service|Validate)|Approved|Scope|Policy|Tick)/[0-9]{1,6}\z", RegexOptions.CultureInvariant);
         private static readonly Regex ProtectionTripPattern = new Regex(
             "\\A(?:ExitExpired|LocalExpired|Firewall1Expired|Firewall2Expired|LocalInvalid|BindingChanged|"
             + "FirewallInvalid|ExitInterrupted|ExitRejected|ExitUnverified|ExitStale|MonitorError|"

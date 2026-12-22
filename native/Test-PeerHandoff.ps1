@@ -8,8 +8,8 @@ $readerType = $image.GetType('ClaudeGuardNative.SessionFirewall', $true)
 $instance = [Reflection.BindingFlags]'Instance,NonPublic'
 $factory = $monitorType.GetMethod('CreateObservation', [Reflection.BindingFlags]'NonPublic,Static')
 $clock = [Func[long]]{ return $script:instant }
-$current = $image.GetName().Version.ToString() -ceq '2.1.10.0'
-if (!$current) { throw 'Build 2.1.10 is required.' }
+$current = $image.GetName().Version.ToString() -ceq '2.1.24.0'
+if (!$current) { throw 'Build 2.1.24 is required.' }
 function Check([bool]$ok, [string]$message) {
     if (!$ok) { throw "PeerHandoff: $message" }
 }
@@ -180,4 +180,4 @@ if (!$current) {
     NoAssignment
     Proofs 0
 }
-"PASS 2.1.10 peer handoff replay"
+"PASS 2.1.24 peer handoff replay"

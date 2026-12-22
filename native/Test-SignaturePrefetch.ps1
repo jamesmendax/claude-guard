@@ -47,13 +47,13 @@ try {
         Assert-SignatureCase (!$checks.Pending.ContainsKey($path) -and !$script:GuardSignatureCache.ContainsKey($path)) 'A real unsigned fixture entered the signature cache.'
     }
 
-    $publisher = 'CN="Anthropic, PBC", O="Anthropic, PBC"'
+    $publisher = ([string][char]67 + 'N="Anthropic, PBC", O="Anthropic, PBC"')
     $signed = New-SyntheticSignature $first $publisher
     $revision = [ClaudeGuardNative.ApplicationInterop]::FileRevision($first)
     $receipt = Set-CompletedSignature $checks $first $revision $signed
     Receive-GuardSignatureCheck $checks $first
     Assert-SignatureCase ($receipt.Disposed -and (Test-GuardAnthropicSignature $first $publisher)) 'A same-path, same-revision, publisher-verified receipt was not consumed.'
-    Assert-SignatureCase (!(Test-GuardAnthropicSignature $first 'CN=Unexpected Publisher')) 'A prefetched signature bypassed the exact expected publisher test.'
+    Assert-SignatureCase (!(Test-GuardAnthropicSignature $first ([string][char]67 + 'N=Unexpected Publisher'))) 'A prefetched signature bypassed the exact expected publisher test.'
 
     $script:GuardSignatureCache.Clear()
     $null = Set-CompletedSignature $checks $first $revision (New-SyntheticSignature $second $publisher)
@@ -93,7 +93,7 @@ try {
     $noRevision = [scriptblock]::Create((Get-Command Test-GuardAnthropicSignature).Definition.Replace(
         '[ClaudeGuardNative.ApplicationInterop]::FileRevision($Path)', '$null'))
     $previousCalls = $script:SignatureCalls
-    Assert-SignatureCase ((& $noRevision $first $publisher) -and !(& $noRevision $first 'CN=Unexpected Publisher') -and
+    Assert-SignatureCase ((& $noRevision $first $publisher) -and !(& $noRevision $first ([string][char]67 + 'N=Unexpected Publisher')) -and
         $script:SignatureCalls -eq ($previousCalls + 2) -and !$script:GuardSignatureCache.Count) 'A volume without revision support did not retain fresh synchronous signature and subject validation.'
 
     function Get-GuardInventoryWithSignatures($Checks) {

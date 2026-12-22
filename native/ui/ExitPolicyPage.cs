@@ -334,12 +334,12 @@ namespace ClaudeGuardNative
             timingLabel.Text = UiStrings.T("Session protection", "会话防护");
 
             intervalPrefix.Text = UiStrings.T("Every 4 s", "每 4 秒复查");
-            intervalHint.Text = UiStrings.T("30 s maximum age", "核验有效期最长 30 秒");
+            intervalHint.Text = UiStrings.T("30 s / up to 90 s", "\u4e00\u822c 30 \u79d2\uff0c\u6700\u957f 90 \u79d2");
             intervalHint.ToolTip = UiStrings.T(
-                "Up to three attempts of 6 seconds each with 0.5 seconds between them. Guard stops at a mismatch, failed final attempt or expiry, whichever comes first.",
-                "每次最多 6 秒，间隔 0.5 秒，最多 3 次。确认出口不符、尝试用尽或核验过期，任一情况出现即停止。");
+                "Only a previously verified session with no reply can retry for up to 90 seconds from its last verified sample. Local and firewall checks must stay current. An exit mismatch or a network change during this retry stops the session.",
+                "\u5e73\u65f6\u6838\u9a8c\u6709\u6548\u671f\u4e3a 30 \u79d2\u3002\u53ea\u6709\u539f\u4f1a\u8bdd\u5df2\u901a\u8fc7\u6838\u9a8c\u3001\u6682\u65f6\u6ca1\u56de\u4fe1\uff0c\u672c\u673a\u548c\u9632\u706b\u5899\u53c8\u6301\u7eed\u6b63\u5e38\u65f6\uff0c\u624d\u4ece\u4e0a\u6b21\u6709\u6548\u53d6\u6837\u8d77\u6700\u591a\u7b49 90 \u79d2\u3002\u51fa\u53e3\u4e0d\u7b26\u6216\u91cd\u8bd5\u671f\u95f4\u7f51\u7edc\u6709\u53d8\uff0c\u7acb\u5373\u505c\u6b62\u3002");
             tolerancePrefix.Text = UiStrings.T("Attempts", "尝试次数");
-            toleranceHint.Text = UiStrings.T("1–5 at launch, up to 3 during use", "启动时 1–5 次，使用时最多 3 次");
+            toleranceHint.Text = UiStrings.T("1-5 at launch, up to 3 before fallback", "\u542f\u52a8\u65f6 1 \u81f3 5 \u6b21\uff0c\u5e73\u65f6\u5148\u8bd5\u6700\u591a 3 \u6b21");
             AutomationProperties.SetName(intervalBox, UiStrings.T("Previous version interval", "旧版间隔"));
             AutomationProperties.SetName(toleranceBox, UiStrings.T("Total attempts for temporary errors", "短暂故障的总尝试次数"));
 
