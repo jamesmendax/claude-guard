@@ -1,4 +1,8 @@
-# Claude Guard Native 2.1.33
+# Claude Guard Native 2.1.33 with MCP Bridge
+
+**Use the assets labelled MCP-Bridge** on the [2.1.33 release page](https://github.com/jamesmendax/claude-guard/releases/tag/v2.1.33). The original unlabelled files on that page are Guard only. This supplement has its [own source tag](https://github.com/jamesmendax/claude-guard/tree/v2.1.33-mcp-bridge.1). Keep the original checksums for the original files.
+
+The optional Bridge page and tray controls are built in. The switch is off on a new profile. For the local Node.js and Python requirements, connection snippets, exclusions and shutdown procedure, see [Connect your apps](bridge/README.md).
 
 Claude Guard is an independent Windows x64 launcher for Claude Desktop and the native Claude Code CLI. It checks a full-tunnel VPN or TUN connection, the approved public exit and the applicable Windows Firewall rules. A failed check can prevent startup or end a running client. Save your work frequently.
 
@@ -11,11 +15,13 @@ Claude Guard is an independent Windows x64 launcher for Claude Desktop and the n
 - Guard rechecks ageing firewall evidence before releasing a suspended client. A failed connection can trigger a new dashboard check. Only the user can start another launch.
 - Two groups of live firewall checks can progress independently. Guard limits competing requests and can retry a delayed group without discarding the other group's valid result. Each group has a hard 45-second limit measured from the start of its last verified check. Some failures stop the client sooner.
 - Guard checks process identity and distinguishes a confirmed child exit from a live process whose identity cannot be verified. The dashboard combines redundant work for a recently checked, unchanged process list.
-- A managed CLI caller can request stricter memory and query limits. Workstation-specific assistants, MCP messaging adapters, project restrictions and private deployment tools are outside this public distribution. Ordinary CLI launches retain the client's permission settings unless the user explicitly selects a mode.
+- A managed CLI caller can request stricter memory and query limits. This distribution includes the local message relay, per-user Claude project exclusions and optional protected assistant integration. It contains no preconfigured workstation, account or chat identities. Ordinary CLI launches retain the client's permission settings unless the user explicitly selects a mode.
 
 ## Choosing a package
 
-Use the setup executable for installation or the portable ZIP for the matched GUI and console. Verify the downloaded file against the release's `SHA256SUMS.txt`. The portable ZIP has a separate checksum list for its two executables. The source ZIP matches the public Git tag. Keep files from the same build together.
+Use the setup executable for installation or the portable ZIP for the matched GUI and console. Verify the downloaded file against the release's `MCP-Bridge-SHA256SUMS.txt`. The portable ZIP has a separate checksum list for its two executables. The source ZIP matches the supplementary Git tag. Keep files from the same build together.
+
+**Already using Guard 2.1.33?** Setup checks the contents of an existing version directory. It will not overwrite a different build of the same version. Back up your own settings, close protected sessions and quit Guard. Use the matched Bridge portable pair in an empty folder, or remove the previous public installation using its own matching portable console before installing this edition. Do not copy the new GUI onto an old console or mix the refresh task between builds. Leave private or managed installations under their existing deployment process.
 
 ## Install and configure
 
@@ -57,10 +63,12 @@ Use an x64 Windows PowerShell 5.1 session with .NET Framework 4.8, its C# compil
 
 The build creates a new shared identifier for the GUI and console, embeds the same pair in Setup and verifies the package without installing it. The output directory defaults to `native\.build`. Use `native\Build-NativeGuard.ps1` for the pair alone. Rebuilt binaries will have different checksums.
 
+The Bridge build compiles three Windows helper programs, embeds the named runtime files and binds the GUI to the exact console hash. No npm install is needed for the bundled SDK. Run [the Bridge-specific checks](bridge/README.md#verification) as well.
+
 The release suite uses simulated observations and clocks. A pass does not establish stability on a particular machine. Review [the test scope and host checks](native/LIMITATIONS.md) before relying on a live session.
 
 ## Returning to 2.1.24
 
 The [2.1.24 release](https://github.com/jamesmendax/claude-guard/releases/tag/v2.1.24) remains the designated public fallback. Save work, close protected sessions, verify the older package and restore one matched build. Check launchers, maintenance settings, exit policy and firewall coverage before opening a client. Switching Guard versions does not restore client data.
 
-Distributed under the [GNU General Public License](LICENSE).
+Guard is distributed under the [GNU General Public License](LICENSE). The embedded Bridge includes the [MIT-licensed codex-mcp-bridge](bridge/LICENSE) and [third-party dependencies](bridge/vendor/THIRD-PARTY-NOTICES.txt).

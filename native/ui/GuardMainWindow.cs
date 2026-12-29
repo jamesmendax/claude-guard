@@ -286,17 +286,19 @@ namespace ClaudeGuardNative
             trayOpenDesktopItem.Click += delegate { StartGuardedDesktopLaunch(); };
             trayOpenCliItem.Click += delegate { LaunchGuardedCliTerminal(); };
             trayStopClaudeItem.Click += delegate { ConfirmStopClaude(); };
+            trayBridgeItem.Click += delegate { RestoreWindow(); OrbitShow(OrbitPage.Bridge); };
+            trayBridgeToggle.Click += delegate { RequestBridgeChange(!bridgeSnapshot.Enabled); };
             trayHygieneItem.Click += delegate { RestoreWindow(); SelectTab(2); };
             trayExitItem.Click += delegate { ExitFromTray(); };
 
             trayMenu.Items.AddRange(new Forms.ToolStripItem[]
             {
                 trayShowItem, trayCheckItem, trayTripLogItem, trayHistoryItem, trayOpenDesktopItem, trayOpenCliItem, trayStopClaudeItem,
-                new Forms.ToolStripSeparator(), trayHygieneItem,
+                new Forms.ToolStripSeparator(), trayBridgeItem, trayBridgeToggle, trayHygieneItem,
                 new Forms.ToolStripSeparator(), trayExitItem
             });
 
-            trayMenu.Opening += delegate { trayExitItem.Enabled = CanExitFromTray(); };
+            trayMenu.Opening += delegate { PaintBridgeTray(); trayExitItem.Enabled = CanExitFromTray(); };
             tray = new Forms.NotifyIcon
             {
                 Icon = trayIconWarn,
@@ -317,6 +319,7 @@ namespace ClaudeGuardNative
                 GuardRunLog.Write("Dashboard.Loaded", "Tray.Visible=True");
                 TriggerStatusCheck(shortcutStatus: pendingAutoLaunch);
                 sessionPoll.Start();
+                OpenBridgeControls();
             };
             monitorExpiry.Tick += MonitorExpired;
             sessionPoll.Tick += delegate
@@ -534,6 +537,7 @@ namespace ClaudeGuardNative
         private void ApplyLocalization()
         {
             railRefreshCaption.Text = UiStrings.T("Auto refresh", "后台自动刷新");
+            PaintBridgeTray();
             trayShowItem.Text = UiStrings.T("Show Claude Guard", "显示主窗口");
             trayHistoryItem.Text = UiStrings.T("Run log", "运行记录");
             trayCheckItem.Text = UiStrings.T("Check protection", "重新检查状态");
@@ -1820,6 +1824,7 @@ namespace ClaudeGuardNative
 
         private void OnWindowClosed(object sender, EventArgs e)
         {
+            if (bridgeController != null) bridgeController.Dispose();
             CloseIncidentDrawer();
             CancelIdleLaunchRecheck();
             GuardRunLog.Write("Dashboard.Closed", "Dispose tray");

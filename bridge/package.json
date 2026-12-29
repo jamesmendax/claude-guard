@@ -1,0 +1,15 @@
+{
+  "name": "claude-guard-mcp-bridge",
+  "version": "2.7.5+local.10",
+  "description": "Guard-managed local Codex, Claude and Antigravity adapters for Windows x64",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "upstream": "https://github.com/buidangminh23/codex-mcp-bridge",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

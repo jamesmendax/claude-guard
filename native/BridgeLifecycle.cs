@@ -1,0 +1,128 @@
+using System;
+using System.Globalization;
+using System.Diagnostics;
+
+namespace ClaudeGuardNative
+{
+    // This value is deliberately separate from GuardResult and GuardIconState.
+    // A Bridge error has no authority to change a protection decision.
+    internal sealed class BridgeView
+    {
+        internal readonly string State, Reason;
+        internal readonly int Clients, Processes, Active, Codex, Claude, Antigravity;
+        internal readonly long PrivateBytes;
+        internal readonly bool Enabled;
+        internal readonly DateTime ReceivedAtUtc;
+
+        internal BridgeView(string state, bool enabled, string reason = "ok",
+            int clients = 0, int processes = 0, int active = 0, long privateBytes = 0,
+            int codex = 0, int claude = 0, int antigravity = 0)
+        {
+            State = state; Enabled = enabled; Reason = reason;
+            Clients = clients; Processes = processes; Active = active; PrivateBytes = privateBytes;
+            Codex = codex; Claude = claude; Antigravity = antigravity;
+            ReceivedAtUtc = DateTime.UtcNow;
+        }
+
+        internal static BridgeView Attention(string reason, bool enabled)
+        {
+            return new BridgeView("attention", enabled, reason);
+        }
+
+        internal BridgeView Stopping()
+        {
+            return new BridgeView("stopping", false, "ok", Clients, Processes, Active, PrivateBytes,
+                Codex, Claude, Antigravity);
+        }
+
+        private static long Count(string value, long limit)
+        {
+            long n;
+            if (!Int64.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out n) ||
+                n < 0 || n > limit || value != n.ToString(CultureInfo.InvariantCulture)) throw new FormatException();
+            return n;
+        }
+
+        internal static BridgeView Parse(string line)
+        {
+            if (String.IsNullOrEmpty(line) || line.Length > 150) throw new FormatException();
+            var fields = line.Split(' ');
+            if (fields.Length != 10 || fields[0] != "BRIDGE2") throw new FormatException();
+            string state = fields[1], reason = fields[9];
+            bool fault = state == "attention";
+            if ((!fault && state != "off" && state != "on" && state != "stopping") ||
+                reason != (fault ? "unconfirmed" : "ok")) throw new FormatException();
+            int clients = (int)Count(fields[2], 96), processes = (int)Count(fields[3], 97);
+            int active = (int)Count(fields[4], 254);
+            long memory = Count(fields[5], Int64.MaxValue);
+            int codex = (int)Count(fields[6], 96), claude = (int)Count(fields[7], 96);
+            int other = (int)Count(fields[8], 96);
+            if (codex + claude + other != clients ||
+                (processes == 0 && (clients != 0 || active != 0 || memory != 0 || (!fault && state != "off"))) ||
+                (processes > 0 && (state == "off" || processes != clients + 1 || (memory == 0 && !fault))) ||
+                (active > 0 && clients == 0)) throw new FormatException();
+            return new BridgeView(state, state == "on", reason, clients, processes, active, memory, codex, claude, other);
+        }
+
+        internal bool SameDisplay(BridgeView prior)
+        {
+            return prior != null && State == prior.State && Reason == prior.Reason && Enabled == prior.Enabled &&
+                Active == prior.Active && Processes == prior.Processes && Claude == prior.Claude &&
+                Codex == prior.Codex && Antigravity == prior.Antigravity &&
+                PrivateBytes / 65536 == prior.PrivateBytes / 65536;
+        }
+    }
+
+    internal sealed class BridgeLifecycle
+    {
+        internal bool StopRequested { get; private set; }
+        internal bool Unconfirmed { get; private set; }
+        internal bool Terminal { get; private set; }
+        internal BridgeView Last { get; private set; }
+        internal long LastTicks { get; private set; }
+
+        internal BridgeLifecycle(long now)
+        {
+            Last = new BridgeView("starting", true);
+            LastTicks = now;
+        }
+        internal void RequestStop()
+        {
+            StopRequested = true;
+            if (!Unconfirmed) Last = Last.Stopping();
+        }
+        internal void Fail()
+        {
+            StopRequested = Unconfirmed = true;
+            Last = BridgeView.Attention("unconfirmed", false);
+        }
+        internal void Read(string line, long now)
+        {
+            if (Terminal || now < LastTicks) { Fail(); return; }
+            BridgeView next;
+            try { next = BridgeView.Parse(line); }
+            catch (FormatException) { Fail(); return; }
+            LastTicks = now;
+            if (next.State == "attention" || (!StopRequested && next.State != "on"))
+            {
+                Fail();
+                return;
+            }
+            if (next.State == "off") Terminal = true;
+            // The final packet alone cannot turn the switch off. Wait for the
+            // exact process to exit and for the independent absence check.
+            if (!Unconfirmed) Last = StopRequested ? next.Stopping() : next;
+        }
+        internal bool Stale(long now)
+        {
+            return now < LastTicks || now - LastTicks >
+                Stopwatch.Frequency * (Last.State == "starting" ? 20L : 6L);
+        }
+        internal BridgeView Finish(int code, bool empty, bool preference)
+        {
+            if (!StopRequested || Unconfirmed || !Terminal || code != 0 || !empty)
+                return BridgeView.Attention("unconfirmed", preference);
+            return preference ? BridgeView.Attention("preference", true) : new BridgeView("off", false);
+        }
+    }
+}

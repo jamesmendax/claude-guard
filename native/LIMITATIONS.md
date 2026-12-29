@@ -2,7 +2,7 @@
 
 Guard applies Windows Firewall rules to the client programs and packages in its verified inventory. A browser, plug-in, MCP server, command-line utility or new executable outside that inventory can have a different network path. The launcher is intended to guard sessions it starts. Do not infer continuous verification from a tray icon or a dashboard check.
 
-An exit probe describes the HTTPS request used for that observation. It cannot prove the absence of DNS, WebRTC or other leaks. It also cannot guarantee account access. Use each service according to its terms and availability. The public release contains no local profiles, accounts, personal network rules, message relay or private assistant runtime.
+An exit probe describes the HTTPS request used for that observation. It cannot prove the absence of DNS, WebRTC or other leaks. It also cannot guarantee account access. Use each service according to its terms and availability. The public release contains no local profiles, accounts or personal network rules. The optional MCP Bridge is a local relay. The client applications can send received content to their own services and act with their own permissions. Only connect accounts, projects and peers you intend to trust. The Bridge does not add Windows firewall coverage to Node.js, Python, Codex, Antigravity, external tools or third-party plug-ins.
 
 ## Before launch
 

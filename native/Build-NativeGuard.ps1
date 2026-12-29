@@ -32,7 +32,21 @@ $framework = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
 $wpf = Join-Path $framework 'WPF'
 $automation = Join-Path $env:windir 'Microsoft.NET\assembly\GAC_MSIL\System.Management.Automation\v4.0_3.0.0.0__31bf3856ad364e35\System.Management.Automation.dll'
 $cim = Join-Path $env:windir 'Microsoft.NET\assembly\GAC_MSIL\Microsoft.Management.Infrastructure\v4.0_1.0.0.0__31bf3856ad364e35\Microsoft.Management.Infrastructure.dll'
+$null = & (Join-Path $PSScriptRoot 'Build-Bridge.ps1') -OutputDirectory $buildFolder
+$bridgeFile = Join-Path $buildFolder 'GuardBridge.zip'
 $compilerArguments = @(
+    '/reference:System.IO.Compression.dll',
+    "/resource:$bridgeFile,GuardBridge.zip",
+    (Join-Path $PSScriptRoot 'BridgeBundle.cs'),
+    (Join-Path $PSScriptRoot 'BridgePaths.cs'),
+    (Join-Path $PSScriptRoot 'BridgeInstall.cs'),
+    (Join-Path $PSScriptRoot 'BridgeWorkers.cs'),
+    (Join-Path $PSScriptRoot 'BridgeController.cs'),
+    (Join-Path $PSScriptRoot 'BridgeLifecycle.cs'),
+    (Join-Path $PSScriptRoot 'BridgeRegistration.cs'),
+    (Join-Path $PSScriptRoot 'ui\BridgeCommands.cs'),
+    (Join-Path $PSScriptRoot 'ui\OrbitBridge.cs'),
+    (Join-Path $PSScriptRoot 'ui\BridgeSettings.cs'),
     '/nologo', '/platform:x64', '/optimize+', '/warnaserror+', '/codepage:65001',
     "/reference:$automation",
     "/reference:$cim",
@@ -128,9 +142,11 @@ $consoleName = "ClaudeGuardNativeConsole-$version-x64.exe"
 $app = Join-Path $buildFolder $appName
 $console = Join-Path $buildFolder $consoleName
 $compiler = Join-Path $framework 'csc.exe'
-Invoke-GuardBuildTool -Executable $compiler -ToolArguments (@('/target:winexe',"/out:$app") + $compilerArguments)
 $management = "/resource:$(Join-Path $PSScriptRoot 'Manage-NativeGuard.ps1'),Manage-NativeGuard.ps1"
 Invoke-GuardBuildTool -Executable $compiler -ToolArguments (@('/target:exe','/define:GUARD_CONSOLE',$management,"/out:$console") + $compilerArguments)
+$consolePin = Join-Path $buildFolder 'GuardBridgeConsole.sha256'
+[IO.File]::WriteAllText($consolePin,(Get-GuardBuildHash $console).ToLowerInvariant(),[Text.Encoding]::ASCII)
+Invoke-GuardBuildTool -Executable $compiler -ToolArguments (@('/target:winexe',"/out:$app","/resource:$consolePin,GuardBridgeConsole.sha256") + $compilerArguments)
 foreach ($binary in @($app, $console)) {
     $identity = [Reflection.AssemblyName]::GetAssemblyName($binary)
     $file = [Diagnostics.FileVersionInfo]::GetVersionInfo($binary)

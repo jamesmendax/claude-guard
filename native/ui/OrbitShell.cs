@@ -15,7 +15,7 @@ namespace ClaudeGuardNative
     // Presentation only. The existing owner, tray and console decide what can run.
     internal sealed partial class GuardMainWindow
     {
-        private enum OrbitPage { Home, Launch, Connection, Privacy, Activity, Icons, Settings, Policy, Cleanup, System, Details }
+        private enum OrbitPage { Home, Launch, Connection, Privacy, Activity, Bridge, Icons, Settings, Policy, Cleanup, System, Details }
         private enum OrbitIssue
         {
             None, Pending, Stale, StopUnknown, Stopped, Identity, Busy, Proxy, Adapter, Route, ExitMismatch,
@@ -110,6 +110,7 @@ namespace ClaudeGuardNative
                 case "Connection": return "M22,12 A10,10 0 1 0 2,12 A10,10 0 1 0 22,12 M2,12 H22 M12,2 C6,6 6,18 12,22 C18,18 18,6 12,2";
                 case "Privacy": return "M4,10 H20 V21 H4 Z M7,10 V7 A5,5 0 0 1 17,7 V10 M12,14 V17";
                 case "Activity": return "M22,12 A10,10 0 1 0 2,12 A10,10 0 1 0 22,12 M12,6 V12 L16,15";
+                case "Bridge": return "M2,9 H17 L12,4 M22,15 H7 L12,20 M17,9 L16,8 M7,15 L8,16";
                 case "Icons": return "M2,4 H22 V17 H2 Z M12,17 V21 M8,21 H16 M8,10 L11,13 16,8";
                 case "Settings": return "M10,2 H14 L15,5 17,6 20,5 22,9 20,11 V13 L22,15 20,19 17,18 15,19 14,22 H10 L9,19 7,18 4,19 2,15 4,13 V11 L2,9 4,5 7,6 9,5 Z M16,12 A4,4 0 1 0 8,12 A4,4 0 1 0 16,12";
                 case "Code": return "M2,4 H22 V20 H2 Z M6,9 L9,12 6,15 M12,15 H17";
@@ -280,6 +281,7 @@ namespace ClaudeGuardNative
                 case OrbitPage.Connection: return OrbitT("Connection", "\u8fde\u63a5");
                 case OrbitPage.Privacy: return OrbitT("Privacy", "\u9690\u79c1");
                 case OrbitPage.Activity: return OrbitT("Activity", "\u6d3b\u52a8\u8bb0\u5f55");
+                case OrbitPage.Bridge: return "MCP Bridge";
                 case OrbitPage.Icons: return OrbitT("Status icons", "\u72b6\u6001\u56fe\u6807");
                 case OrbitPage.Settings: return OrbitT("Settings", "\u8bbe\u7f6e");
                 case OrbitPage.Policy: return OrbitT("Exit policy", "\u51fa\u53e3\u89c4\u5219");
@@ -413,6 +415,7 @@ namespace ClaudeGuardNative
             brand.Children.Add(word);
             orbitRailTop.Children.Add(brand);
             for (int i = 0; i < 5; i++) OrbitAddNavigation(orbitRailTop, (OrbitPage)i);
+            OrbitAddNavigation(orbitRailTop, OrbitPage.Bridge);
             rail.Children.Add(orbitRailTop);
             var footer = new StackPanel();
             OrbitAddNavigation(footer, OrbitPage.Icons);
@@ -468,14 +471,20 @@ namespace ClaudeGuardNative
                 var b = pair.Value;
                 string name = OrbitPageName(pair.Key);
                 string ink = selected ? "#FFFFFF" : OrbitInk;
-                var row = OrbitColumns(53, 0);
+                var row = OrbitColumns(53, pair.Key == OrbitPage.Bridge ? -1 : 0);
                 row.Height = 54;
                 row.ClipToBounds = true;
                 OrbitColumn(row, OrbitIcon(pair.Key.ToString(), 24, ink), 0);
                 var label = OrbitText(name, 18, ink, true);
                 label.FontWeight = selected ? FontWeights.Bold : FontWeights.SemiBold;
                 OrbitColumn(row, label, 1);
-                if (selected)
+                if (pair.Key == OrbitPage.Bridge)
+                {
+                    bridgeRailStatus = OrbitText(BridgeStateLabel(), 14, ink, true);
+                    bridgeRailStatus.Margin = new Thickness(5, 0, 17, 0);
+                    OrbitColumn(row, bridgeRailStatus, 2);
+                }
+                else if (selected)
                 {
                     var arc = new Canvas { IsHitTestVisible = false };
                     var orbit = new Path
@@ -520,7 +529,9 @@ namespace ClaudeGuardNative
                 orbitReturn = orbitPage < OrbitPage.Policy ? orbitPage : OrbitSection(page);
             orbitPage = page;
             orbitBindings.Clear();
+            bridgeRender = null;
             OrbitSelect();
+            PaintBridge();
             orbitHero = null;
             orbitPanel.Children.Clear();
             orbitTools.Children.Clear();
@@ -568,6 +579,7 @@ namespace ClaudeGuardNative
                     case OrbitPage.Connection: OrbitConnection(body); break;
                     case OrbitPage.Privacy: OrbitPrivacy(body); break;
                     case OrbitPage.Activity: OrbitActivity(body); break;
+                    case OrbitPage.Bridge: OrbitBridge(body); break;
                     case OrbitPage.Icons: OrbitIcons(body); break;
                     case OrbitPage.Settings: OrbitSettings(body); break;
                 }
