@@ -24,7 +24,11 @@ namespace ClaudeGuardNative
             "\\A" + ExitTimingPattern + "(?:," + ExitTimingPattern + "){0,11}\\z", RegexOptions.CultureInvariant);
         private const string ProtectionAge = "(?:-1|[0-9]{1,6})";
         private static readonly Regex StepPattern = new Regex(
-            @"\A(?:[0-9]|1[0-2])/(?:Queue|Start|Bind|DNS|TCP|TLS|HTTP|Trace|Retry|Result|Job|QueueRead|Processes|Rules|Inventory|Route|Firewall|Direct(?:Import|Profiles|Rules|Application|Address|Interface|InterfaceType|Port|Security|Service|Validate)|Approved|Scope|Policy|Tick)/[0-9]{1,6}\z", RegexOptions.CultureInvariant);
+            @"\A(?:[0-9]|1[0-2])/(?:Queue|Start|Bind|DNS|TCP|TLS|HTTP|Trace|Retry|Result|"
+            + @"Job|Processes|DesktopJob|Rules|Inventory|Route|Binding|ProcessRefresh|Scope|Policy|ConfirmBinding|Tick|"
+            + @"Dispatch|WaitTurn|QueueRead|Firewall|Approved|"
+            + @"Direct(?:Import|Profiles|Rules|Application|Address|Interface|InterfaceType|Port|Security|Service|Validate))/[0-9]{1,6}\z",
+            RegexOptions.CultureInvariant);
         private static readonly Regex ProtectionTripPattern = new Regex(
             "\\A(?:ExitExpired|LocalExpired|Firewall1Expired|Firewall2Expired|LocalInvalid|BindingChanged|"
             + "FirewallInvalid|ExitInterrupted|ExitRejected|ExitUnverified|ExitStale|MonitorError|"

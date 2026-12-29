@@ -34,11 +34,15 @@ internal sealed class ExitRecovery
     bool Stalled { get { return test=="earlyHang" || test=="hung" || test=="late" ||
         test=="duringEvent" || test=="lostRules" || test=="lostBinding" ||
         test=="staleFirst" || test=="staleSecond" || test=="staleLocal" || test=="ambiguous"; } }
-    object round;
-    int delayedCount;
+    object round, primaryRound;
+    int delayedCount, primaryProbeThread, primaryRetryReleased;
     bool AtRetry(int n)
     {
-        var r = Volatile.Read(ref round);
+        return RetryPublished(Volatile.Read(ref round), n);
+    }
+
+    static bool RetryPublished(object r, int n)
+    {
         if (r == null) return false;
         var frame = r.GetType().GetField("Current",Hidden).GetValue(r);
         return frame != null && (int)frame.GetType().GetField("Number",Hidden).GetValue(frame)==n &&
@@ -179,10 +183,31 @@ internal sealed class ExitRecovery
         transport = a.GetType("ClaudeGuardNative.ExitProbe+MonitorTransport", true);
         proposed = proposal;
         test = choice;
+        // The field replay already ends its first reply at the second attempt time.
+        primaryRetryReleased = Field ? 1 : 0;
     }
 
     static long Stamp(int ms) { return (100000L + ms) * Stopwatch.Frequency / 1000; }
-    long Clock() { return Interlocked.Read(ref ticks); }
+    long Clock()
+    {
+        if (Volatile.Read(ref primaryProbeThread) == Thread.CurrentThread.ManagedThreadId)
+        {
+            int retry = Volatile.Read(ref primaryRetryReleased) + 1;
+            if (retry <= 2 && RetryPublished(primaryRound, retry))
+                Check(SpinWait.SpinUntil(() => Volatile.Read(ref primaryRetryReleased) >= retry, 2300),
+                    "Driver did not advance the primary clock " + retry);
+        }
+        return Interlocked.Read(ref ticks);
+    }
+
+    void AdvancePrimaryRetry(int retry, int next)
+    {
+        // A transport reply event precedes the worker's recorded completion time.
+        Check(SpinWait.SpinUntil(() => RetryPublished(primaryRound, retry), 1800),
+            "Primary retry was not published " + retry);
+        Advance(next);
+        Volatile.Write(ref primaryRetryReleased, retry);
+    }
     int Position() { return (int)((Clock() - Stamp(0)) * 1000 / Stopwatch.Frequency); }
     void Advance(int ms)
     {
@@ -328,6 +353,10 @@ internal sealed class ExitRecovery
             return Reply(1700,test!="retryForeign");
         }
         int n = Interlocked.Increment(ref starts);
+        if (n == 1) {
+            primaryRound = progress;
+            Volatile.Write(ref primaryProbeThread, Thread.CurrentThread.ManagedThreadId);
+        }
         if(Field) {
             Check(n<=3 && budget==6000,"Observed count");
             return FieldPrimary(n,progress,pending);
@@ -413,11 +442,9 @@ internal sealed class ExitRecovery
                 Advance(Field?7018:4018);
                 Check(first.Wait(1800),"First attempt");
                 Confirm(9920,true,test!="rulesOld");
-                Thread.Sleep(55);
-                if (!Field) Advance(10537);
+                if (!Field) AdvancePrimaryRetry(1, 10537);
                 Check(second.Wait(2200),"Second attempt");
-                Thread.Sleep(55);
-                Advance(Field?20058+FieldShift:17054);
+                AdvancePrimaryRetry(2, Field?20058+FieldShift:17054);
                 Check(third.Wait(3800),"Third attempt");
                 if (test!="mainChange" && test!="mixedVerdict") {
                     int localAt=Field?24700:21800;
@@ -499,7 +526,7 @@ internal sealed class ExitRecovery
         try {
             if(args.Length!=2 || !new HashSet<string>{"full","quick","previous","field"}.Contains(args[1])) return 2;
             var image=Assembly.Load(File.ReadAllBytes(args[0]));
-            if(image.GetName().Version.ToString()!=(args[1]=="previous"?"2.1.23.0":"2.1.24.0")) return 3;
+            if(image.GetName().Version.ToString()!=(args[1]=="previous"?"2.1.32.0":"2.1.33.0")) return 3;
             var cases=new[]{"first","second","blackout","hung","earlyHang","late","independent","finalGood",
                 "finalChange","foreign","mainChange","certificate","binding","invalidFinal","mixedVerdict",
                 "unmonitored","noNotifications","changedBefore","firstRound","rulesOld","localOld","lateFinal",
@@ -508,8 +535,8 @@ internal sealed class ExitRecovery
                 "staleLocal","staleFirst","staleSecond","ambiguous","nonUnique","noSecond",
                 "partial","httpStatus","lateRecognized","partialIndependent","partialFinal","retryPartial","retryStatus"};
             var fieldCases=new[]{"fieldReplied","fieldLast","fieldExact","fieldConflict","fieldEvent","fieldNewBudget","fieldLastSlot"};
-            if(args[1]=="previous") cases=new[]{"fieldPrevious"};
-            if(args[1]=="field") cases=fieldCases;
+            // Both adjacent builds use the same conditional recovery limits.
+            if(args[1]=="previous" || args[1]=="field") cases=fieldCases;
             if(args[1]=="full") {
                 var all=new List<string>(cases);
                 all.AddRange(fieldCases);

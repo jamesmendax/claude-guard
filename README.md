@@ -1,27 +1,27 @@
-# Claude Guard Native 2.1.24
+# Claude Guard Native 2.1.33
 
-An **unsigned Windows x64 prerelease** for launching an Anthropic-signed Claude Desktop or native Claude Code client through a verified VPN or TUN connection. This independent project is unaffiliated with Anthropic. It contains no account, client, VPN subscription, proxy profile or approved exit.
+Claude Guard is an independent Windows x64 launcher for Claude Desktop and the native Claude Code CLI. It checks a full-tunnel VPN or TUN connection, the approved public exit and the applicable Windows Firewall rules. A failed check can prevent startup or end a running client. Save your work frequently.
 
-Guard may stop a running client if the observed public exit changes, an effective firewall rule fails, or a required check cannot be refreshed in time. Save work frequently. A successful dashboard check only describes the last observation. Check the session indicator after launch.
+**This is an unsigned prerelease.** It is unaffiliated with Anthropic. The public distribution uses standard Windows folders and starts with empty exit approval lists. You supply the client, the connection and the approved exit. This package includes neither accounts nor VPN profiles.
 
-## Release and rollback
+[Download the 2.1.33 release](https://github.com/jamesmendax/claude-guard/releases/tag/v2.1.33) · [Review coverage and limits](native/LIMITATIONS.md) · [Previous public fallback](https://github.com/jamesmendax/claude-guard/releases/tag/v2.1.24)
 
-**2.1.24 is the selected usable fallback for future releases.** Keep the [tagged source and matching release files](https://github.com/jamesmendax/claude-guard/releases/tag/v2.1.24) together. Save work, close protected sessions, verify the checksums and use one complete build. After switching versions, check the launchers, exit policy and firewall paths before opening Claude. This designation does not guarantee uninterrupted sessions or restore client data.
+## What changed since 2.1.24
 
-The public build uses standard Windows folders and empty approval lists. It contains no local deployment settings. The setup and portable archives contain the same program pair. A fresh build has its own shared identifier.
+- Guard rechecks ageing firewall evidence before releasing a suspended client. A failed connection can trigger a new dashboard check. Only the user can start another launch.
+- Two groups of live firewall checks can progress independently. Guard limits competing requests and can retry a delayed group without discarding the other group's valid result. Each group has a hard 45-second limit measured from the start of its last verified check. Some failures stop the client sooner.
+- Guard checks process identity and distinguishes a confirmed child exit from a live process whose identity cannot be verified. The dashboard combines redundant work for a recently checked, unchanged process list.
+- A managed CLI caller can request stricter memory and query limits. Workstation-specific assistants, MCP messaging adapters, project restrictions and private deployment tools are outside this public distribution. Ordinary CLI launches retain the client's permission settings unless the user explicitly selects a mode.
 
-## Changes since 2.1.10
+## Choosing a package
 
-- The firewall monitor renews separate groups and tracks the age of each check. Preparing or replacing a reader cannot renew evidence.
-- A backup HTTPS check can use `api.ip2location.io` after repeated transport failures. Like the primary service, it can see and log the request's public IP.
-- An established session with missing replies can retry for at most 90 seconds from the start of the last successful exit check. This requires fresh local and firewall evidence and an unchanged observed connection. A changed exit or invalid proof can still stop the session sooner. A matching reply that finishes too late can be rejected.
-- Desktop maintenance checks the original Microsoft Store identity and the firewall paths for an in-place update. It does not migrate accounts between editions.
+Use the setup executable for installation or the portable ZIP for the matched GUI and console. Verify the downloaded file against the release's `SHA256SUMS.txt`. The portable ZIP has a separate checksum list for its two executables. The source ZIP matches the public Git tag. Keep files from the same build together.
 
 ## Install and configure
 
 1. Use a 64-bit Windows desktop with the .NET Framework, Windows PowerShell 5.1, Windows Firewall, and a local account that can approve elevation. Install the supported client separately. Connect a full-tunnel VPN or TUN adapter carrying public IPv4 traffic. A browser proxy alone cannot meet these requirements.
 2. Compare the setup file's SHA-256 digest with the published checksums. Run the installer with `--verify-only` to check the embedded package without installing. A matching hash alone cannot identify a publisher.
-3. Save work and exit all Claude and Guard sessions. Start setup and approve elevation as the same Windows user. Setup installs a matching GUI and console under `%ProgramFiles%\Claude Guard Native\2.1.24` and registers a background reader for sign-in. The optional rule refresh runs at sign-in and every five minutes. Leaving this option clear preserves a previously installed task.
+3. Save work and exit all Claude and Guard sessions. Start setup and approve elevation as the same Windows user. Setup installs a matching GUI and console under `%ProgramFiles%\Claude Guard Native\2.1.33` and registers a background reader for sign-in. The optional rule refresh runs at sign-in and every five minutes. Leaving this option clear preserves a previously installed task.
 4. Open Guard as an ordinary user. Choose **Configure firewall** and approve the request. Verify the intended VPN and review which client identities receive blocks on other interfaces and over IPv6.
 5. Under **Exit Policy**, enable exit verification. Approve the exact public IPv4 address of each trusted exit. If you also specify country codes, the country must match. The default HTTPS probe contacts `claude.ai`. During a session, the opening address and country must remain unchanged.
 6. Check that Windows device location is off. Review the Windows language, home region and time zone checks. A temporary time zone change affects the whole Windows session. Start Desktop or select a local project folder for CLI. Close protected sessions before intentionally changing exits.
@@ -31,7 +31,7 @@ The public build uses standard Windows folders and empty approval lists. It cont
 From a normal PowerShell window in your local project folder, run
 
 ```powershell
-$guard = Join-Path $env:ProgramFiles 'Claude Guard Native\2.1.24\ClaudeGuardNativeConsole.exe'
+$guard = Join-Path $env:ProgramFiles 'Claude Guard Native\2.1.33\ClaudeGuardNativeConsole.exe'
 & $guard --status --cli
 & $guard --cli --workspace $PWD.Path -- --continue
 ```
@@ -44,12 +44,23 @@ Close the clients before maintenance. Use the installed console as your ordinary
 
 Optional policy management starts with `--protect-updates`. This requests the Guard-owned Desktop policy, protects existing worker versions and disables the CLI updater in Guard-launched processes. Use `--update-state` to inspect it. The `--desktop-auto-on` and `--desktop-auto-off` commands control the enrolled Desktop setting. They do not change the global Microsoft Store update setting. Run `--restore-updates` before removing Guard if you enabled policy management.
 
-For removal, close the clients and Guard, extract the portable release with its checksums, and run the **matching portable** `ClaudeGuardNativeConsole-2.1.24-x64.exe --uninstall` from an elevated terminal under the same account. Add `--remove-rules` if you also want to remove Guard firewall rules.
+For removal, close the clients and Guard, extract the portable release with its checksums, and run the **matching portable** `ClaudeGuardNativeConsole-2.1.33-x64.exe --uninstall` from an elevated terminal under the same account. Add `--remove-rules` if you also want to remove Guard firewall rules.
 
-## Build and inspect
+## Build and verify
 
-Run `native\Build-Setup.ps1` from Windows PowerShell 5.1 to compile the GUI, console and setup program in `native\.build`. For just the portable pair, use `native\Build-NativeGuard.ps1`. Every build creates a fresh shared identifier. Keep the GUI, console and manifest from the same build together.
+Use an x64 Windows PowerShell 5.1 session with .NET Framework 4.8, its C# compiler, WPF, Windows PowerShell and Microsoft Management Infrastructure. From the repository root run
 
-Run `tests\Test-Release.ps1` from the repository root after building. It checks the pair and replays the exit, timing and reader handoff tests without starting Claude.
+```powershell
+.\native\Build-Setup.ps1
+.\tests\Test-Release.ps1
+```
 
-See [limitations and testing](native/LIMITATIONS.md) before relying on a guarded session. Review any output for personal information before sharing. This project is distributed under the [GNU General Public License](LICENSE).
+The build creates a new shared identifier for the GUI and console, embeds the same pair in Setup and verifies the package without installing it. The output directory defaults to `native\.build`. Use `native\Build-NativeGuard.ps1` for the pair alone. Rebuilt binaries will have different checksums.
+
+The release suite uses simulated observations and clocks. A pass does not establish stability on a particular machine. Review [the test scope and host checks](native/LIMITATIONS.md) before relying on a live session.
+
+## Returning to 2.1.24
+
+The [2.1.24 release](https://github.com/jamesmendax/claude-guard/releases/tag/v2.1.24) remains the designated public fallback. Save work, close protected sessions, verify the older package and restore one matched build. Check launchers, maintenance settings, exit policy and firewall coverage before opening a client. Switching Guard versions does not restore client data.
+
+Distributed under the [GNU General Public License](LICENSE).

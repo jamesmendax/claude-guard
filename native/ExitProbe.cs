@@ -375,6 +375,15 @@ namespace ClaudeGuardNative
         public static string SingleAdapterAddress(int expectedIndex, string expectedId)
         {
             if (expectedIndex <= 0 || String.IsNullOrWhiteSpace(expectedId)) return null;
+            string address;
+            int unused;
+            if (LiveAdapterBinding.TryRead(null, expectedIndex, expectedId, out address, out unused))
+                return address;
+            return ManagedSingleAdapterAddress(expectedIndex, expectedId);
+        }
+
+        private static string ManagedSingleAdapterAddress(int expectedIndex, string expectedId)
+        {
             try
             {
                 string address = null;
@@ -414,6 +423,17 @@ namespace ClaudeGuardNative
             if (address == null || address.AddressFamily != AddressFamily.InterNetwork ||
                 address.Equals(IPAddress.Any) || IPAddress.IsLoopback(address))
                 throw new InvalidOperationException("A specific VPN IPv4 source address is required.");
+            int owner;
+            string unused;
+            if (!LiveAdapterBinding.TryRead(address, expectedIndex, expectedId, out unused, out owner))
+                return ManagedSourceInterface(address, expectedIndex, expectedId);
+            if (owner == 0)
+                throw new InvalidOperationException("The VPN source interface is no longer available.");
+            return owner;
+        }
+
+        private static int ManagedSourceInterface(IPAddress address, int expectedIndex, string expectedId)
+        {
             int index = 0;
             foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
             {
@@ -649,6 +669,20 @@ namespace ClaudeGuardNative
         {
             return result != null && !result.Ok && result.TransientFailure && result.FailureStage == "TLS" &&
                 (result.FailureReason == "Timeout" || result.FailureReason == "Transport" || result.FailureReason == "Reset");
+        }
+
+        // This selects an idle status refresh only. A history is never exit proof.
+        // Reject incomplete histories, partial labels and any mixed-in verdict.
+        internal static bool IsTlsLossHistory(string history, int count)
+        {
+            if (count < 1 || count > 5 || String.IsNullOrEmpty(history) ||
+                history.Length > count * ("TLS.Transport".Length + 1) - 1) return false;
+            string[] entries = history.Split(',');
+            if (entries.Length != count) return false;
+            foreach (string entry in entries)
+                if (entry != "TLS.Transport" && entry != "TLS.Timeout" && entry != "TLS.Reset")
+                    return false;
+            return true;
         }
 
         // Only failures that carry no substantive verdict can be recovered.
@@ -1457,7 +1491,7 @@ namespace ClaudeGuardNative
                         budget.ThrowIfCancellationRequested();
                         string request = independent ? IndependentExit.Request : "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                             "Host: " + targetHost + "\r\n" +
-                            "User-Agent: ClaudeGuardNative/2.1.24\r\n" +
+                            "User-Agent: ClaudeGuardNative/2.1.33\r\n" +
                             "Accept: text/plain\r\n" +
                             "Connection: close\r\n\r\n";
                         byte[] payload = Encoding.ASCII.GetBytes(request);

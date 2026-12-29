@@ -1,20 +1,22 @@
-# Coverage and limits
+# Coverage and verification
 
-Guard applies program and package rules to the verified client inventory on the Windows host. Generic tools such as Git, Node.js and curl, browser extensions, separate clients and virtual machine traffic can have different network paths. Closing Guard does not provide continuous verification for applications launched on their own.
+Guard applies Windows Firewall rules to the client programs and packages in its verified inventory. A browser, plug-in, MCP server, command-line utility or new executable outside that inventory can have a different network path. The launcher is intended to guard sessions it starts. Do not infer continuous verification from a tray icon or a dashboard check.
 
-A successful exit probe concerns a specific HTTPS request. It cannot establish the route of every other request, rule out DNS or WebRTC leaks, guarantee account access, or determine how a service will evaluate a connection. Use the service in accordance with its terms and availability.
+An exit probe describes the HTTPS request used for that observation. It cannot prove the absence of DNS, WebRTC or other leaks. It also cannot guarantee account access. Use each service according to its terms and availability. The public release contains no local profiles, accounts, personal network rules, message relay or private assistant runtime.
 
-## Freshness
+## Before launch
 
-Guard measures evidence age from the start of a successful check. The normal exit, local and idle firewall deadlines are 30 seconds. The initial firewall evidence window is 45 seconds. An active verified group read has separate time limits. Its read time is capped at 40 seconds and the age of the previous proof at 75 seconds. The applicable stop may be earlier. Preparing a second reader never renews either group. The primary continues checking both groups until a safe transfer. Guard can stop a client sooner if a check fails or the verified exit changes.
+A firewall check can finish successfully and still be too old by the time the client is ready. The preparation path checks both groups, signed identity, local binding, route, scope and policy. It can request a fresh pair before releasing the suspended client. A slow second group cannot borrow the first group's time. A rejected check, a cancellation or a change of scope cannot be converted into a pass by retrying.
 
-At launch, the firewall evidence must be less than 13 seconds old. The admission and running checks have different purposes. A status screen or a diagnostic observation does not authorize a client to run.
+A managed assistant request can select stricter resource limits only after Guard validates a managed CLI run directory. Memory pressure can hold the new launch. It does not extend the time available to a running session. Rechecking dashboard status after a failed connection leaves the client closed.
 
-### Missing exit replies
+## During a session
 
-The 30-second exit deadline has a conditional exception. An established session can enter recovery only after unanswered transport attempts with current local checks, both firewall groups verified and no observed network change. The outer limit is 90 seconds from the **start of the last successful check**. Retries cannot move that limit. This can delay detection of a silent exit change. Conflicting evidence, a connection event during recovery or loss of the required local checks can stop the session earlier.
-
-The secondary check uses `api.ip2location.io` over HTTPS. Both check services can observe the public address used to reach them. A reply must meet its own timing and validation requirements. A late matching result does not establish what happened during the gap.
+- Guard measures evidence age from the start of the last successful observation. The ordinary exit and local freshness budgets are 30 seconds. Several checks can stop a session sooner.
+- The two firewall groups have independent limits of at most 45 seconds during a live session. The idle threshold is 30 seconds. An active read has its own limit of at most 40 seconds and remains subject to the earlier proof deadline.
+- Calling a provider, receiving partial progress, starting a retry or receiving a valid result for the other group cannot renew a group's proof. A dashboard refresh cannot authorise a session.
+- The exception for unanswered public exit probes is separate from firewall checking. An established session can retry for up to 90 seconds measured from the start of its last successful exit check. This requires current local evidence, both firewall groups verified and no observed network change. Retries cannot extend the deadline. A conflicting reply, lost protection or a network change during recovery can still end the session. Delayed replies can leave a period when a silent change of exit is harder to detect.
+- The configured HTTPS target and exit-check services can see the public address that reaches them. After repeated transport failures the backup can contact `api.ip2location.io`. A late matching result cannot establish what happened during a gap.
 
 ## Host checks
 
@@ -26,25 +28,15 @@ Windows device location, display language and home region are checked separately
 
 Review the application trip history and the local event file under `%LOCALAPPDATA%\ClaudeGuardNative`. Do not publish that directory, the exit policy file, subscription information, process command lines or raw probe results.
 
-## Regression tests
+## Reproducing the offline suite
 
-Use Windows PowerShell 5.1 at the repository root to build and check the release.
+Build and test from the public repository root in 64-bit Windows PowerShell 5.1.
 
 ```powershell
 .\native\Build-Setup.ps1
 .\tests\Test-Release.ps1
 ```
 
-The release suite checks both compiled images with simulated traffic and an injected clock. Its four-hour exercise advances virtual time. It does not perform a four-hour live session or install the release.
+The setup builder invokes `--verify-only` to check the embedded executables and checksums without installing. The release suite validates image identities, uses synthetic records, injects provider failures and advances a simulated clock. It covers both executables and a source-level query budget test. The 12-hour clock workload advances 1,920 rounds per group. It does not run a live client for 12 hours.
 
-Additional tests use generated data and do not require a Claude account. Run these commands from the native source directory.
-
-```powershell
-$exe = Join-Path $PWD.Path '.build\ClaudeGuardNativeConsole-2.1.24-x64.exe'
-.\Test-PeerHandoff.ps1 -ImageFile $exe
-.\Test-FirewallTail.ps1 -ConsoleExe $exe
-.\Test-FirewallMonitor.ps1 -ConsoleExe $exe
-.\Test-SessionProtection.ps1
-```
-
-The timing suite checks slow handoffs, rejected results, stale evidence and the hard cutoff. The monitor suite checks rule coverage and mapping changes. Passing these tests does not predict an uptime percentage on any particular host.
+The public release has not been validated with a live account, a full installation and removal cycle, a network fault on your device or a real assistant exchange. Other diagnostic scripts may require a particular test environment. Review their behaviour before running them.

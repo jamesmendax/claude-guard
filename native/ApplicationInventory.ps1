@@ -152,17 +152,39 @@ function Initialize-GuardApplicationInterop {
 
         public static string FinalPath(string path)
         {
+            using (var handle = OpenPath(path)) return ResolvedFileName(handle);
+        }
+
+        // Avoid allocating a 64 KiB string buffer for every file in every round.
+        // Long names still use the full capacity, on the very same open handle.
+        private static string ResolvedFileName(Microsoft.Win32.SafeHandles.SafeFileHandle handle)
+        {
+            var resolved = new System.Text.StringBuilder(512);
+            uint length = GetFinalPathNameByHandle(handle, resolved, (uint)resolved.Capacity, 0);
+            if (length >= resolved.Capacity)
+            {
+                resolved = new System.Text.StringBuilder(32768);
+                length = GetFinalPathNameByHandle(handle, resolved, (uint)resolved.Capacity, 0);
+            }
+            if (length == 0) throw new System.ComponentModel.Win32Exception();
+            if (length >= resolved.Capacity) throw new System.IO.PathTooLongException();
+            string name = resolved.ToString();
+            if (name.StartsWith(@"\\?\", System.StringComparison.Ordinal)) name = name.Substring(4);
+            if (name.Length < 3 || !char.IsLetter(name[0]) || name[1] != ':' || name[2] != '\\')
+                throw new System.InvalidOperationException("The application path did not resolve to a local volume.");
+            return name;
+        }
+
+        // Always acquire a new handle at each side of the handoff. Never carry
+        // a file identity from discovery into validation without reopening it.
+        public static string[] ReadInventoryIdentity(string path)
+        {
             using (var handle = OpenPath(path))
             {
-                var resolved = new System.Text.StringBuilder(32768);
-                uint length = GetFinalPathNameByHandle(handle, resolved, (uint)resolved.Capacity, 0);
-                if (length == 0) throw new System.ComponentModel.Win32Exception();
-                if (length >= resolved.Capacity) throw new System.IO.PathTooLongException();
-                string name = resolved.ToString();
-                if (name.StartsWith(@"\\?\", System.StringComparison.Ordinal)) name = name.Substring(4);
-                if (name.Length < 3 || !char.IsLetter(name[0]) || name[1] != ':' || name[2] != '\\')
-                    throw new System.InvalidOperationException("The application path did not resolve to a local volume.");
-                return name;
+                string resolved = ResolvedFileName(handle);
+                var proof = System.Threading.Interlocked.CompareExchange(ref activeDesktop, null, null);
+                string revision = proof != null && proof.Covers(path) ? proof.Verify(path) : ReadRevision(handle);
+                return new string[] { resolved, revision };
             }
         }
 
@@ -365,10 +387,23 @@ function Initialize-GuardApplicationInterop {
         private static string ProcessPath(System.IntPtr process, out int error)
         {
             error = 0;
-            var path = new System.Text.StringBuilder(32768);
+            var path = new System.Text.StringBuilder(512);
             int length = path.Capacity;
             Observe("QueryFullProcessImageName flags=0 capacity={0}", length);
             bool read = QueryFullProcessImageName(process, 0, path, ref length);
+            if (!read)
+            {
+                error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                if (error != 122)
+                {
+                    NativeError("QueryFullProcessImageName returned=False", error);
+                    return null;
+                }
+                path = new System.Text.StringBuilder(32768);
+                length = path.Capacity;
+                error = 0;
+                read = QueryFullProcessImageName(process, 0, path, ref length);
+            }
             if (!read)
             {
                 error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
@@ -527,9 +562,15 @@ function Initialize-GuardApplicationInterop {
         private static extern bool DuplicateHandle(System.IntPtr source, Microsoft.Win32.SafeHandles.SafeWaitHandle original, System.IntPtr target,
             out Microsoft.Win32.SafeHandles.SafeWaitHandle duplicate, uint access, bool inherit, uint flags);
 
+        private sealed class ExitNotConfirmed : System.InvalidOperationException
+        {
+            internal ExitNotConfirmed(System.Exception error)
+                : base("Windows could not confirm that the Claude process exited.", error) { }
+        }
+
         // A name query can fail even after the limited query handle was granted.
         // Sample the same object. An exit code alone never authorizes an exit.
-        private static void ImageReadFailure(Microsoft.Win32.SafeHandles.SafeWaitHandle h, int first, int second)
+        private static bool ImageReadFailure(Microsoft.Win32.SafeHandles.SafeWaitHandle h, int first, int second)
         {
             uint code, level = 0;
             bool exitKnown = GetExitCodeProcess(h, out code);
@@ -538,6 +579,7 @@ function Initialize-GuardApplicationInterop {
             int levelError = levelKnown ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error();
             Observe("ImageReadFailure errors={0},{1} exitKnown={2} stillActive={3} exitError={4} protectionKnown={5} protectionLevel={6} levelError={7}",
                 first, second, exitKnown, exitKnown && code == 259, exitError, levelKnown, level, levelError);
+            return exitKnown && code != 259;
         }
 
         // Use the native device name only for comparison against an already
@@ -585,6 +627,63 @@ function Initialize-GuardApplicationInterop {
             private readonly System.Func<Microsoft.Win32.SafeHandles.SafeWaitHandle, bool> member;
             private bool closed;
 
+            // Both inventories and all children in this poll share one window.
+            // This observer can consume time but cannot renew any evidence.
+            private long exitRound, exitUntil;
+            private System.Func<long> localLimit;
+            private System.Func<bool> stopRequested;
+
+            public void BeginExitObservation(long round, System.Func<long> limit, System.Func<bool> stop)
+            {
+                if (closed || round <= exitRound || limit == null) throw new System.InvalidOperationException();
+                exitRound = round;
+                exitUntil = 0;
+                localLimit = limit;
+                stopRequested = stop;
+            }
+
+            internal void ConfirmExit(Microsoft.Win32.SafeHandles.SafeWaitHandle h)
+            {
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                long frequency = System.Diagnostics.Stopwatch.Frequency;
+                string phase = "Initial";
+                try
+                {
+                    bool signaled = !IsProcessRunning(h, 0);
+                    if (!signaled)
+                    {
+                        phase = "Membership";
+                        if (closed || localLimit == null || !member(h)) throw new System.InvalidOperationException();
+                        if (exitUntil == 0) exitUntil = start + frequency * 5 / 2;
+                    }
+                    long due = exitUntil == 0 ? long.MaxValue : exitUntil;
+                    for (;;)
+                    {
+                        phase = "Monitor";
+                        if (closed || localLimit == null || (stopRequested != null && stopRequested()))
+                            throw new System.OperationCanceledException();
+                        due = System.Math.Min(due, localLimit());
+                        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                        phase = "Deadline";
+                        if (now >= due) throw new System.TimeoutException();
+                        if (signaled)
+                        {
+                            Observe("ImageExit signaled=True elapsedMs={0}", (now - start) * 1000 / frequency);
+                            return;
+                        }
+                        long ms = System.Math.Min(100L, (due - now) * 1000 / frequency);
+                        if (ms <= 0) throw new System.TimeoutException();
+                        phase = "Wait";
+                        signaled = !IsProcessRunning(h, (uint)ms);
+                    }
+                }
+                catch (System.Exception error)
+                {
+                    Observe("ImageExit confirmed=False phase={0} error={1}", phase, error.GetType().Name);
+                    throw new ExitNotConfirmed(error);
+                }
+            }
+
             internal SessionImages(string sid, System.Func<Microsoft.Win32.SafeHandles.SafeWaitHandle, bool> contains)
             {
                 if (System.String.IsNullOrEmpty(sid) || contains == null) throw new System.ArgumentException();
@@ -595,6 +694,8 @@ function Initialize-GuardApplicationInterop {
             public void Dispose()
             {
                 closed = true;
+                localLimit = null;
+                stopRequested = null;
                 foreach (var item in entries.Values) item.Handle.Dispose();
                 entries.Clear();
             }
@@ -737,7 +838,7 @@ function Initialize-GuardApplicationInterop {
         }
 
         private static bool ReadPathWithExitEvidence(Microsoft.Win32.SafeHandles.SafeWaitHandle handle,
-            out string path, out bool denied)
+            SessionImages proof, out string path, out bool denied)
         {
             path = null;
             denied = false;
@@ -751,7 +852,12 @@ function Initialize-GuardApplicationInterop {
                 if (System.String.IsNullOrEmpty(path))
                 {
                     denied = first == 5 && second == 5;
-                    ImageReadFailure(handle, first, second);
+                    if (ImageReadFailure(handle, first, second) && denied && proof != null)
+                    {
+                        // No path recovery from a cached image while exit is pending.
+                        proof.ConfirmExit(handle);
+                        return false;
+                    }
                 }
             }
             bool running = IsProcessRunning(handle, 0);
@@ -770,7 +876,7 @@ function Initialize-GuardApplicationInterop {
             using (var handle = OpenMatchingProcess(id, creation, QueryProcess | Synchronize))
             {
                 bool denied;
-                if (!ReadPathWithExitEvidence(handle, out path, out denied)) return false;
+                if (!ReadPathWithExitEvidence(handle, proof, out path, out denied)) return false;
                 if (!denied || proof == null) return true;
                 try
                 {
@@ -825,7 +931,7 @@ function Initialize-GuardApplicationInterop {
                 {
                     string path;
                     bool denied;
-                    if (!ReadPathWithExitEvidence(handle, out path, out denied))
+                    if (!ReadPathWithExitEvidence(handle, proof, out path, out denied))
                     {
                         Observe("OpenVerifiedSessionProcess pid={0} returned=null", id);
                         return null;
@@ -882,6 +988,7 @@ function Initialize-GuardApplicationInterop {
                     }
                     finally { if (stop != null) stop.Dispose(); }
                 }
+                catch (ExitNotConfirmed) { throw; }
                 catch (System.Exception failure)
                 {
                     bool running = IsProcessRunning(handle, 0);
@@ -1358,8 +1465,9 @@ function Get-GuardConcurrentInventory {
     $value = Get-GuardInventory
     $receipts = @{}
     foreach ($path in $value.Programs) {
-        $resolved = [ClaudeGuardNative.ApplicationInterop]::FinalPath($path)
-        $revision = [ClaudeGuardNative.ApplicationInterop]::FileRevision($path)
+        $identity = [ClaudeGuardNative.ApplicationInterop]::ReadInventoryIdentity($path)
+        $resolved = $identity[0]
+        $revision = $identity[1]
         $checked = $script:GuardSignatureCache[$path]
         if (!$revision -or !$resolved -or $value.Programs -inotcontains $resolved -or
             ($checked -and $checked.Valid -and $checked.Revision -cne $revision)) {
@@ -1383,9 +1491,9 @@ function Assert-GuardInventoryReceipt($value) {
     }
     foreach ($path in $value.Inventory.Programs) {
         $pair = $value.Files[$path]
+        $observed = [ClaudeGuardNative.ApplicationInterop]::ReadInventoryIdentity($path)
         if ($pair.Count -ne 2 -or !$pair[0] -or !$pair[1] -or
-            [ClaudeGuardNative.ApplicationInterop]::FinalPath($path) -ine $pair[0] -or
-            [ClaudeGuardNative.ApplicationInterop]::FileRevision($path) -cne $pair[1]) {
+            $observed[0] -ine $pair[0] -or $observed[1] -cne $pair[1]) {
             throw 'An installed file changed before its inventory was accepted.'
         }
     }
@@ -1410,7 +1518,8 @@ function Find-GuardStartingCoworkService([int]$ProcessId) {
     } while ($clock.ElapsedMilliseconds -lt 1500)
 }
 
-function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers, $SessionProof) {
+function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers, $SessionProof,
+        $ProcessReader, [long]$ProcessRound, [switch]$ProcessRefresh, [switch]$ProcessStarted) {
     Initialize-GuardApplicationInterop
     if ($SessionProof) { $SessionProof.Reap() }
     $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -1423,10 +1532,44 @@ function Get-GuardRunningProcesses($Inventory, [switch]$DetectNewWorkers, $Sessi
     $codePrefixes = @(if ($DetectNewWorkers) { foreach ($root in $Inventory.DesktopCodeRoots) { $root.TrimEnd('\') + '\' } })
     $clock = if (('ClaudeGuardNative.GuardRunLog' -as [type]) -and [ClaudeGuardNative.GuardRunLog]::Recording) { [Diagnostics.Stopwatch]::StartNew() }
     $processRows = @()
-    try { $processRows = @(Get-GuardProcessTable) }
-    finally {
+    $queryReturned = $false
+    try {
+        if ($ProcessReader) {
+            if (!$Protection -or $ProcessRound -le 0) { throw 'A live process read requires an active poll.' }
+            $Protection.EnsureHealthy()
+            try {
+                if (!$ProcessStarted) {
+                    if ($ProcessReader.PSObject.Methods['BeginBefore'] -and $Protection.PSObject.Methods['CurrentLocalDeadline']) {
+                        $ProcessReader.BeginBefore($ProcessRound, [bool]$ProcessRefresh, $Protection.CurrentLocalDeadline())
+                    } else {
+                        $ProcessReader.Begin($ProcessRound, [bool]$ProcessRefresh)
+                    }
+                }
+                while (!$ProcessReader.WaitForSlice($ProcessRound)) {
+                    $Protection.EnsureHealthy()
+                    if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
+                }
+                $Protection.EnsureHealthy()
+                if ($StudioStopRequested) { Assert-GuardStudioRunActive $StudioStopRequested }
+                $processRows = $ProcessReader.Receive($ProcessRound)
+            } catch {
+                # If the deadline crossed within the wait, report the owner's
+                # controlling verdict before surfacing a provider exception.
+                $Protection.EnsureHealthy()
+                throw
+            }
+            if (!$processRows -or $processRows.Count -eq 0) { throw 'Empty live process table.' }
+        } else {
+            $processRows = @(Get-GuardProcessTable)
+        }
+        $queryReturned = $true
+    } finally {
         if ($clock) {
-            [ClaudeGuardNative.GuardRunLog]::Write('Inventory.ProcessQuery', "ms=$($clock.ElapsedMilliseconds) rows=$($processRows.Count)")
+            if ($queryReturned) {
+                [ClaudeGuardNative.GuardRunLog]::Write('Inventory.ProcessQuery', "ms=$($clock.ElapsedMilliseconds) rows=$($processRows.Count) prestarted=$([bool]$ProcessStarted)")
+            } else {
+                [ClaudeGuardNative.GuardRunLog]::Write('Inventory.ProcessAborted', "round=$ProcessRound refresh=$([bool]$ProcessRefresh) ms=$($clock.ElapsedMilliseconds)")
+            }
             $clock.Restart()
         }
     }

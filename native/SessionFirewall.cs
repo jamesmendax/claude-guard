@@ -62,6 +62,8 @@ namespace ClaudeGuardNative
         private Thread thread, peer;
         private string activeSeed, activeContract;
         private bool peerReady;
+        private volatile bool standbyLoading;
+        private bool StopPeerPreparation() { return stopping || (!standbyLoading && owner.FirewallStopping); }
         private Hashtable assignedMap;
         private long peerQueued;
         private static int peerReaders;
@@ -103,22 +105,28 @@ namespace ClaudeGuardNative
             bool first = true;
             for (;;)
             {
-                long trigger;
+                long trigger, due = 0;
                 bool final;
                 lock (sampleGate)
                 {
-                    if (!first && !samplingFinished && cutoffTicks == 0) Monitor.Wait(sampleGate, 15000);
+                    if (!first && !samplingFinished && cutoffTicks == 0)
+                    {
+                        due = Stopwatch.GetTimestamp() + 15L * Stopwatch.Frequency;
+                        Monitor.Wait(sampleGate, 15000);
+                    }
                     trigger = first ? 0 : cutoffTicks;
                     if (!first) cutoffTicks = 0;
                     final = samplingFinished;
+                    if (final || trigger != 0) due = trigger;
                 }
                 try
                 {
                     FirewallProgressBuffer a = primaryProgress, b = peerProgress;
                     GuardRunLog.RecordResources(owner.LogSession,
                         trigger != 0 ? "Cutoff" : first ? "Start" : final ? "Close" : "Periodic", trigger,
-                        a == null ? -1 : a.DrainedCount, a == null ? -1 : a.BufferedCount,
-                        b == null ? -1 : b.DrainedCount, b == null ? -1 : b.BufferedCount);
+                        due, a, b);
+                    GuardRunLog.Write("Filter.Activity", "session=" + owner.LogSession + " trigger=" + trigger +
+                        " frequency=" + Stopwatch.Frequency + owner.FirewallAssociationBudget.Activity());
                 }
                 catch (Exception) { GuardRunLog.Write("ResourceSamplerUnavailable", "Sample"); }
                 if (final && !first && trigger == 0) return;
@@ -232,6 +240,9 @@ namespace ClaudeGuardNative
             {
                 if (IsStopping() || !primaryReady || primaryFailed || primaryReleased)
                     throw new InvalidOperationException("The firewall reader is not available.");
+                if (standbyLoading && (!segmented || seed != activeSeed || contract != activeContract))
+                    throw new InvalidOperationException("The startup firewall scope changed.");
+                bool warm = segmented && owner.WarmStartupPeer();
                 activeSeed = seed;
                 activeContract = contract;
                 owner.EnterFirewall("Start");
@@ -239,7 +250,11 @@ namespace ClaudeGuardNative
                     Seed = seed, Contract = contract, Segmented = segmented, First = first, Queued = queued
                 };
                 primaryReleased = true;
+                standbyLoading = false;
                 Monitor.PulseAll(lifecycle);
+                // Prepare both readers for a verified segmented admission.
+                // Neither receives credit while the primary checks scope.
+                if (warm) PreparePeer();
             }
         }
 
@@ -297,11 +312,36 @@ namespace ClaudeGuardNative
 
         // Optional preparation has no policy, rule receipt, or authority to
         // change a deadline. The serial reader continues checking both groups.
+        public void PrepareStartupPeer(string seed, string contract)
+        {
+            if (String.IsNullOrEmpty(seed) || String.IsNullOrEmpty(contract))
+                throw new InvalidOperationException("Cannot prepare an empty scope.");
+            lock (lifecycle)
+            {
+                // Only the admission owner can load an unassigned second
+                // runspace. The script parks before the first policy query.
+                if (stopping || thread == null || primaryFailed || !primaryReady || primaryReleased ||
+                    !owner.FirewallStopping || peer != null) return;
+                activeSeed = seed;
+                activeContract = contract;
+                QueuePeer(true);
+            }
+        }
+
         public void PreparePeer()
         {
             lock (lifecycle)
             {
                 if (IsStopping() || thread == null || peer != null || owner.FirewallLanesActive) return;
+                QueuePeer(false);
+            }
+        }
+
+        private void QueuePeer(bool early)
+        {
+            // The lifecycle lock serializes the capacity check and publication.
+            if (thread != null && peer == null)
+            {
                 if (Interlocked.Increment(ref peerReaders) > MaximumReaders)
                 {
                     Interlocked.Decrement(ref peerReaders);
@@ -309,8 +349,10 @@ namespace ClaudeGuardNative
                 }
                 try
                 {
+                    standbyLoading = early;
+                    string seed = activeSeed, contract = activeContract;
                     peerQueued = Stopwatch.GetTimestamp();
-                    peer = new Thread(new ThreadStart(delegate { Run(activeSeed, activeContract, true, null, peerQueued, true); }))
+                    peer = new Thread(new ThreadStart(delegate { Run(seed, contract, true, null, peerQueued, true); }))
                         { IsBackground = true, Name = "Guard firewall scope verification" };
                     PeerStage("Queued");
                     peer.Start();
@@ -318,6 +360,7 @@ namespace ClaudeGuardNative
                 catch
                 {
                     peer = null;
+                    standbyLoading = false;
                     Interlocked.Decrement(ref peerReaders);
                     PeerStage("StartFailed");
                 }
@@ -330,22 +373,22 @@ namespace ClaudeGuardNative
         {
             lock (lifecycle)
             {
-                if (IsStopping()) return null;
+                if (StopPeerPreparation()) return null;
                 if (peer == null || peerReady || assignedMap != null || seed != activeSeed || contract != activeContract)
                     throw new InvalidOperationException("Invalid standby verifier.");
                 PeerStage("Ready");
                 peerReady = true;
                 try
                 {
-                    while (assignedMap == null && !IsStopping()) Monitor.Wait(lifecycle, 200);
-                    if (IsStopping()) return null;
+                    while (assignedMap == null && !StopPeerPreparation()) Monitor.Wait(lifecycle, 200);
+                    if (standbyLoading || IsStopping()) return null;
                     return assignedMap;
                 }
                 finally { peerReady = false; }
             }
         }
 
-        // A fresh complete verification is required even when the peer is warm.
+        // A warm peer needs verified membership and a real dispatch.
         // Copy the current map only at the point of transfer. A cold or failed
         // runspace never takes the second group away from the serial reader.
         public bool TryStartPeer(string seed, string contract, Hashtable verified)
@@ -364,26 +407,46 @@ namespace ClaudeGuardNative
             return AssignPeer(seed, contract, verified, true, started);
         }
 
-        private bool AssignPeer(string seed, string contract, Hashtable verified, bool pair, long started = 0)
+        public bool TryStartAfterFirst(string seed, string contract, Hashtable verified)
+        {
+            return AssignPeer(seed, contract, verified, true, 0, true);
+        }
+
+        public bool TryJoinVerifiedSecond(string seed, string contract, Hashtable verified, long started)
+        {
+            if (started <= 0) throw new ArgumentOutOfRangeException("started");
+            return AssignPeer(seed, contract, verified, true, started, true);
+        }
+
+        private bool AssignPeer(string seed, string contract, Hashtable verified, bool pair, long started = 0,
+            bool afterFirst = false)
         {
             lock (lifecycle)
             {
-                if (IsStopping() || thread == null || assignedMap != null || seed != activeSeed || contract != activeContract)
+                if (standbyLoading || IsStopping() || thread == null || assignedMap != null || seed != activeSeed || contract != activeContract)
                     throw new InvalidOperationException("Invalid firewall peer lifetime.");
                 if (peer == null && !pair) PreparePeer();
                 if (peer == null) return false;
-                if (!peerReady || !owner.CanStartFirewallPeer())
+                if (!peerReady || (!afterFirst && started == 0 && !owner.CanStartFirewallPeer()))
                 {
                     PeerStage("SerialContinues");
                     return false;
                 }
                 Hashtable map = CopyMap(contract, verified);
-                if (!owner.CanStartFirewallPeer()) return false;
-                if (pair)
+                if (afterFirst)
+                {
+                    // On B fallback the primary keeps B. The standby gets A
+                    // with a private copy of the same verified membership.
+                    if (started > 0) map["DispatchGroup"] = 1;
+                    if (!owner.TryDispatchAfterFirst(verified, started)) return false;
+                }
+                else if (started == 0 && !owner.CanStartFirewallPeer()) return false;
+                else if (pair)
                 {
                     if (started != 0)
                     {
-                        if (!owner.TryJoinDirectFirst(started)) return false;
+                        if (!owner.TryJoinDirectFirst(started) && !owner.TryJoinStartupFirst(started, verified))
+                            return false;
                     }
                     else if (!owner.TryEnableVerifiedPair()) return false;
                 }
@@ -391,7 +454,8 @@ namespace ClaudeGuardNative
                 assignedMap = map;
                 Monitor.PulseAll(lifecycle);
             }
-            PeerStage(started != 0 ? "JoinedFirst" : pair ? "AssignedPair" : "Assigned");
+            PeerStage(afterFirst ? (started > 0 ? "JoinedSecond" : "AssignedAfterFirst") :
+                started != 0 ? "JoinedFirst" : pair ? "AssignedPair" : "Assigned");
             return true;
         }
 
@@ -407,7 +471,7 @@ namespace ClaudeGuardNative
         {
             try
             {
-                if (stopping || (standby && IsStopping())) return;
+                if (stopping || (standby && StopPeerPreparation())) return;
                 if (standby) PeerStage("ThreadStarted"); else PrimaryStage("ThreadStarted");
                 using (Runspace session = RunspaceFactory.CreateRunspace(
                     GuardEngine.CreateSessionState("CimCmdlets", "NetAdapter", "NetTCPIP", "NetSecurity")))
@@ -417,7 +481,7 @@ namespace ClaudeGuardNative
                         if (standby) PeerStage("ModuleOpen"); else PrimaryStage("ModuleOpen");
                         session.Open();
                         if (standby) PeerStage("ModuleReady"); else PrimaryStage("ModuleReady");
-                        if (stopping || (standby && IsStopping())) return;
+                        if (stopping || (standby && StopPeerPreparation())) return;
                         session.SessionStateProxy.SetVariable("GuardPreparedFirewall", true);
                         using (PowerShell shell = PowerShell.Create())
                         {
@@ -429,7 +493,7 @@ namespace ClaudeGuardNative
                                 GuardEngine.Invoke(shell);
                                 if (standby) PeerStage("CoreReady"); else PrimaryStage("CoreReady");
                                 shell.Commands.Clear();
-                                if (stopping || (standby && IsStopping())) return;
+                                if (stopping || (standby && StopPeerPreparation())) return;
                                 shell.AddScript(GuardEngine.ReadResource("NativeGuard.ps1"), false)
                                     .AddParameter("Mode", "WatchFirewall")
                                     .AddParameter("Protection", owner)
@@ -475,7 +539,21 @@ namespace ClaudeGuardNative
                     if (failed) PrimaryStage("PreparationFailed");
                     Interlocked.Decrement(ref readers);
                 }
-                else Interlocked.Decrement(ref peerReaders);
+                else
+                {
+                    lock (lifecycle)
+                    {
+                        // Never revive an assigned reader. An optional loader
+                        // that failed before assignment must release its slot.
+                        if (peer == Thread.CurrentThread && assignedMap == null)
+                        {
+                            peerReady = standbyLoading = false;
+                            peer = null;
+                            Monitor.PulseAll(lifecycle);
+                        }
+                    }
+                    Interlocked.Decrement(ref peerReaders);
+                }
                 FirewallProgressBuffer progress = !standby ? primaryProgress : peerProgress;
                 if (progress != null)
                     GuardRunLog.ProgressClosed(owner.LogSession, !standby ? 1 : 2, progress);

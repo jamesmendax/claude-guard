@@ -15,6 +15,7 @@ $create = $monitorType.GetMethod('CreateObservation', $static)
 $apply = $diagnostics.GetMethod('ApplyMonitorTrip', $static)
 $describe = $diagnostics.GetMethod('LiveTripDescription', $static)
 $format = $diagnostics.GetMethod('FormatTripFields', $static)
+$formatHistory = $diagnostics.GetMethod('FormatTripLog', $static)
 $issue = $window.GetMethod('OrbitTripIssue', $static)
 $frequency = [Diagnostics.Stopwatch]::Frequency
 $id = '00112233445566778899aabbccddeeff'
@@ -25,6 +26,56 @@ function Equal($actual, $expected, [string]$field) {
 function Set-Field($target, [string]$name, $value) {
     $field = $target.GetType().GetField($name, $instance)
     $field.SetValue($target, [Management.Automation.LanguagePrimitives]::ConvertTo($value, $field.FieldType))
+}
+function Check-InterruptedStages($monitor, $result, [long]$cutoff) {
+    $interrupted = $monitorType.GetProperty('InterruptedProbe', $instance)
+    $stepField = $resultType.GetField('InterruptedStep', $instance)
+    $frame = [Activator]::CreateInstance($interrupted.PropertyType, $true)
+    Set-Field $frame 'Start' ($cutoff - $frequency)
+    $interrupted.GetSetMethod($true).Invoke($monitor, [object[]]@($frame))
+    $prefix = '2001-01-02T03:04:05.0000000Z Launch failed'
+    $pending = $format.Invoke($null, [object[]]@($result))
+    $result.ShutdownStatus = 'Confirmed'
+
+    $stages = @(
+        'Queue','Start','Bind','DNS','TCP','TLS','HTTP','Trace','Retry','Result',
+        'Job','Processes','DesktopJob','Rules','Inventory','Route','Binding','ProcessRefresh',
+        'Scope','Policy','ConfirmBinding','Tick','Dispatch','WaitTurn','QueueRead','Firewall','Approved',
+        'DirectImport','DirectProfiles','DirectRules','DirectApplication','DirectAddress',
+        'DirectInterface','DirectInterfaceType','DirectPort','DirectSecurity','DirectService','DirectValidate'
+    )
+    foreach ($stage in $stages) {
+        Set-Field $frame 'Stage' $stage
+        $apply.Invoke($null, [object[]]@($result, $monitor))
+        $token = "0/$stage/1000"
+        Equal ($stepField.GetValue($result)) $token 'raw stage token'
+        $fields = $format.Invoke($null, [object[]]@($result))
+        Equal ($fields.Contains(" interrupted=$token ")) $true 'compact stage token'
+        $lines = [string[]]@(
+            ($prefix + $pending),
+            ('2001-01-02T03:04:06.0000000Z Launch failed' + $fields)
+        )
+        $history = $formatHistory.Invoke($null, [object[]]@($lines, $false))
+        Equal ($history.Contains("In progress at cutoff    $stage   1.000 s")) $true 'retained stage'
+        Equal ($history.Contains('Shutdown confirmed')) $true 'retained final shutdown'
+        Equal ([regex]::Matches($history, 'In progress at cutoff').Count) 1 'merged history'
+    }
+
+    foreach ($token in '12/TLS/999999','0/ProcessRefresh/0') {
+        $stepField.SetValue($result, $token)
+        $fields = $format.Invoke($null, [object[]]@($result))
+        Equal ($fields.Contains(" interrupted=$token ")) $true 'bounded stage token'
+    }
+    foreach ($token in '13/Processes/1000','00/Processes/1000','0/ProcessRefresh/-1',
+            '0/ProcessRefresh/1000000','0/ProcessRefresh/1/2','0/ProcessRefreshExtra/1000',
+            '0/processrefresh/1000','0/Unknown/1', ('0/Processes/1000' + [char]9), ('0/Processes/1000' + [char]10)) {
+        $stepField.SetValue($result, $token)
+        $fields = $format.Invoke($null, [object[]]@($result))
+        Equal ($fields.Contains(' interrupted=')) $false 'malformed compact stage'
+        $lines = [string[]]@("$prefix$pending interrupted=$token")
+        $history = $formatHistory.Invoke($null, [object[]]@($lines, $false))
+        Equal ($history.Contains('In progress at cutoff')) $false 'malformed retained stage'
+    }
 }
 function Check-Trip([string]$cause, [string]$reason, [string]$ui, [string]$english, [string]$stage, [string]$shutdown) {
     $monitor = $create.Invoke($null, $null)
@@ -92,6 +143,9 @@ function Check-Trip([string]$cause, [string]$reason, [string]$ui, [string]$engli
         Equal ($fields.Contains($required)) $true $required
     }
     Equal ($fields.Contains(' exitStage=')) ($stage.Length -gt 0) 'logged exit stage'
+    if ($cause -ceq 'LocalExpired' -and $shutdown -ceq 'Pending') {
+        Check-InterruptedStages $monitor $result $cutoff
+    }
     # Without the ID assigned by the native monitor, the same text cannot
     # qualify as a live incident in either language.
     $resultType.GetField('TripId', $instance).SetValue($result, $null)

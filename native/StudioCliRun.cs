@@ -14,6 +14,7 @@ namespace ClaudeGuardNative
         private const string OutcomeName = "outcome.json";
         private readonly DirectoryInfo directory;
         private readonly SafeFileHandle directoryHandle;
+        internal bool IsAssistant { get; private set; }
 
         private StudioCliRun(DirectoryInfo directory, SafeFileHandle directoryHandle)
         {
@@ -24,6 +25,8 @@ namespace ClaudeGuardNative
         internal static StudioCliRun FromEnvironment()
         {
             string path = Environment.GetEnvironmentVariable(RunDirectoryVariable);
+            bool assistant = Environment.GetEnvironmentVariable("CLAUDE_GUARD_ASSISTANT") == "1";
+            Environment.SetEnvironmentVariable("CLAUDE_GUARD_ASSISTANT", null);
             if (path == null) return null;
             Environment.SetEnvironmentVariable(RunDirectoryVariable, null);
 
@@ -48,7 +51,7 @@ namespace ClaudeGuardNative
                 if (ReadEntryAttributes(Path.Combine(directory.FullName, OutcomeName)).HasValue)
                     throw new IOException("The Studio run already has an outcome.");
                 using (File.Open(Path.Combine(directory.FullName, "guard.claim"), FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
-                return new StudioCliRun(directory, handle);
+                return new StudioCliRun(directory, handle) { IsAssistant = assistant };
             }
             catch
             {
@@ -78,6 +81,11 @@ namespace ClaudeGuardNative
                 json=String.Format(CultureInfo.InvariantCulture,
                     "{{\"schema\":2,\"ok\":false,\"shutdown\":\"{0}\",\"exitCode\":{1},\"reason\":\"{2}\"}}",shutdown,exitCode,reason);
             }
+            // Only the managed pre-resume RAM hold has this reason. Do not
+            // turn a missing shutdown confirmation into an admission receipt.
+            if (!ok && IsAssistant && shutdown == "Confirmed" && exitCode == 1 &&
+                reason == "assistant-capacity")
+                json = "{\"schema\":2,\"ok\":false,\"shutdown\":\"Confirmed\",\"exitCode\":1,\"reason\":\"assistant-capacity\"}";
             string stage = Path.Combine(directory.FullName, "outcome-" + Guid.NewGuid().ToString("N") + ".tmp");
             bool staged = false;
             try

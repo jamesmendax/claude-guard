@@ -155,35 +155,53 @@ namespace ClaudeGuardNative {
 
         // A marker can trigger a check. Only the authenticated same-build owners can attest membership.
         public static string ObserveSessionsForUi(int[] ids, long[] births) {
+            byte[] roles = ObserveSessionRoles(ids, births, null);
+            if (roles == null) return "Unknown";
+            return Array.IndexOf(roles, RoleId(DesktopRole)) >= 0 ? DesktopRole : StudioRole;
+        }
+
+        internal static bool DesktopLeasePresentForOverview() {
+            try { return Active(DesktopRole + "Policy"); }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        internal static bool[] ObserveOverviewDesktopMembership(int[] ids, long[] births) {
+            byte[] roles = ObserveSessionRoles(ids, births, Stopwatch.StartNew());
+            if (roles == null) return null;
+            byte desktop = RoleId(DesktopRole);
+            return Array.ConvertAll(roles, role => role == desktop);
+        }
+
+        static byte[] ObserveSessionRoles(int[] ids, long[] births, Stopwatch overviewClock) {
             if (ids == null || births == null || ids.Length == 0 || ids.Length != births.Length ||
-                ids.Length > MaxObservedProcesses) return "Unknown";
+                ids.Length > MaxObservedProcesses) return null;
             byte[] rows = new byte[ids.Length * 12];
             for (int i = 0; i < ids.Length; ++i) {
-                if (ids[i] <= 0 || births[i] <= 0) return "Unknown";
+                if (ids[i] <= 0 || births[i] <= 0) return null;
                 WriteIdentityRow(rows, i, ids[i], births[i]);
             }
             try {
                 using (var reader = new ParallelRun()) {
-                    var owners = new int[ids.Length];
-                    bool anyDesktop = false;
+                    var owners = new byte[ids.Length];
                     foreach (string target in Roles) {
-                        byte[] members = reader.ObserveRole(target, rows);
+                        if (overviewClock != null) MembershipWaitMilliseconds(overviewClock);
+                        byte[] members = reader.ObserveRole(target, rows, overviewClock);
+                        byte role = RoleId(target);
                         for (int i = 0; i < ids.Length; ++i) {
-                            owners[i] += members[i];
-                            if (owners[i] > 1) return "Unknown";
-                            anyDesktop |= target == DesktopRole && members[i] == 1;
+                            if (members[i] == 0) continue;
+                            if (owners[i] != 0) return null;
+                            owners[i] = role;
                         }
                     }
-                    foreach (int ownersOfProcess in owners)
-                        if (ownersOfProcess != 1) return "Unknown";
-                    return anyDesktop ? DesktopRole : StudioRole;
+                    if (overviewClock != null) MembershipWaitMilliseconds(overviewClock);
+                    return Array.IndexOf(owners, (byte)0) < 0 ? owners : null;
                 }
             } catch (IOException) {} catch (UnauthorizedAccessException) {} catch (ArgumentException) {}
               catch (InvalidOperationException) {} catch (System.ComponentModel.Win32Exception) {} catch (TimeoutException) {}
-            return "Unknown";
+            return null;
         }
 
-        byte[] ObserveRole(string target, byte[] rows) {
+        byte[] ObserveRole(string target, byte[] rows, Stopwatch overviewClock = null) {
             int count = rows.Length / 12;
             byte[] members = new byte[count];
             // Admission creates the marker before a slot has any authority to run a process.
@@ -191,7 +209,7 @@ namespace ClaudeGuardNative {
             byte[] result;
             try {
                 if (!Active(policyMarker)) return members;
-                result = Query(target, -1, count, count, rows);
+                result = Query(target, -1, count, count, rows, overviewClock: overviewClock);
                 if (!Active(policyMarker)) return members;
             }
             catch (UnverifiedPeerException) { return members; }
@@ -335,17 +353,17 @@ namespace ClaudeGuardNative {
             Buffer.BlockCopy(BitConverter.GetBytes(id), 0, rows, index * 12, 4);
             Buffer.BlockCopy(BitConverter.GetBytes(birth), 0, rows, index * 12 + 4, 8);
         }
-        byte[] Query(string target,int id,long created,int length,byte[] rows,int excludedPid=0) {
+        byte[] Query(string target,int id,long created,int length,byte[] rows,int excludedPid=0,Stopwatch overviewClock=null) {
             using(var c=new NamedPipeClientStream(".",BrokerName(target),PipeDirection.InOut,PipeOptions.Asynchronous,TokenImpersonationLevel.Identification)) {
-                c.Connect(1200); uint pid;
+                c.Connect(MembershipWaitMilliseconds(overviewClock)); uint pid;
                 if(!GetNamedPipeServerProcessId(c.SafePipeHandle,out pid))throw new UnverifiedPeerException("Cannot verify Guard peer.");
                 if (pid == (uint)excludedPid) throw new UnverifiedPeerException("The calling Guard cannot verify itself as a peer.");
                 using(var peer=VerifiedPeer(pid)){
                     byte[] req=new byte[12];Array.Copy(BitConverter.GetBytes(id),req,4);Array.Copy(BitConverter.GetBytes(created),0,req,4,8);
-                    Transfer(c,req,true);
-                    Transfer(c,BuildStamp.Value,true);
-                    if(rows!=null)Transfer(c,rows,true);
-                    byte[] a=new byte[ResponseHeaderBytes + length];Transfer(c,a,false);
+                    Transfer(c,req,true,overviewClock);
+                    Transfer(c,BuildStamp.Value,true,overviewClock);
+                    if(rows!=null)Transfer(c,rows,true,overviewClock);
+                    byte[] a=new byte[ResponseHeaderBytes + length];Transfer(c,a,false,overviewClock);
                     if(peer.HasExited)throw new IOException("Guard peer cannot verify ownership.");
                     if (a[0] != RoleId(target)) throw new UnverifiedPeerException("Guard owner role mismatch.");
                     AssertBuildStamp(a, 1);
@@ -365,11 +383,20 @@ namespace ClaudeGuardNative {
             Buffer.BlockCopy(BuildStamp.Value, 0, result, 1, BuildStampBytes);
             return result;
         }
-        static void Transfer(PipeStream s, byte[] b,bool write) {
+        static int MembershipWaitMilliseconds(Stopwatch overviewClock) {
+            if (overviewClock == null) return 1200;
+            const int budgetMilliseconds = 160;
+            long remaining = budgetMilliseconds - overviewClock.ElapsedMilliseconds;
+            if (remaining <= 0) throw new TimeoutException("Overview membership read expired.");
+            return (int)remaining;
+        }
+
+        static void Transfer(PipeStream s, byte[] b,bool write,Stopwatch overviewClock=null) {
             int i=0;while(i<b.Length){
+                int wait = MembershipWaitMilliseconds(overviewClock);
                 var ar=write?s.BeginWrite(b,i,b.Length-i,null,null):s.BeginRead(b,i,b.Length-i,null,null);
                 using(var w=ar.AsyncWaitHandle){
-                    if(!w.WaitOne(1200))throw new IOException("Guard membership response timed out.");
+                    if(!w.WaitOne(wait))throw new IOException("Guard membership response timed out.");
                     if(write){s.EndWrite(ar);return;}int n=s.EndRead(ar);if(n==0)throw new EndOfStreamException();i+=n;
                 }
             }

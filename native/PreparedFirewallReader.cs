@@ -358,6 +358,27 @@ namespace ClaudeGuardNative
             private int consumed;
             private int startupClaimed;
 
+            // Do not overlap an unanswered admission read with its replacement.
+            // A terminal transport loss may be retried once by the owner. The
+            // previous receipt is never converted into a successful one.
+            public bool CanRetryAdmission(Func<bool> cancelled)
+            {
+                if (Segment == 0 || liveDeadline >= 0 || Volatile.Read(ref consumed) == 0 ||
+                    (Outcome != "Timeout" && Outcome != "Unavailable")) return false;
+                // The caller can stop waiting before the pipe has finished.
+                // Allow only the original lifetime and one bounded transfer
+                // cleanup. Never use the late result or reset its proof clock.
+                while (!response.IsCompleted && !policyRejected)
+                {
+                    if (cancelled != null && cancelled()) return false;
+                    long left = LifetimeMs + TransferMs - age.ElapsedMilliseconds;
+                    if (left <= 0) return false;
+                    response.Wait((int)Math.Min(StopPollMs, left));
+                }
+                return !policyRejected && response.Status == TaskStatus.RanToCompletion &&
+                    (cancelled == null || !cancelled());
+            }
+
             internal bool ClaimStartup()
             {
                 return Outcome == "Verified" && Interlocked.CompareExchange(ref startupClaimed, 1, 0) == 0;
@@ -370,6 +391,56 @@ namespace ClaudeGuardNative
             }
             private long responseStart;
             private volatile bool policyRejected;
+            private readonly object rejectionGate = new object();
+            private Action rejectAfterHandoff;
+
+            // A timeout discards a late pass. A bound refusal from that same
+            // request is still actionable until the owning session ends.
+            internal void ObserveRejection(Action reject)
+            {
+                if (reject == null) throw new ArgumentNullException("reject");
+                lock (rejectionGate)
+                {
+                    if (rejectAfterHandoff != null && rejectAfterHandoff != reject)
+                        throw new InvalidOperationException("Foreign firewall observer.");
+                    if (!policyRejected) { rejectAfterHandoff = reject; return; }
+                }
+                reject();
+            }
+
+            internal bool Denied { get { return policyRejected; } }
+
+            // A slow exit check can require a newer startup request. Finish
+            // the old request first so a refusal cannot be lost or rejoined.
+            // A discarded success never supplies evidence to the new job.
+            public void RetireAdmissionFirst(Func<bool> cancelled)
+            {
+                if (Segment != 1 || Interlocked.Exchange(ref consumed, 1) != 0)
+                    throw new InvalidOperationException("Invalid superseded startup observation.");
+                while (!response.IsCompleted && !policyRejected)
+                {
+                    if (cancelled != null && cancelled()) throw new OperationCanceledException();
+                    long left = LifetimeMs - age.ElapsedMilliseconds;
+                    if (left <= 0) throw new TimeoutException("The prior admission request has not retired.");
+                    response.Wait((int)Math.Min(StopPollMs, left));
+                }
+                if (cancelled != null && cancelled()) throw new OperationCanceledException();
+                if (policyRejected) throw new InvalidOperationException("The earlier firewall check was rejected.");
+                Outcome = "Superseded";
+            }
+
+            private void OnPolicyRejection()
+            {
+                Action reject;
+                lock (rejectionGate)
+                {
+                    if (policyRejected) return;
+                    policyRejected = true;
+                    reject = rejectAfterHandoff;
+                    rejectAfterHandoff = null;
+                }
+                if (reject != null) reject();
+            }
             private volatile byte[] membership;
 
             public Hashtable ConfirmedMembership(string contract)
@@ -416,7 +487,7 @@ namespace ClaudeGuardNative
                         Action<byte[]> save = null;
                         if (wantMap && segment != 0) save = bytes => membership = bytes;
                         Request(op, snapshot, out workerStarted, requestBudgetMs: (int)remaining,
-                            onRejected: delegate { policyRejected = true; }, onMap: save,
+                            onRejected: OnPolicyRejection, onMap: save,
                             onReceipt: started =>
                             {
                                 responseStart = started;
@@ -849,6 +920,26 @@ namespace ClaudeGuardNative
                 return added;
             }
 
+            // A timed-out pipe may leave its Windows query running. Do not
+            // give the next owner that stale query or dispatch a second one
+            // alongside it. A denial still wins, never the abandoned success.
+            // Waiting is charged to the new request's existing budget.
+            private bool RetireStaleSegment(byte op, byte[] payload, Stopwatch deadline, int budget, out bool rejected)
+            {
+                rejected = false;
+                Read old = running;
+                if (!IsSegmentOperation(op) || old == null || !old.MatchesRequest(op, payload) ||
+                    (old.Waiters > 0 && SinceMilliseconds(old.Started) < SegmentRequestMs - TransferMs)) return true;
+                while (!old.Finished)
+                {
+                    int left = budget - (int)deadline.ElapsedMilliseconds;
+                    if (left <= 0) return false;
+                    Monitor.Wait(gate, left);
+                }
+                rejected = old.Rejected;
+                return !rejected && deadline.ElapsedMilliseconds < budget;
+            }
+
             private long DispatchDelay(Read next)
             {
                 if (next.LiveWaiters > 0 || segmentFinished == 0) return 0;
@@ -864,6 +955,7 @@ namespace ClaudeGuardNative
                 var deadline = Stopwatch.StartNew();
                 lock (gate)
                 {
+                    if (!RetireStaleSegment(op, payload, deadline, budget, out rejected)) return false;
                     Read first, second = null;
                     if (op == Coverage && ShouldSplitFullRead(payload))
                     {
@@ -1014,8 +1106,14 @@ namespace ClaudeGuardNative
 
         private static bool IsPolicyRejection(RuntimeException failure)
         {
-            return failure.InnerException is InvalidDataException ||
-                (failure.ErrorRecord != null && failure.ErrorRecord.Exception is InvalidDataException);
+            // A native association failure may be wrapped in a method or
+            // pipeline exception. Never classify that rejection as a lost reply.
+            for (Exception e = failure; e != null; e = e.InnerException)
+                if (e is InvalidDataException) return true;
+            if (failure.ErrorRecord != null)
+                for (Exception e = failure.ErrorRecord.Exception; e != null; e = e.InnerException)
+                    if (e is InvalidDataException) return true;
+            return false;
         }
 
         public static int RunWorker()

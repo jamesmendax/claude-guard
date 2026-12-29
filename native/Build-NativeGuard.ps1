@@ -3,7 +3,8 @@
 param([string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
-$version = '2.1.24'
+. (Join-Path $PSScriptRoot 'BuildTools.ps1')
+$version = '2.1.33'
 $buildFolder = [IO.Path]::GetFullPath($OutputDirectory)
 $corePath = Join-Path $buildFolder 'NetworkCore.ps1'
 $coreFiles = @(
@@ -30,9 +31,11 @@ try { $random.GetBytes($consentBuild) } finally { $random.Dispose() }
 $framework = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
 $wpf = Join-Path $framework 'WPF'
 $automation = Join-Path $env:windir 'Microsoft.NET\assembly\GAC_MSIL\System.Management.Automation\v4.0_3.0.0.0__31bf3856ad364e35\System.Management.Automation.dll'
+$cim = Join-Path $env:windir 'Microsoft.NET\assembly\GAC_MSIL\Microsoft.Management.Infrastructure\v4.0_1.0.0.0__31bf3856ad364e35\Microsoft.Management.Infrastructure.dll'
 $compilerArguments = @(
     '/nologo', '/platform:x64', '/optimize+', '/warnaserror+', '/codepage:65001',
     "/reference:$automation",
+    "/reference:$cim",
     '/reference:System.Windows.Forms.dll',
     '/reference:System.Runtime.Serialization.dll',
     '/reference:System.Drawing.dll',
@@ -59,6 +62,18 @@ $compilerArguments = @(
     "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit3.png'),Orbit3.png",
     "/resource:$(Join-Path $PSScriptRoot 'assets\Orbit3.ico'),Orbit3.ico",
     (Join-Path $PSScriptRoot 'Program.cs'),
+    (Join-Path $PSScriptRoot 'AssistantAdmission.cs'),
+    (Join-Path $PSScriptRoot 'AssociationBudget.cs'),
+    (Join-Path $PSScriptRoot 'EffectiveRuleValidator.cs'),
+    (Join-Path $PSScriptRoot 'FilterPipeline.cs'),
+    (Join-Path $PSScriptRoot 'FirewallAssociations.cs'),
+    (Join-Path $PSScriptRoot 'FirewallScopePlan.cs'),
+    (Join-Path $PSScriptRoot 'LiveAdapterBinding.cs'),
+    (Join-Path $PSScriptRoot 'MonitorPolicyReader.cs'),
+    (Join-Path $PSScriptRoot 'ProcessCensus.cs'),
+    (Join-Path $PSScriptRoot 'PublicRouteSelector.cs'),
+    (Join-Path $PSScriptRoot 'ResourceSnapshot.cs'),
+    (Join-Path $PSScriptRoot 'ui\OverviewChurn.cs'),
     (Join-Path $PSScriptRoot 'DesktopMaintenance.cs'),
     (Join-Path $PSScriptRoot 'ServiceInventory.cs'),
     (Join-Path $PSScriptRoot 'InventoryRound.cs'),
@@ -113,11 +128,9 @@ $consoleName = "ClaudeGuardNativeConsole-$version-x64.exe"
 $app = Join-Path $buildFolder $appName
 $console = Join-Path $buildFolder $consoleName
 $compiler = Join-Path $framework 'csc.exe'
-& $compiler '/target:winexe' "/out:$app" @compilerArguments
-if ($LASTEXITCODE -ne 0) { throw 'The native guard window build failed.' }
+Invoke-GuardBuildTool -Executable $compiler -ToolArguments (@('/target:winexe',"/out:$app") + $compilerArguments)
 $management = "/resource:$(Join-Path $PSScriptRoot 'Manage-NativeGuard.ps1'),Manage-NativeGuard.ps1"
-& $compiler '/target:exe' '/define:GUARD_CONSOLE' "$management" "/out:$console" @compilerArguments
-if ($LASTEXITCODE -ne 0) { throw 'The native guard console build failed.' }
+Invoke-GuardBuildTool -Executable $compiler -ToolArguments (@('/target:exe','/define:GUARD_CONSOLE',$management,"/out:$console") + $compilerArguments)
 foreach ($binary in @($app, $console)) {
     $identity = [Reflection.AssemblyName]::GetAssemblyName($binary)
     $file = [Diagnostics.FileVersionInfo]::GetVersionInfo($binary)
@@ -126,7 +139,6 @@ foreach ($binary in @($app, $console)) {
         throw 'The compiled identity or file version does not match this release.'
     }
 }
-$hashes = @(Get-FileHash -LiteralPath $app,$console -Algorithm SHA256)
-$lines = @($hashes | ForEach-Object { '{0}  {1}' -f $_.Hash, (Split-Path -Leaf $_.Path) })
-[IO.File]::WriteAllLines((Join-Path $buildFolder 'SHA256SUMS.txt'), $lines, [Text.Encoding]::ASCII)
-$hashes
+$lines = foreach ($image in @($app, $console)) { '{0}  {1}' -f (Get-GuardBuildHash $image), [IO.Path]::GetFileName($image) }
+[IO.File]::WriteAllLines((Join-Path $buildFolder 'SHA256SUMS.txt'), [string[]]$lines, [Text.Encoding]::ASCII)
+$lines

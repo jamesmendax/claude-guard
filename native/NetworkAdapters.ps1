@@ -124,6 +124,30 @@ function ConvertTo-GuardIpv4Interval([string]$Prefix) {
 }
 
 function Get-GuardPublicRouteIndex([object[]]$Routes, [hashtable]$Ipv4Interfaces) {
+    if ('ClaudeGuardNative.PublicRouteSelector' -as [type]) {
+        $selector = [ClaudeGuardNative.PublicRouteSelector]::new($Routes.Length)
+        foreach ($route in $Routes) {
+            $index = [int]$route.InterfaceIndex
+            $state = [string]$route.State
+            if ($state -eq 'Dead') { continue }
+            $interface = $Ipv4Interfaces[$index]
+            if (-not $interface) { throw 'An IPv4 route appeared on an unverified network interface.' }
+            if ([string]$interface.ConnectionState -ne 'Connected') { continue }
+            $interfaceMetric = $interface.InterfaceMetric
+            $routeMetric = $route.RouteMetric
+            $known = $null -ne $interfaceMetric -and $null -ne $routeMetric
+            $cost = 0L
+            if ($known) {
+                if ([long]$interfaceMetric -lt 0 -or [long]$routeMetric -lt 0) { throw 'Invalid IPv4 metric.' }
+                $cost = [long]$interfaceMetric + [long]$routeMetric
+            }
+            $selector.Add($index, [string]$route.DestinationPrefix, $state, $known, $cost)
+        }
+        return $selector.SelectIndex()
+    }
+
+    # Standalone administration scripts can run without the compiled Guard.
+    # A rejected table must never be retried using a different implementation.
     $candidates = @(foreach ($route in $Routes) {
         $index = [int]$route.InterfaceIndex
         if ([string]$route.State -eq 'Dead') { continue }

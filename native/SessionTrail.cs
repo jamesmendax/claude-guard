@@ -5,7 +5,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Management.Automation;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -110,50 +109,33 @@ namespace ClaudeGuardNative
             catch (Exception) { unavailable = true; }
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct MemoryStatus
-        {
-            internal uint length, load;
-            internal ulong totalPhysical, freePhysical, totalPageFile, freePageFile;
-            internal ulong totalVirtual, freeVirtual, extendedVirtual;
-        }
-
-        [DllImport("kernel32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool GlobalMemoryStatusEx(ref MemoryStatus memory);
-
         // Called by the resource sampler only. Report numeric observations,
         // with -1 for process or machine counters that Windows could not supply.
-        internal static void RecordResources(long session, string reason, long triggerTicks,
-            long firstDrained, int firstBuffered, long secondDrained, int secondBuffered)
+        internal static void RecordResources(long session, string reason, long triggerTicks, long dueTicks,
+            FirewallProgressBuffer first, FirewallProgressBuffer second)
         {
             if (!enabled) return;
-            long started = Stopwatch.GetTimestamp(), cpu = -1, working = -1, privateBytes = -1, free = -1;
-            int handles = -1, threads = -1;
-            try
-            {
-                using (Process process = Process.GetCurrentProcess())
-                {
-                    cpu = process.TotalProcessorTime.Ticks;
-                    working = process.WorkingSet64;
-                    privateBytes = process.PrivateMemorySize64;
-                    handles = process.HandleCount;
-                    threads = process.Threads.Count;
-                }
-            }
-            catch (Exception) { }
-            try
-            {
-                var memory = new MemoryStatus { length = (uint)Marshal.SizeOf(typeof(MemoryStatus)) };
-                if (GlobalMemoryStatusEx(ref memory)) free = (long)memory.freePhysical;
-            }
-            catch (Exception) { }
+            long started = Stopwatch.GetTimestamp();
+            ResourceSnapshot sample = ResourceSnapshot.Capture(pid);
+            long snapshotTicks = Stopwatch.GetTimestamp();
+            // A closing PowerShell collection must not discard the machine sample.
+            long firstDrained = first == null ? -1 : first.DrainedCount;
+            long secondDrained = second == null ? -1 : second.DrainedCount;
+            int firstBuffered = -1, secondBuffered = -1;
+            try { if (first != null) firstBuffered = first.BufferedCount; } catch (Exception) { }
+            try { if (second != null) secondBuffered = second.BufferedCount; } catch (Exception) { }
             Append("GuardResources", new {
-                session, reason, triggerTicks, sampledTicks = started, finishedTicks = Stopwatch.GetTimestamp(),
-                ticksPerSecond = Stopwatch.Frequency, cpu100ns = cpu, workingSetBytes = working,
-                privateBytes, handles, threads, availablePhysicalBytes = free, managedBytes = GC.GetTotalMemory(false),
+                session, reason, triggerTicks, dueTicks, sampledTicks = started,
+                memoryTicks = sample.MemoryTicks, processTicks = sample.ProcessTicks, snapshotTicks,
+                ticksPerSecond = Stopwatch.Frequency, cpu100ns = sample.Cpu, workingSetBytes = sample.WorkingSet,
+                privateBytes = sample.PrivateBytes, handles = sample.Handles, threads = sample.Threads,
+                processPageFaults = sample.PageFaults, availablePhysicalBytes = sample.AvailablePhysical,
+                totalPhysicalBytes = sample.TotalPhysical, systemCommitBytes = sample.Commit,
+                systemCommitLimitBytes = sample.CommitLimit, memoryPressure = sample.Pressure,
+                otherWorkingSetFloorMiB = sample.OtherWorkingSetFloorMiB,
+                otherWorkingSetCategories = sample.OtherWorkingSetCategories, managedBytes = GC.GetTotalMemory(false),
                 gc0 = GC.CollectionCount(0), gc1 = GC.CollectionCount(1), gc2 = GC.CollectionCount(2),
-                firstDrained, firstBuffered, secondDrained, secondBuffered
+                firstDrained, firstBuffered, secondDrained, secondBuffered, finishedTicks = Stopwatch.GetTimestamp()
             }, reason == "Cutoff");
         }
 

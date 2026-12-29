@@ -118,12 +118,17 @@ internal sealed class ReplyWindow
     // means a previously successful completion still fits the new budget.
     void History()
     {
-        string line;
+        // Four columns per synthetic row: attempt, setup, total and verification.
+        // Supply a repeatable mix of successes and missing replies without a user log.
+        string[] samples = {
+            "1 1500 2200 1", "1 5300 6250 1", "2 5300 6800 0", "3 -1 6100 0",
+            "3 4200 5600 1", "1 -1 4200 0", "2 5700 6200 1", "2 5900 6900 0"
+        };
         int count = 0, previousOk = 0, lost = 0, missing = 0;
         int beforeHttp = 0, atHttp = 0, credited = 0, changedFailures = 0;
         int leastHeadroom = Int32.MaxValue;
         long lastStamp = milliseconds;
-        while ((line = Console.ReadLine()) != null)
+        foreach (string line in samples)
         {
             string[] fields = line.Split(' ');
             if (fields.Length != 4) throw new InvalidDataException("Expected four timing fields");
@@ -178,6 +183,8 @@ internal sealed class ReplyWindow
             " missing=" + missing + " beforeHttp=" + beforeHttp + " atHttp=" + atHttp +
             " credited=" + credited + " creditedUnanswered=" + changedFailures + " minimumMarginMs=" + leastHeadroom);
         Check("Previously valid timings lost", lost, 0);
+        Check("Synthetic successes", previousOk, 4);
+        Check("Synthetic failures", missing, 4);
     }
 
     // At 7.018 s the first live attempt began. Authentication took

@@ -58,6 +58,83 @@ namespace ClaudeGuardNative
     }
 
 
+    // These idle status checks cannot continue the failed action or grant exit proof.
+    internal sealed class IdleLaunchStatusRecheck
+    {
+        private readonly long ticksPerSecond;
+        private int remaining;
+        private long due;
+
+        internal IdleLaunchStatusRecheck(long ticksPerSecond)
+        {
+            if (ticksPerSecond <= 0 || ticksPerSecond > Int64.MaxValue / 45)
+                throw new ArgumentOutOfRangeException("ticksPerSecond");
+            this.ticksPerSecond = ticksPerSecond;
+        }
+
+        internal bool Pending { get { return remaining > 0 && !InFlight; } }
+        internal bool InFlight { get; private set; }
+
+        internal static bool IsRetryableFailure(GuardResult result)
+        {
+            if (result == null || result.Ready || result.SessionMonitored || result.AdoptedSession ||
+                result.RunningClaudeCount != 0 || result.VerifiedDesktopSession || result.VerifiedStudioOnly ||
+                result.ProcessIdentityFailure || result.TripLogged || !String.IsNullOrEmpty(result.ProtectionTrip) ||
+                (!String.IsNullOrEmpty(result.TripId) && result.TripId != "00000000000000000000000000000000") ||
+                result.CanRepair || result.RetryAfterRepair || result.NewProgramCoverageMissing ||
+                !String.IsNullOrEmpty(result.FirewallSetupReason) ||
+                result.RegionalStatus == "Blocked" || result.RegionalStatus == "Unverified" ||
+                (!String.IsNullOrEmpty(result.ProxyIssue) && result.ProxyIssue != "None") ||
+                (!String.IsNullOrEmpty(result.TimeZoneStatus) && result.TimeZoneStatus != "Matched") ||
+                result.ExitStatus != "Probe failed" || result.ExitFailureStage != "TLS")
+                return false;
+
+            // Status reports that the check completed, even when the exit proof is missing.
+            bool status = result.Ok && result.Route == "VPN route verified" &&
+                result.Firewall == "Effective blocks verified" && result.RegionalStatus == "Allowed" &&
+                String.IsNullOrEmpty(result.StartupStage) &&
+                String.IsNullOrEmpty(result.ShutdownStatus) && String.IsNullOrEmpty(result.GuardReason);
+            bool launch = !result.Ok && result.StartupStage == "Exit" &&
+                result.ShutdownStatus == "NotAttempted" && result.GuardReason == "policy" &&
+                String.IsNullOrEmpty(result.AdmissionTiming) &&
+                result.Route == "Not checked" && result.Firewall == "Unverified";
+            return (status || launch) && ExitProbe.IsTlsLossHistory(result.ExitAttemptHistory, result.ExitProbeAttempts);
+        }
+
+        internal bool Arm(GuardResult result, long now)
+        {
+            Cancel();
+            if (!IsRetryableFailure(result)) return false;
+            remaining = 2;
+            due = now + 10L * ticksPerSecond;
+            return true;
+        }
+
+        internal bool TryStart(long now)
+        {
+            if (!Pending || now < due) return false;
+            remaining--;
+            InFlight = true;
+            return true;
+        }
+
+        internal void Complete(GuardResult result, long now)
+        {
+            if (!InFlight) return;
+            InFlight = false;
+            if (remaining > 0 && result != null && result.Ok && IsRetryableFailure(result))
+                due = now + 45L * ticksPerSecond;
+            else
+                Cancel();
+        }
+
+        internal void Cancel()
+        {
+            remaining = 0;
+            InFlight = false;
+        }
+    }
+
     internal sealed partial class GuardMainWindow : Window
     {
         private const int DwmwaWindowCornerPreference = 33;
@@ -116,6 +193,12 @@ namespace ClaudeGuardNative
         private DateTime? lastCheckUtc;
         private DateTime? lastReadyCheckUtc;
         private bool pendingAutoLaunch;
+        private readonly IdleLaunchStatusRecheck idleLaunchRecheck = new IdleLaunchStatusRecheck(Stopwatch.Frequency);
+        private string idleRecheckPolicy;
+        private bool activeIdleRecheck;
+        private volatile bool idleRecheckCancelled;
+        private bool launchTlsBlocked;
+        private int? deferredManualCheckVersion;
         private bool desktopFocusPending;
         private bool exitRequested;
         private bool hiddenByUser;
@@ -126,6 +209,9 @@ namespace ClaudeGuardNative
         private bool nativeIconsCurrent;
         private string observedClients;
         private bool peerHintPresent;
+        private bool desktopLeasePresent;
+        private readonly OverviewChurn overviewChurn = new OverviewChurn(Stopwatch.Frequency);
+        private bool overviewMembershipReading;
         private DateTime lastIdleCheckUtc;
         private string attemptedClients;
         private string attemptedPolicyFiles;
@@ -229,7 +315,7 @@ namespace ClaudeGuardNative
                 tray.Visible = true;
                 QueueShellUpdate();
                 GuardRunLog.Write("Dashboard.Loaded", "Tray.Visible=True");
-                TriggerStatusCheck();
+                TriggerStatusCheck(shortcutStatus: pendingAutoLaunch);
                 sessionPoll.Start();
             };
             monitorExpiry.Tick += MonitorExpired;
@@ -385,6 +471,7 @@ namespace ClaudeGuardNative
             exitPolicyPage.ShowFullIpChanged += delegate(bool show) { overviewPage.ShowFullIp = show; };
             exitPolicyPage.PolicySaved += delegate
             {
+                CancelIdleLaunchRecheck();
                 if (activeMode == null)
                     TriggerStatusCheck();
             };
@@ -392,6 +479,7 @@ namespace ClaudeGuardNative
             // Desktop Hygiene page
             hygienePage.HygieneChanged += delegate
             {
+                CancelIdleLaunchRecheck();
                 if (activeMode == null)
                     TriggerStatusCheck();
             };
@@ -419,6 +507,7 @@ namespace ClaudeGuardNative
             };
             systemPage.SessionTimeZoneChanged += delegate(string tz)
             {
+                if (sessionZone != tz) CancelIdleLaunchRecheck();
                 sessionZone = tz;
                 SyncVisualState();
             };
@@ -463,33 +552,70 @@ namespace ClaudeGuardNative
         private void RequestManualCheck()
         {
             // Capture before discovery so a cutoff during the check still wins.
-            manualCheckVersion = System.Threading.Volatile.Read(ref tripVersion);
+            int requestedVersion = System.Threading.Volatile.Read(ref tripVersion);
+            CancelIdleLaunchRecheck();
+            if (activeIdleRecheck)
+            {
+                deferredManualCheckVersion = requestedVersion;
+                return;
+            }
+            manualCheckVersion = requestedVersion;
             try { TriggerStatusCheck(); }
             finally { manualCheckVersion = null; }
         }
 
-        private void TriggerStatusCheck()
+        private void TriggerStatusCheck(bool shortcutStatus = false)
         {
-            CheckCurrentSession(true);
+            CheckCurrentSession(true, shortcutStatus);
         }
 
-        private void CheckCurrentSession(bool requested)
+        private void CheckCurrentSession(bool requested, bool shortcutStatus = false, bool forceOverview = false)
         {
             if (activeMode != null)
                 return;
+            if (idleLaunchRecheck.Pending)
+            {
+                if (requested || !CanContinueIdleLaunchRecheck())
+                {
+                    CancelIdleLaunchRecheck();
+                    SyncVisualState();
+                }
+                else
+                {
+                    if (idleLaunchRecheck.TryStart(Stopwatch.GetTimestamp()))
+                    {
+                        lastIdleCheckUtc = DateTime.UtcNow;
+                        GuardRunLog.Write("Startup.Recheck", "StatusOnly.Start");
+                        StartAction("Status", idleRecheck: true);
+                    }
+                    return;
+                }
+            }
             int count;
-            string clients = ReadClientProcessSignature(out count);
+            bool complete;
+            string clients = ReadClientProcessSignature(out count, out complete);
             bool changed = !String.Equals(clients, observedClients, StringComparison.Ordinal);
-            observedClients = clients;
-            string stateFile = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                "ClaudeGuardNative", "firewall.json");
-            string policies = ReadFileSignature(stateFile) + "|" + ReadFileSignature(ExitPolicyStore.DefaultPath);
+            string policies = ReadOverviewPolicySignature();
             bool policyChanged = !String.Equals(policies, attemptedPolicyFiles, StringComparison.Ordinal);
             DateTime now = DateTime.UtcNow;
-            bool peerHint = count > 0 && (ParallelRun.DesktopPresentForUi() || ParallelRun.StudioPresentForUi());
-            bool peerChanged = peerHint != peerHintPresent;
+            long sampledAt = Stopwatch.GetTimestamp();
+            bool desktopHint = count > 0 && ParallelRun.DesktopPresentForUi();
+            bool desktopLease = desktopHint && ParallelRun.DesktopLeasePresentForOverview();
+            bool peerHint = desktopHint || (count > 0 && ParallelRun.StudioPresentForUi());
+            bool peerChanged = peerHint != peerHintPresent || desktopLease != desktopLeasePresent;
             peerHintPresent = peerHint;
-            bool checkDue = requested || changed || policyChanged || peerChanged || (now - lastIdleCheckUtc).TotalMinutes >= 5;
+            desktopLeasePresent = desktopLease;
+            bool refreshDue = (now - lastIdleCheckUtc).TotalMinutes >= 5 || overviewChurn.IsRefreshDue(sampledAt);
+            if (changed && !requested && !forceOverview && !policyChanged && !peerChanged && !refreshDue &&
+                complete && desktopLease && policies != null && overviewChurn.HasBaseline &&
+                !overviewMembershipReading && CanDeferOverview())
+            {
+                ReadOverviewMembership(clients, policies, count, sampledAt);
+                return;
+            }
+
+            observedClients = clients;
+            bool checkDue = requested || forceOverview || !complete || changed || policyChanged || peerChanged || refreshDue;
             bool peerVerified = lastResult != null && (lastResult.VerifiedDesktopSession || lastResult.VerifiedStudioOnly);
             if (count == 0 || (peerHint && (checkDue || peerVerified)))
             {
@@ -498,7 +624,8 @@ namespace ClaudeGuardNative
                 {
                     lastIdleCheckUtc = now;
                     attemptedPolicyFiles = policies;
-                    StartAction("Status");
+                    StartAction("Status", shortcutStatus: shortcutStatus,
+                        overviewClients: complete && desktopLease && policies != null ? clients : null, overviewCount: count);
                 }
                 return;
             }
@@ -515,23 +642,78 @@ namespace ClaudeGuardNative
             }
         }
 
-        private static string ReadFileSignature(string path)
+        private bool CanDeferOverview()
         {
+            return !exitRequested && !pendingAutoLaunch && !desktopFocusPending && !cliFolderDialogOpen &&
+                activeDialog == null && IsEnabled &&
+                resultVersion == System.Threading.Volatile.Read(ref tripVersion) &&
+                HasHealthyDesktopObserverResult(lastResult);
+        }
+
+        private void ReadOverviewMembership(string clients, string policies, int count, long sampledAt)
+        {
+            int ticket = notificationSequence;
+            overviewMembershipReading = true;
+            Task.Factory.StartNew(delegate
+            {
+                string[] desktop = OverviewChurn.ReadDesktopRows(clients, count);
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    overviewMembershipReading = false;
+                    if (!IsLoaded || activeMode != null || notificationSequence != ticket) return;
+
+                    int currentCount;
+                    bool complete;
+                    string current = ReadClientProcessSignature(out currentCount, out complete);
+                    if (!CanDeferOverview() || !complete || currentCount != count ||
+                        !String.Equals(current, clients, StringComparison.Ordinal) ||
+                        !String.Equals(ReadOverviewPolicySignature(), policies, StringComparison.Ordinal) ||
+                        !ParallelRun.DesktopLeasePresentForOverview() ||
+                        !overviewChurn.TryDefer(desktop, sampledAt, Stopwatch.GetTimestamp()))
+                    {
+                        CheckCurrentSession(false, forceOverview: true);
+                        return;
+                    }
+
+                    observedClients = clients;
+                    if (lastResult.RunningClaudeCount != count)
+                    {
+                        // The count is directly attested. Keep the full check and its timestamp intact.
+                        lastResult.RunningClaudeCount = count;
+                        SyncVisualState();
+                    }
+                }));
+            });
+        }
+
+        private static string ReadOverviewPolicySignature()
+        {
+            string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
             try
             {
-                var file = new FileInfo(path);
-                return file.Exists ? file.LastWriteTimeUtc.Ticks + ":" + file.Length : "";
+                return String.Join("|",
+                    ReadIdleRecheckFile(System.IO.Path.Combine(common, "ClaudeGuardNative", "firewall.json")),
+                    ReadIdleRecheckFile(System.IO.Path.Combine(GuardStateFile.DirectoryPath, "firewall.json")),
+                    ReadIdleRecheckFile(System.IO.Path.Combine(common, "ClaudeVPNGuard", "daily-mode.json")),
+                    ReadIdleRecheckFile(ExitPolicyStore.DefaultPath));
             }
-            catch (IOException) { return ""; }
-            catch (UnauthorizedAccessException) { return ""; }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
         }
 
         private static string ReadClientProcessSignature(out int count)
         {
+            bool complete;
+            return ReadClientProcessSignature(out count, out complete);
+        }
+
+        private static string ReadClientProcessSignature(out int count, out bool complete)
+        {
+            complete = true;
             var clients = new List<string>();
             Process[] candidates;
             try { candidates = Process.GetProcessesByName("claude"); }
-            catch (Win32Exception) { count = 0; return ""; }
+            catch (Win32Exception) { count = 0; complete = false; return ""; }
             using (Process current = Process.GetCurrentProcess())
             {
                 int sessionId = current.SessionId;
@@ -541,15 +723,64 @@ namespace ClaudeGuardNative
                     try
                     {
                         if (!candidate.HasExited && candidate.SessionId == sessionId)
-                            clients.Add(candidate.Id + ":" + candidate.StartTime.ToUniversalTime().Ticks);
+                            clients.Add(candidate.Id + ":" + candidate.StartTime.ToUniversalTime().ToFileTimeUtc());
                     }
-                    catch (InvalidOperationException) { }
-                    catch (Win32Exception) { }
+                    catch (InvalidOperationException) { complete = false; }
+                    catch (Win32Exception) { complete = false; }
                 }
             }
             clients.Sort(StringComparer.Ordinal);
             count = clients.Count;
             return String.Join(",", clients);
+        }
+
+        private static string ReadIdleRecheckPolicy()
+        {
+            string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            try
+            {
+                string legacy = ReadIdleRecheckFile(System.IO.Path.Combine(common, "ClaudeGuardNative", "firewall.json"));
+                string state = legacy == null
+                    ? ReadIdleRecheckFile(System.IO.Path.Combine(GuardStateFile.DirectoryPath, "firewall.json")) : legacy;
+                string exit = ReadIdleRecheckFile(ExitPolicyStore.DefaultPath);
+                if (state == null || exit == null ||
+                    ReadIdleRecheckFile(System.IO.Path.Combine(common, "ClaudeVPNGuard", "daily-mode.json")) != null)
+                    return null;
+                return (legacy == null ? "current|" : "legacy|") + state + "|" + exit;
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        private static string ReadIdleRecheckFile(string path)
+        {
+            try
+            {
+                if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                    throw new IOException("Expected a regular policy file.");
+                var file = new FileInfo(path);
+                return file.CreationTimeUtc.Ticks + ":" + file.LastWriteTimeUtc.Ticks + ":" + file.Length;
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
+        private bool CanContinueIdleLaunchRecheck()
+        {
+            return idleRecheckPolicy != null && !exitRequested && !desktopFocusPending && !cliFolderDialogOpen &&
+                activeDialog == null && IsEnabled && acknowledgedVersion == System.Threading.Volatile.Read(ref tripVersion) &&
+                idleRecheckPolicy == ReadIdleRecheckPolicy() && ClientsAbsentForExit() &&
+                !ParallelRun.DesktopPresentForUi() && !ParallelRun.StudioPresentForUi();
+        }
+
+        private void CancelIdleLaunchRecheck()
+        {
+            if (idleLaunchRecheck.Pending || idleLaunchRecheck.InFlight)
+                GuardRunLog.Write("Startup.Recheck", "Cancelled");
+            idleRecheckCancelled = true;
+            idleLaunchRecheck.Cancel();
+            idleRecheckPolicy = null;
+            launchTlsBlocked = false;
         }
 
         private int GetActionVersion()
@@ -559,11 +790,22 @@ namespace ClaudeGuardNative
             return manualCheckVersion ?? acknowledgedVersion;
         }
 
-        private void StartAction(string mode)
+        private void StartAction(string mode, bool shortcutStatus = false, bool idleRecheck = false,
+            string overviewClients = null, int overviewCount = 0)
         {
-            if (activeMode != null)
+            if (activeMode != null || (idleRecheck && mode != "Status"))
                 return;
-            actionVersion = GetActionVersion();
+            overviewChurn.Reset();
+            if (!idleRecheck)
+            {
+                CancelIdleLaunchRecheck();
+                if (mode == "Launch" || (mode == "Status" && shortcutStatus))
+                    idleRecheckPolicy = ReadIdleRecheckPolicy();
+            }
+            activeIdleRecheck = idleRecheck;
+            if (idleRecheck) idleRecheckCancelled = false;
+            actionVersion = idleRecheck ? acknowledgedVersion : GetActionVersion();
+            int startedVersion = actionVersion;
             int ticket = ++notificationSequence;
             monitoringSample = 0;
             activeMode = mode;
@@ -591,6 +833,9 @@ namespace ClaudeGuardNative
                         result = GuardEngine.RequestFirewallVerification();
                     else if (mode == "Configure" || mode == "Repair")
                         result = GuardEngine.RequestConfiguration("StatusOverview", repair: mode == "Repair");
+                    else if (idleRecheck &&
+                        (idleRecheckCancelled || startedVersion != System.Threading.Volatile.Read(ref tripVersion)))
+                        result = null;
                     else
                         result = GuardEngine.Run(mode == "Status" ? "StatusOverview" : mode, requestedZone, null, onMonitoringUpdate);
                 }
@@ -599,8 +844,20 @@ namespace ClaudeGuardNative
                     result = GuardResult.Failure(ex.Message);
                 }
 
+                long completedTicks = Stopwatch.GetTimestamp();
                 DateTime completedUtc = DateTime.UtcNow;
-                Dispatcher.BeginInvoke(new Action(delegate { ActionCompleted(mode, result, completedUtc); }));
+                string[] desktop = null;
+                if (overviewClients != null && HasHealthyDesktopObserverResult(result) &&
+                    result.RunningClaudeCount == overviewCount && !GuardDiagnostics.LiveTrip(result) &&
+                    startedVersion == System.Threading.Volatile.Read(ref tripVersion))
+                    desktop = OverviewChurn.ReadDesktopRows(overviewClients, overviewCount);
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (desktop != null && startedVersion == System.Threading.Volatile.Read(ref tripVersion))
+                        overviewChurn.Reset(desktop);
+                    ActionCompleted(mode, shortcutStatus, result, completedUtc, completedTicks);
+                }));
             });
         }
 
@@ -648,6 +905,7 @@ namespace ClaudeGuardNative
         {
             if (!IsLoaded || activeMode != mode)
                 return;
+            CancelIdleLaunchRecheck();
             bool first = lastResult == null || !lastResult.SessionMonitored;
             if (lastResult != null)
             {
@@ -686,10 +944,23 @@ namespace ClaudeGuardNative
                 lastReadyCheckUtc = completedUtc;
         }
 
-        private void ActionCompleted(string finishedMode, GuardResult result, DateTime completedUtc)
+        private void ActionCompleted(string finishedMode, bool shortcutStatus, GuardResult result,
+            DateTime completedUtc, long completedTicks)
         {
             if (!IsLoaded)
                 return;
+            bool idleRecheck = activeIdleRecheck;
+            activeIdleRecheck = false;
+            bool liveTrip = result != null && GuardDiagnostics.LiveTrip(result);
+            if (idleRecheck && !liveTrip && (!idleLaunchRecheck.InFlight || !CanContinueIdleLaunchRecheck()))
+            {
+                activeMode = null;
+                CancelIdleLaunchRecheck();
+                SyncVisualState();
+                StartDeferredExplicitCheck();
+                return;
+            }
+
             RecordCheckCompletion(finishedMode, result, completedUtc);
             bool monitored = (lastResult != null && lastResult.SessionMonitored) ||
                 (result != null && result.AdoptedSession);
@@ -708,6 +979,29 @@ namespace ClaudeGuardNative
                 (result == null || (!result.Ok && result.GuardReason != "capacity" &&
                     result.GuardReason != "firewall-read-denied"));
             lastResult = result;
+
+            if (idleRecheck)
+            {
+                idleLaunchRecheck.Complete(result, completedTicks);
+                launchTlsBlocked = result != null && result.Ok && IdleLaunchStatusRecheck.IsRetryableFailure(result);
+                GuardRunLog.Write("Startup.Recheck", idleLaunchRecheck.Pending ? "StatusOnly.DueIn45s" :
+                    result != null && result.Ok && result.Ready ? "StatusOnly.Ready" : "StatusOnly.NotReady");
+                if (!idleLaunchRecheck.Pending) idleRecheckPolicy = null;
+                SyncVisualState();
+                StartDeferredExplicitCheck();
+                return;
+            }
+
+            if (!monitored && (finishedMode == "Launch" || (finishedMode == "Status" && shortcutStatus)) &&
+                IdleLaunchStatusRecheck.IsRetryableFailure(result) && CanContinueIdleLaunchRecheck())
+            {
+                launchTlsBlocked = idleLaunchRecheck.Arm(result, completedTicks);
+                GuardRunLog.Write("Startup.Recheck", "StatusOnly.DueIn10s");
+                pendingAutoLaunch = false;
+            }
+            else
+                idleRecheckPolicy = null;
+
             SyncVisualState();
             if ((finishedMode == "Repair" || finishedMode == "ApproveFirewallCheck") && result != null && result.Ok)
             {
@@ -715,16 +1009,16 @@ namespace ClaudeGuardNative
                 return;
             }
 
-            if (finishedMode == "Launch" || (finishedMode == "Adopt" && monitored))
+            if (finishedMode == "Launch" || (finishedMode == "Adopt" && monitored) || launchTlsBlocked)
             {
-                if (result == null || !result.Ok)
+                if (result == null || !result.Ok || launchTlsBlocked)
                 {
                     RestoreWindow();
                     tray.ShowBalloonTip(5000,
                         monitored
                             ? UiStrings.T("Claude Guard Protection Triggered", "Claude Guard 已触发熔断保护")
                             : UiStrings.T("Could not start guarded Claude", "未能启动受保护的 Claude"),
-                        UiStrings.MaskAddresses(DescribeGuardFailure(result)),
+                        launchTlsBlocked ? LaunchTlsRecheckExplanation() : UiStrings.MaskAddresses(DescribeGuardFailure(result)),
                         Forms.ToolTipIcon.Warning);
                 }
                 else if (!IsVisible && !hiddenByUser)
@@ -740,6 +1034,21 @@ namespace ClaudeGuardNative
             }
             if (finishedMode == "Status" || finishedMode == "Adopt")
                 TryPendingDesktopLaunch(true);
+        }
+
+        private void StartDeferredExplicitCheck()
+        {
+            // A new user request gets its own check. An idle recheck never uses a launch request.
+            if (acknowledgedVersion != System.Threading.Volatile.Read(ref tripVersion))
+                pendingAutoLaunch = false;
+            manualCheckVersion = deferredManualCheckVersion;
+            deferredManualCheckVersion = null;
+            try
+            {
+                if (manualCheckVersion.HasValue || pendingAutoLaunch)
+                    TriggerStatusCheck(shortcutStatus: pendingAutoLaunch);
+            }
+            finally { manualCheckVersion = null; }
         }
 
         internal static bool RequiresCoverageRecheck(string mode, GuardResult result)
@@ -786,6 +1095,7 @@ namespace ClaudeGuardNative
 
         private void ShowProtectionAlert()
         {
+            CancelIdleLaunchRecheck();
             ApplyIcon(GuardIconState.Blocked);
             trayOpenDesktopItem.Enabled = trayOpenCliItem.Enabled = false;
             SyncOrbit(displayedIcon);
@@ -912,7 +1222,7 @@ namespace ClaudeGuardNative
 
             // Tray menu item enablement
             bool idle = activeMode == null;
-            trayCheckItem.Enabled = idle;
+            trayCheckItem.Enabled = idle || activeIdleRecheck;
             trayExitItem.Enabled = CanExitFromTray();
             trayOpenDesktopItem.Enabled = !desktopFocusPending && CanOpenDesktop(lastResult, sessionZone, activeMode);
             trayOpenCliItem.Enabled = hasConsole && CanOpenCli(lastResult, sessionZone, activeMode);
@@ -1013,6 +1323,7 @@ namespace ClaudeGuardNative
 
         private void StartGuardedDesktopLaunch()
         {
+            CancelIdleLaunchRecheck();
             OpenDesktop(false);
         }
 
@@ -1020,6 +1331,11 @@ namespace ClaudeGuardNative
         {
             if (!pendingAutoLaunch)
                 return;
+            if (acknowledgedVersion != System.Threading.Volatile.Read(ref tripVersion))
+            {
+                pendingAutoLaunch = false;
+                return;
+            }
             if (!desktopFocusPending && CanOpenDesktop(lastResult, sessionZone, activeMode))
             {
                 pendingAutoLaunch = false;
@@ -1074,6 +1390,7 @@ namespace ClaudeGuardNative
 
         private void ConfirmConfiguration()
         {
+            CancelIdleLaunchRecheck();
             if (activeMode != null)
                 return;
             if (GuardEngine.NeedsFirewallApproval(lastResult))
@@ -1109,6 +1426,7 @@ namespace ClaudeGuardNative
 
         private void ConfirmStopClaude()
         {
+            CancelIdleLaunchRecheck();
             if (activeMode != null)
                 return;
             MessageBoxResult choice = OrbitDialog.Show(this,
@@ -1142,6 +1460,7 @@ namespace ClaudeGuardNative
 
         private bool ChooseOrbitWorkspace()
         {
+            CancelIdleLaunchRecheck();
             if (cliFolderDialogOpen || GuardEngine.IsElevated()) return false;
             cliFolderDialogOpen = true;
             try
@@ -1167,6 +1486,7 @@ namespace ClaudeGuardNative
 
         private void LaunchGuardedCliTerminal()
         {
+            CancelIdleLaunchRecheck();
             if (cliFolderDialogOpen || !CanOpenCli(lastResult, sessionZone, activeMode))
                 return;
             if (GuardEngine.IsElevated())
@@ -1243,6 +1563,7 @@ namespace ClaudeGuardNative
 
         private void OpenWindowsSettings(string uri)
         {
+            CancelIdleLaunchRecheck();
             try
             {
                 using (Process process = Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true }))
@@ -1274,6 +1595,7 @@ namespace ClaudeGuardNative
 
         private void RunGuiMaintenance(string consoleArguments, string confirmText)
         {
+            CancelIdleLaunchRecheck();
             if (activeMode != null)
                 return;
             if (OrbitDialog.Show(this, confirmText, "Claude Guard", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
@@ -1353,6 +1675,7 @@ namespace ClaudeGuardNative
 
         private void OpenRegionalSettings()
         {
+            CancelIdleLaunchRecheck();
             using (var win = new RegionalSettingsWindow())
             {
                 activeDialog = win;
@@ -1364,6 +1687,7 @@ namespace ClaudeGuardNative
 
         private void OpenDnsSettings()
         {
+            CancelIdleLaunchRecheck();
             using (var win = new DnsSettingsWindow())
             {
                 activeDialog = win;
@@ -1402,8 +1726,9 @@ namespace ClaudeGuardNative
             // Reuse the normal fresh status or adoption path and all launch checks.
             if (activeMode == null || activeMode == "Status")
             {
+                CancelIdleLaunchRecheck();
                 pendingAutoLaunch = true;
-                if (activeMode == null) TriggerStatusCheck();
+                if (activeMode == null) TriggerStatusCheck(shortcutStatus: true);
             }
             else if ((activeMode == "Launch" || activeMode == "Adopt") && FreshMonitor())
                 StartGuardedDesktopLaunch();
@@ -1476,6 +1801,7 @@ namespace ClaudeGuardNative
         {
             if (exitRequested || !IsLoaded || Dispatcher.HasShutdownStarted) return;
             e.Cancel = true;
+            // Hiding the window leaves status monitoring running in the tray.
             hiddenByUser = true;
             CloseIncidentDrawer();
             GuardRunLog.Write("Dashboard.Close", "Hide to tray");
@@ -1495,6 +1821,7 @@ namespace ClaudeGuardNative
         private void OnWindowClosed(object sender, EventArgs e)
         {
             CloseIncidentDrawer();
+            CancelIdleLaunchRecheck();
             GuardRunLog.Write("Dashboard.Closed", "Dispose tray");
             if (sizingSource != null && !sizingSource.IsDisposed)
             {

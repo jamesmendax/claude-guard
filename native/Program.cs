@@ -23,8 +23,8 @@ using Microsoft.Win32.SafeHandles;
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.1.24.0")]
-[assembly: AssemblyFileVersion("2.1.24.0")]
+[assembly: AssemblyVersion("2.1.33.0")]
+[assembly: AssemblyFileVersion("2.1.33.0")]
 
 namespace ClaudeGuardNative
 {
@@ -121,7 +121,7 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.1.24";
+        internal const string VersionText = "2.1.33";
         internal const string DisplayVersion = VersionText;
 
         internal static ExitProbeResult CheckExit(ExitPolicy policy)
@@ -557,6 +557,10 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
                 bool maintenance = mode == "Refresh" || mode == "RemoveRules";
                 if (sessionMode && IsElevated())
                     return RejectBeforeLaunch("Open Guard normally to monitor a Claude session.", studioStopRequested);
+                var managed = studioStopRequested == null ? null : studioStopRequested.Target as StudioCliRun;
+                bool assistant = mode == "LaunchCli" && managed != null && managed.IsAssistant;
+                if (assistant && !SessionProtection.MayPrepareAssistant())
+                    return RejectBeforeLaunch(SessionProtection.AssistantHold, studioStopRequested, "capacity");
                 if ((mode == "Configure" || mode == "Repair" || maintenance) && !IsElevated())
                     return GuardResult.Failure("Firewall setup requires administrator approval.");
                 if (mode == "Refresh" && !IsInstalledConsole())
@@ -619,7 +623,9 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
                 string moduleRoot = WindowsModuleRoot();
                 bool preparedFirewall = (sessionMode || mode.StartsWith("Status", StringComparison.Ordinal)) && !IsElevated();
                 if (preparedFirewall) PreparedFirewallReader.Start();
-                using (SessionProtection protection = startup ? SessionProtection.CreateObservation() : (sessionMode || mode == "StatusMonitor") ? new SessionProtection() : null)
+                using (SessionProtection protection = startup ? SessionProtection.CreateObservation() :
+                    assistant ? SessionProtection.CreateAssistant() :
+                    (sessionMode || mode == "StatusMonitor") ? new SessionProtection() : null)
                 using (SessionFirewall firewall = (sessionMode || startup) ? new SessionFirewall(protection) : null)
                 using (Runspace session = OpenWindowsChecksRunspace(moduleRoot, preparedFirewall,
                     mode != "LaunchCli" || onMonitoringUpdate != null))
@@ -1529,7 +1535,14 @@ foreach ($file in $Paths) { $null = Test-GuardAnthropicSignature -Path $file }
 
         private static int Report(GuardResult result)
         {
-            Console.Error.WriteLine(result.Message);
+            if (!result.Ok && result.StartupStage == "Exit" &&
+                IdleLaunchStatusRecheck.IsRetryableFailure(result))
+            {
+                Console.Error.WriteLine("Claude did not start. The secure exit check ended without a verified reply " +
+                    "(attempts: " + result.ExitProbeAttempts.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                    "). Check the connection and try again. No command was replayed.");
+            }
+            else Console.Error.WriteLine(result.Message);
             return result.Ok ? result.ExitCode : 1;
         }
 
