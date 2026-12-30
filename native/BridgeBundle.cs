@@ -13,10 +13,10 @@ namespace ClaudeGuardNative
     // Its manifest comes from the loaded image, never from a mutable selector.
     internal static class BridgeBundle
     {
-        internal const string Version = "2.7.5+local.10";
+        internal const string Version = "2.7.5+local.13";
         internal static readonly string[] Helpers = {
             "BridgePipeInfo.exe", "BridgeReceiptAccess.exe", "BridgeRuntimeInfo.exe",
-            "desktop_resident.py", "guard_identity.py", "native_discovery.py", "assistant_queue.py", "assistant_session.py"
+            "BridgeHost.py", "desktop_resident.py", "guard_identity.py", "native_discovery.py", "assistant_queue.py", "assistant_session.py"
         };
         internal static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
         internal static void Require(bool value)
@@ -65,7 +65,7 @@ namespace ClaudeGuardNative
             }
             foreach (string required in Helpers) Require(files.ContainsKey(Path.Combine("src",required)));
             foreach (var required in new [] { "BridgePort.mjs", "LICENSE", "package.json", @"vendor\runtime.mjs",
-                @"vendor\THIRD-PARTY-NOTICES.txt", @"src\guard-service.mjs", @"src\public-binding.mjs", @"src\index.mjs",
+                @"vendor\THIRD-PARTY-NOTICES.txt", @"src\gate-tools.json", @"src\guard-service.mjs", @"src\public-binding.mjs", @"src\index.mjs",
                 @"src\antigravity-sidecar.mjs", @"src\antigravity-outbound-bridge.mjs", @"src\antigravity-bridge.mjs",
                 @"src\claude-bridge.mjs", @"src\native-relay-companion.mjs" }) Require(files.ContainsKey(required));
             return files;

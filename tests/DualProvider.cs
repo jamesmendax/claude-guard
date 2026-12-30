@@ -307,7 +307,7 @@ internal static class DualProvider
         {
             Check(args.Length == 1);
             var image = Assembly.Load(File.ReadAllBytes(args[0]));
-            Check(image.GetName().Version.ToString() == "2.1.33.0");
+            Check(image.GetName().Version.ToString() == "2.1.36.0");
             var reader = image.GetType("ClaudeGuardNative.FirewallAssociations", true);
             const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
             collect = reader.GetMethod("Collect", flags);

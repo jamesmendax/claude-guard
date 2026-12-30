@@ -11,7 +11,8 @@ namespace ClaudeGuardNative
         private readonly object gate = new object();
         private readonly Action<BridgeView> publish;
         private BridgeView last;
-        private bool disposed, occupied, operating, stop, autoStart, savingOff;
+        private bool disposed, occupied, stop, preferenceFailure;
+        private volatile bool autoStart;
         private readonly ManualResetEventSlim wake = new ManualResetEventSlim(false);
 
         internal BridgeController(Action<BridgeView> changed) { publish = changed; }
@@ -20,39 +21,64 @@ namespace ClaudeGuardNative
             lock (gate)
             {
                 if (disposed) return;
-                if (stop && (view.State == "on" || view.State == "starting")) view = view.Stopping();
+                if (stop && occupied && view.State != "stopping") return;
                 if (!force && view.SameDisplay(last)) return;
                 last = view;
                 publish(view);
             }
         }
-        internal void Restore() { Queue(null, true); }
-        internal void Refresh() { Queue(null, false); }
-        internal void Set(bool enabled) { Queue(enabled, false); }
+        internal void Restore() { Queue(null); }
+        internal void Refresh() { Queue(null); }
+        internal void Set(bool enabled) { Queue(enabled); }
 
-        private void Queue(bool? desired, bool restoring)
+        private void Queue(bool? desired)
         {
             lock (gate)
             {
                 if (disposed) return;
-                if (occupied)
+                if (occupied && desired != false)
                 {
-                    if (desired == false && operating && !stop)
-                    {
-                        stop = savingOff = true;
-                        wake.Set();
-                        Push(last.Stopping(), true);
-                    }
-                    else if (last != null) Push(last, true);
+                    if (last != null) Push(last, true);
                     return;
                 }
-                stop = operating = savingOff = false;
+                if (desired == true && !BridgeInstall.Configured)
+                {
+                    Push(BridgeView.Attention("setup", false), true);
+                    return;
+                }
+                // Only explicit user choices write this file. Off wins even if
+                // startup, a backoff timer or an exit races the button click.
+                if (desired.HasValue)
+                {
+                    try
+                    {
+                        BridgeInstall.SavePreference(desired.Value);
+                        autoStart = desired.Value;
+                        preferenceFailure = false;
+                    }
+                    catch (Exception) { preferenceFailure = true; }
+                }
+                if (desired == false)
+                {
+                    stop = true;
+                    Push(last == null ? new BridgeView("stopping", false) : last.Stopping(), true);
+                    if (occupied) { wake.Set(); return; }
+                }
+                else if (preferenceFailure)
+                {
+                    Push(BridgeView.Attention("preference", true), true);
+                    return;
+                }
+                else
+                {
+                    stop = false;
+                    Push(new BridgeView("starting", autoStart), true);
+                }
                 occupied = true;
                 wake.Reset();
-                Push(new BridgeView("starting", desired.GetValueOrDefault(false)), true);
                 try
                 {
-                    var worker = new Thread(new ThreadStart(delegate { Run(desired, restoring); }));
+                    var worker = new Thread(new ThreadStart(Run));
                     worker.IsBackground = true;
                     worker.Priority = ThreadPriority.BelowNormal;
                     worker.Name = "Optional Bridge";
@@ -61,72 +87,97 @@ namespace ClaudeGuardNative
                 catch (Exception)
                 {
                     occupied = false;
-                    Push(BridgeView.Attention("unconfirmed", autoStart), true);
+                    Push(preferenceFailure ? BridgeView.Attention("preference", true) :
+                        BridgeView.Attention("unconfirmed", autoStart), true);
                 }
             }
         }
 
         private bool Stopping { get { lock (gate) return stop || disposed; } }
-        private void Run(bool? desired, bool restoring)
+        internal static int RetrySeconds(int failures)
         {
-            BridgeView result;
-            try { result = Attempt(desired, restoring); }
-            catch (Exception) { result = BridgeView.Attention("unconfirmed", autoStart); }
-            lock (gate)
+            return 1 << Math.Min(5, Math.Max(0, failures));
+        }
+
+        private void Run()
+        {
+            int failures = 0;
+            for (;;)
             {
-                if (disposed) { wake.Dispose(); return; }
-                occupied = operating = stop = false;
-                Push(result, true);
+                BridgeView result;
+                bool boundaryChecked = false;
+                try { result = Attempt(ref boundaryChecked); }
+                catch (Exception) { result = BridgeView.Attention("unconfirmed", autoStart); }
+                lock (gate)
+                {
+                    if (disposed) { wake.Dispose(); return; }
+                    if (stop)
+                    {
+                        if (preferenceFailure) result = BridgeView.Attention("preference", true);
+                        else if (!boundaryChecked && result.State != "off")
+                        {
+                            // Off arrived after the attempt, before this lock.
+                            // Recheck all hosts without holding the UI lock.
+                            continue;
+                        }
+                    }
+                    else if (autoStart && result.State == "attention" &&
+                        result.Reason != "setup" && result.Reason != "preference")
+                    {
+                        wake.Reset();
+                        Push(new BridgeView("recovering", true, result.Reason), true);
+                        result = null;
+                    }
+                    if (result != null)
+                    {
+                        occupied = false;
+                        Push(result, true);
+                        return;
+                    }
+                }
+                wake.Wait(RetrySeconds(failures) * 1000);
+                failures = Math.Min(failures + 1, 5);
             }
         }
-        private BridgeView Attempt(bool? desired, bool restoring)
+
+        private BridgeView Attempt(ref bool boundaryChecked)
         {
-            try
+            lock (gate)
             {
-                if (desired == false) BridgeInstall.SavePreference(false);
-                autoStart = BridgeInstall.PreferenceEnabled();
+                if (!stop && !disposed)
+                {
+                    try { autoStart = BridgeInstall.PreferenceEnabled(); }
+                    catch (Exception) { return BridgeView.Attention("preference", autoStart); }
+                    if (autoStart && last.State != "recovering") Push(new BridgeView("starting", true), false);
+                }
             }
-            catch (Exception) { return BridgeView.Attention("preference", autoStart); }
-            bool start = desired == true || (restoring && autoStart);
-            if (start && !BridgeWorkers.RoomToStart(ResourceSnapshot.Capture(0)))
-                return BridgeView.Attention("memory", autoStart);
-            if (!BridgeInstall.Configured && !start && !autoStart) return new BridgeView("off",false);
-            if (!BridgeInstall.Configured && start) return BridgeView.Attention("setup",false);
-            string idle = BridgeWorkers.Check();
+            if (!BridgeInstall.Configured && !autoStart && !Stopping)
+                return new BridgeView("off", false);
+            if (autoStart && !Stopping && !BridgeWorkers.RoomToStart(ResourceSnapshot.Capture(0)))
+                return BridgeView.Attention("memory", true);
+            bool checkOff = !autoStart || Stopping;
+            // A complete absence check or a child exit is conclusive for this
+            // attempt. Never turn a failed check into an immediate retry loop.
+            boundaryChecked = checkOff;
+            string idle = BridgeWorkers.Check(checkOff);
             if (idle != "ok") return BridgeView.Attention(idle, autoStart);
-            if (!start || Stopping)
-                return autoStart ? BridgeView.Attention("unconfirmed", true) : new BridgeView("off", false);
+            if (checkOff) return new BridgeView("off", false);
+            if (Stopping) return BridgeView.Attention("unconfirmed", autoStart);
             using (var install = new BridgeInstall())
             {
                 try { install.Verify(); }
                 catch (Exception) { return BridgeView.Attention("setup", autoStart); }
-                if (Stopping) return BridgeView.Attention("unconfirmed", autoStart);
-                return OwnDispatcher(desired == true, install);
+                return OwnDispatcher(install, ref boundaryChecked);
             }
-        }
-        private void StopPreference()
-        {
-            lock (gate)
-            {
-                if (!savingOff) return;
-                savingOff = false;
-            }
-            try
-            {
-                BridgeInstall.SavePreference(false);
-                autoStart = false;
-            }
-            catch (Exception) { autoStart = true; }
         }
 
-        private BridgeView OwnDispatcher(bool saveOn, BridgeInstall install)
+        private BridgeView OwnDispatcher(BridgeInstall install, ref bool boundaryChecked)
         {
             using (var child = new Process())
             {
                 var life = new BridgeLifecycle(Stopwatch.GetTimestamp());
                 var sync = new object();
-                bool broken = false, exited = false, sent = false, online = false;
-                child.StartInfo = install.StartInfo();
+                bool broken = false, exited = false, sent = false;
                 child.OutputDataReceived += delegate(object sender, DataReceivedEventArgs data)
                 {
                     lock (sync)
@@ -136,23 +187,24 @@ namespace ClaudeGuardNative
                             if (!life.Terminal) life.Fail();
                         }
                         else life.Read(data.Data, Stopwatch.GetTimestamp());
-#if BRIDGE_FIXTURE
-                        Console.Error.WriteLine("frame "+life.Last.State+" "+life.StopRequested+" "+life.Unconfirmed+" "+life.Terminal+" "+(data.Data==null?"EOF":data.Data));
-#endif
                         wake.Set();
                     }
                 };
                 // Diagnostics here are fixed reason codes. Do not save streams,
                 // tool arguments or user data in the protection log.
-#if BRIDGE_FIXTURE
-                child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs data) { if(data.Data!=null && data.Data.StartsWith("REASON ")) Console.Error.WriteLine(data.Data); };
-#else
                 child.ErrorDataReceived += delegate { };
-#endif
-                if (!child.Start()) return BridgeView.Attention("setup", autoStart);
+                lock (gate)
+                {
+                    if (stop || disposed) return BridgeView.Attention("unconfirmed", autoStart);
+                    try { autoStart = BridgeInstall.PreferenceEnabled(); }
+                    catch (Exception) { return BridgeView.Attention("preference", autoStart); }
+                    if (!autoStart) return BridgeView.Attention("unconfirmed", false);
+                    child.StartInfo = install.StartInfo();
+                    if (!child.Start()) return BridgeView.Attention("unconfirmed", true);
+                    boundaryChecked = true;
+                }
                 try
                 {
-                    lock (gate) operating = true;
                     child.BeginErrorReadLine();
                     child.BeginOutputReadLine();
                     while (!(exited = child.HasExited))
@@ -181,22 +233,6 @@ namespace ClaudeGuardNative
                             catch (Exception) { broken = true; }
                             finally { try { child.StandardInput.Close(); } catch (Exception) { broken = true; } }
                         }
-                        StopPreference();
-                        if (!online && view.State == "on" && !Stopping)
-                        {
-                            online = true;
-                            if (saveOn && !autoStart)
-                            {
-                                try { BridgeInstall.SavePreference(true); autoStart = true; }
-                                catch (Exception)
-                                {
-                                    lock (gate) { stop = savingOff = true; }
-                                    broken = true;
-                                    wake.Set();
-                                    continue;
-                                }
-                            }
-                        }
                         if (view.State == "attention" && autoStart) view = BridgeView.Attention("unconfirmed", true);
                         Push(view, false);
                     }
@@ -210,12 +246,7 @@ namespace ClaudeGuardNative
                     // Wait for redirected output callbacks as well as process exit.
                     child.WaitForExit();
                 }
-                lock (gate) operating = false;
-                StopPreference();
-                bool empty = BridgeWorkers.Check() == "ok";
-#if BRIDGE_FIXTURE
-                Console.Error.WriteLine("final code="+child.ExitCode+" empty="+empty+" broken="+broken+" preference="+autoStart);
-#endif
+                bool empty = BridgeWorkers.Check(Stopping) == "ok";
                 if (broken) return BridgeView.Attention("unconfirmed", autoStart);
                 lock (sync) return life.Finish(child.ExitCode, empty, autoStart);
             }

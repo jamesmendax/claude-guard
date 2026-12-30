@@ -23,8 +23,8 @@ using Microsoft.Win32.SafeHandles;
 [assembly: AssemblyTitle("Claude Guard Native")]
 [assembly: AssemblyProduct("Claude Guard Native")]
 [assembly: AssemblyDescription("Local Windows VPN and firewall launch guard")]
-[assembly: AssemblyVersion("2.1.33.0")]
-[assembly: AssemblyFileVersion("2.1.33.0")]
+[assembly: AssemblyVersion("2.1.36.0")]
+[assembly: AssemblyFileVersion("2.1.36.0")]
 
 namespace ClaudeGuardNative
 {
@@ -121,7 +121,7 @@ namespace ClaudeGuardNative
 
     internal static class GuardEngine
     {
-        internal const string VersionText = "2.1.33";
+        internal const string VersionText = "2.1.36";
         internal const string DisplayVersion = VersionText;
 
         internal static ExitProbeResult CheckExit(ExitPolicy policy)

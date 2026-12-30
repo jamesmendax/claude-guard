@@ -505,7 +505,7 @@ export function isDesktopAppServerRunning() {
   }
 }
 
-const CODEX_DESKTOP_EXE_WINDOWS = /^[a-z]:\\Program Files\\WindowsApps\\OpenAI\.Codex_[0-9.]+_(?:x64|arm64)__2p2nqsd0c76g0\\app\\ChatGPT\.exe$/i;
+const CODEX_DESKTOP_EXE_WINDOWS = /^[a-z]:\\(?:Program Files\\)?WindowsApps\\OpenAI\.Codex_[0-9.]+_(?:x64|arm64)__2p2nqsd0c76g0\\app\\ChatGPT\.exe$/i;
 
 export function codexDesktopListed(executablePaths) {
   return String(executablePaths ?? "").split(/\r?\n/)

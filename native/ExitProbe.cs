@@ -1491,7 +1491,7 @@ namespace ClaudeGuardNative
                         budget.ThrowIfCancellationRequested();
                         string request = independent ? IndependentExit.Request : "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                             "Host: " + targetHost + "\r\n" +
-                            "User-Agent: ClaudeGuardNative/2.1.33\r\n" +
+                            "User-Agent: ClaudeGuardNative/2.1.36\r\n" +
                             "Accept: text/plain\r\n" +
                             "Connection: close\r\n\r\n";
                         byte[] payload = Encoding.ASCII.GetBytes(request);

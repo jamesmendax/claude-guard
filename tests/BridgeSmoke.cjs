@@ -5,7 +5,7 @@ const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_pro
 const a=require('node:assert/strict'),{join}=path;
 const root=join(__dirname,'..'),native=join(root,'native'),build=path.resolve(process.argv[2]),test=path.resolve(process.argv[4]);
 const node=process.execPath,python=path.resolve(process.argv[3]);
-const version='2.1.33',app='ClaudeGuardNative-'+version+'-x64.exe',consoleLeaf='ClaudeGuardNativeConsole-'+version+'-x64.exe';
+const version='2.1.36',app='ClaudeGuardNative-'+version+'-x64.exe',consoleLeaf='ClaudeGuardNativeConsole-'+version+'-x64.exe';
 const sample=join(test,'Sample Profile'),runtime=join(sample,'Runtime'),workspace=join(test,'Empty Codex');
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const direct=n=>{
@@ -100,7 +100,6 @@ async function connect(role,owner,pin){
   const catalog=await answer(port,2);a(catalog.tools.length>0);
   const names=catalog.tools.map(t=>t.name);
   if(role==='index.mjs')a(names.includes('send_to_codex_thread'));
-  if(role==='claude-bridge.mjs')a(names.includes('send_to_claude_session'));
   if(role==='index.mjs'||role==='antigravity-bridge.mjs'){
     // A standard MCP request activates the real SDK behind standby. It does
     // not call an agent or any of the tools in the catalog.
@@ -124,22 +123,32 @@ async function run(){
   const wrong=child(node,[port,'index.mjs'],'wrong binding',{CLAUDE_GUARD_BRIDGE_BINDING_SHA256:'0'.repeat(64)});
   for(let i=0;i<240&&!wrong.done;i++)await delay(50);a(wrong.done);
   a(wrong.code!==0&&wrong.lines.length===0&&wrong.errors.includes('could not verify'));
-  emit({disabled:true,badPin:true});
+  const gateArgs=owner=>['-I','-B','-S','-X','utf8',join(runtime,'src','BridgeHost.py'),owner];
+  const gateVars={CLAUDE_GUARD_BRIDGE_BINDING_SHA256:pin};
+  const idle=child(python,gateArgs('codex'),'disabled gate',gateVars);
+  await closed(idle);a.equal(idle.lines.length,0);a.equal(idle.errors,'');
+  emit({disabled:true,badPin:true,gateOff:true});
   for(let pass=1;pass<=2;pass++){
     write(control,'start');await state(control,'on');
+    // This harness is not a signed-in client. Its parent must not be accepted
+    // as Codex or Antigravity, even with the correct runtime binding.
+    for(const owner of ['codex','antigravity','receiver']){
+      const unauthorized=child(python,gateArgs(owner),owner+' rejected',owner==='receiver'?{}:gateVars);
+      for(let i=0;i<240&&!unauthorized.done;i++)await delay(50);
+      a(unauthorized.done&&unauthorized.code===1&&unauthorized.lines.length===0&&unauthorized.errors==='');
+    }
     const ports=[];
-    for(const [role,owner] of [['index.mjs','claude'],['claude-bridge.mjs','codex'],
-        ['antigravity-bridge.mjs','codex'],['antigravity-bridge.mjs','claude'],['antigravity-outbound-bridge.mjs','antigravity']]){
+    for(const [role,owner] of [['index.mjs','claude'],['antigravity-bridge.mjs','claude']]){
       ports.push(await connect(role,owner,pin));
     }
     phase='roster';
-    const full=await awaitLine(control,line=>/^STATE on ok 5 6 0 2 2 1 [1-9]/.test(line));
+    const full=await awaitLine(control,line=>/^STATE on ok 2 3 0 0 2 0 [1-9]/.test(line));
     phase='stop';
     write(control,'stop');await state(control,'stopping');
     const off=await state(control,'off');
     a.equal(off,'STATE off ok 0 0 0 0 0 0 0');
     for(const port of ports)await closed(port);
-    emit({pass,connected:5,verifiedOff:true,privateMiB:Math.ceil(Number(full.split(' ').at(-1))/1048576)});
+    emit({pass,connected:2,rejectedParents:3,verifiedOff:true,privateMiB:Math.ceil(Number(full.split(' ').at(-1))/1048576)});
   }
   write(control,'finish');await awaitLine(control,l=>l==='EMPTY');await closed(control);
   emit({pass:true,hosts:0,accounts:0,guardClientLaunches:0});

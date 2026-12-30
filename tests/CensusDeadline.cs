@@ -303,7 +303,7 @@ internal static class CensusDeadline
         try
         {
             var image = Assembly.Load(File.ReadAllBytes(args[0]));
-            Require(image.GetName().Version.ToString() == "2.1.33.0", "Unexpected build.");
+            Require(image.GetName().Version.ToString() == "2.1.36.0", "Unexpected build.");
             var census = image.GetType("ClaudeGuardNative.ProcessCensus", true);
             Require(census.GetMethod("BeginBefore", new[] {typeof(long), typeof(bool), typeof(long)}) != null,
                 "Public deadline entry missing.");

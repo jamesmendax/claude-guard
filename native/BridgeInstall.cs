@@ -36,6 +36,7 @@ namespace ClaudeGuardNative
         internal static string Root { get { return BridgePaths.Profile; } }
         internal static string Package { get { return Path.Combine(Root,"Runtime"); } }
         internal static string Controller { get { return Path.Combine(Package,@"src\desktop_resident.py"); } }
+        internal static string Host { get { return Path.Combine(Package,@"src\BridgeHost.py"); } }
         internal static string Port { get { return Path.Combine(Package,"BridgePort.mjs"); } }
         internal static string Temp { get { return Path.Combine(Root,"State"); } }
         private static string Preference { get { return Path.Combine(Root,"Enabled"); } }
@@ -144,7 +145,7 @@ namespace ClaudeGuardNative
         }
         private static void Save(string target, byte[] data)
         {
-            Require(target==Configuration || target==Preference || target==Binding);
+            Require(target==Configuration || target==Binding);
             Require(data.Length>0&&data.Length<=65536);
             lock(configure)
             {
@@ -164,24 +165,90 @@ namespace ClaudeGuardNative
                 finally { if (File.Exists(stage)) File.Delete(stage); }
             }
         }
+        // The app transports briefly sample this byte. Give a reader a chance
+        // to release its handle without a timer, a sleep or a queued late write.
+        private static FileStream OpenPreference(bool write, bool savingOff)
+        {
+            const int sharing = unchecked((int)0x80070020), locked = unchecked((int)0x80070021);
+            for (int attempt = 0; ; attempt++)
+            {
+                DirectoryOnly(Path.GetDirectoryName(Preference));
+                if (File.Exists(Preference)) Require((File.GetAttributes(Preference) & FileAttributes.ReparsePoint) == 0);
+                try
+                {
+                    return write
+                        ? File.Open(Preference, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+                        : File.Open(Preference, FileMode.Open, FileAccess.Read, FileShare.Read);
+                }
+                catch (IOException error)
+                {
+                    if (!savingOff || attempt >= 5 || (error.HResult != sharing && error.HResult != locked))
+                        throw;
+                    System.Threading.Thread.Yield();
+                }
+            }
+        }
+        private static bool ReadPreference(bool savingOff)
+        {
+            using (var file = OpenPreference(false, savingOff))
+            {
+                SameFile(file, Preference);
+                Require(file.Length == 1);
+                int value = file.ReadByte();
+                Require(value == '0' || value == '1');
+                return value == '1';
+            }
+        }
         internal static bool PreferenceEnabled()
         {
-            if (!Configured || !File.Exists(Preference)) return false;
-            using (var file=OpenRead(Preference))
-            {
-                Require(file.Length==1);int value=file.ReadByte();
-                Require(value=='0'||value=='1');return value=='1';
-            }
+            if (!Configured) return false;
+            try { return ReadPreference(false); }
+            catch (FileNotFoundException) { return false; }
         }
         internal static void SavePreference(bool enabled)
         {
-            Save(Preference,new byte[]{(byte)(enabled?'1':'0')});
+            if (enabled) Require(Configured);
+            using (var file = OpenPreference(true, !enabled))
+            {
+                SameFile(file, Preference);
+                Require(file.Length <= 1);
+                if (file.Length != 0)
+                {
+                    int old = file.ReadByte();
+                    Require(old == '0' || old == '1');
+                    file.Position = 0;
+                }
+                file.WriteByte((byte)(enabled ? '1' : '0'));
+                file.Flush(true);
+                SameFile(file, Preference);
+            }
+            // Never replay a write or flush. Read back the actual persisted byte.
+            Require(ReadPreference(!enabled) == enabled);
         }
         private static JavaScriptSerializer Json() { return new JavaScriptSerializer { MaxJsonLength=65536,RecursionLimit=12 }; }
         internal static BridgeOptions Load()
         {
             if (!Configured) return BridgeOptions.Defaults();
             using (var file=OpenRead(Configuration)) return Json().Deserialize<BridgeOptions>(BridgeBundle.Utf8.GetString(Bytes(file)));
+        }
+        internal static BridgeOptions Registration(out string pin)
+        {
+            Require(Configured);
+            using (var settings = OpenRead(Configuration))
+            using (var input = OpenRead(Binding))
+            {
+                var options = Json().Deserialize<BridgeOptions>(BridgeBundle.Utf8.GetString(Bytes(settings)));
+                byte[] raw = Bytes(input);
+                var receipt = Json().Deserialize<Dictionary<string,object>>(BridgeBundle.Utf8.GetString(raw));
+                Require(options != null && (string)receipt["version"] == GuardEngine.VersionText &&
+                    (string)receipt["node"] == options.Node && (string)receipt["python"] == options.Python &&
+                    (string)receipt["nodeSha256"] == options.NodeHash && (string)receipt["pythonSha256"] == options.PythonHash &&
+                    (string)receipt["channel"] == options.Channel && (string)receipt["codexHome"] == options.CodexHome);
+                CleanName(options.Node);
+                CleanName(options.Python);
+                pin = BridgeBundle.Hash(raw);
+                return options;
+            }
         }
         private string Executable(string path,string expected)
         {

@@ -4,7 +4,7 @@ param([string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'))
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'BuildTools.ps1')
-$version = '2.1.33'
+$version = '2.1.36'
 $destination = [IO.Path]::GetFullPath($OutputDirectory)
 $null = & (Join-Path $PSScriptRoot 'Build-NativeGuard.ps1') -OutputDirectory $destination
 $compiler = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'

@@ -61,7 +61,7 @@ def _verified_binding():
     if not re.fullmatch(r"[0-9a-f]{64}", pin) or hashlib.sha256(data).hexdigest() != pin:
         raise SessionError("UNAVAILABLE")
     binding = json.loads(data.decode("utf-8-sig"))
-    if (binding["schema"] != 1 or binding["version"] != "2.1.33" or not binding["cli"]
+    if (binding["schema"] != 1 or binding["version"] != "2.1.36" or not binding["cli"]
             or Path(binding["cli"]).name.casefold() != "claude.exe" or ";" in binding["cli"]
             or not re.fullmatch(r"[a-f0-9]{64}", binding["cliSha256"])
             or (Path(sys.executable) != Path(binding["python"]))
@@ -428,7 +428,7 @@ class Session:
         self.registered = False
         try:
             release = load_identity()
-            if (release.version != "2.1.33" or release.cli != _CLI or release.cli_sha256 != _CLI_SHA256):
+            if (release.version != "2.1.36" or release.cli != _CLI or release.cli_sha256 != _CLI_SHA256):
                 raise SessionError("UNAVAILABLE")
             self.release, self.load_identity = release, load_identity
             self.console = paths.direct(release.console)

@@ -102,7 +102,7 @@ internal static class BridgeReceiptAccess
             var data = json.DeserializeObject(new UTF8Encoding(false, true).GetString(bytes)) as Dictionary<string, object>;
             object schema, version, home;
             Require(data != null && data.TryGetValue("schema", out schema) && schema is int && (int)schema == 1);
-            Require(data.TryGetValue("version", out version) && version as string == "2.1.33");
+            Require(data.TryGetValue("version", out version) && version as string == "2.1.36");
             if (!data.TryGetValue("codexHome", out home) || !(home is string)) throw new InvalidOperationException();
             return (string)home;
         }

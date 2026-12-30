@@ -16,7 +16,8 @@ namespace ClaudeGuardNative
         {
             switch (bridgeSnapshot.State)
             {
-                case "on": return OrbitT("On", "\u5df2\u5f00\u542f");
+                case "recovering": return OrbitT("Retrying", "\u91cd\u8fde\u4e2d");
+                case "on": return bridgeSnapshot.Partial ? OrbitT("Partial", "\u90e8\u5206\u8fde\u63a5") : OrbitT("On", "\u5df2\u5f00\u542f");
                 case "starting": return OrbitT("Starting", "\u6b63\u5728\u5f00\u542f");
                 case "stopping": return OrbitT("Stopping", "\u6b63\u5728\u505c\u6b62");
                 case "off": return OrbitT("Off", "\u5df2\u5173\u95ed");
@@ -30,15 +31,28 @@ namespace ClaudeGuardNative
                 return OrbitT("Set up local programs below before enabling Bridge.","\u8bf7\u5148\u5728\u4e0b\u65b9\u8bbe\u7f6e\u672c\u673a\u7a0b\u5e8f\uff0c\u518d\u5f00\u542f Bridge\u3002");
             switch (bridgeSnapshot.State)
             {
-                case "off": return OrbitT("No Bridge processes are running. Guard still protects Claude.",
-                    "Bridge \u540e\u53f0\u5df2\u9000\u51fa\uff0cGuard \u7ee7\u7eed\u4fdd\u62a4 Claude\u3002");
+                case "off": return OrbitT("Guard still protects Claude. After turning Bridge back on, you may need to reconnect it in each app.",
+                    "Guard \u7ee7\u7eed\u4fdd\u62a4 Claude\u3002\u91cd\u65b0\u5f00\u542f Bridge \u540e\uff0c\u4f60\u53ef\u80fd\u9700\u8981\u5728\u5404\u4e2a\u5e94\u7528\u91cc\u91cd\u65b0\u8fde\u63a5\u3002");
                 case "starting": return OrbitT("Checking the installed Bridge and its connections.",
                     "\u6b63\u5728\u6838\u5bf9 Bridge \u7a0b\u5e8f\u548c\u8fde\u63a5\u3002");
-                case "on": return bridgeSnapshot.Clients == 0 ?
-                    OrbitT("Waiting for an app to connect. Reconnect the tool in any chat that still shows it as offline.",
-                        "\u6b63\u5728\u7b49\u5e94\u7528\u8fde\u63a5\u3002\u5982\u679c\u539f\u6709\u5bf9\u8bdd\u663e\u793a\u79bb\u7ebf\uff0c\u8bf7\u5728\u8be5\u5e94\u7528\u91cd\u65b0\u8fde\u63a5\u5de5\u5177\u3002") :
-                        OrbitT("Apps can exchange messages directly. Turning Bridge off will leave your Claude window open.",
-                            "\u5e94\u7528\u4e4b\u95f4\u53ef\u4ee5\u76f4\u63a5\u4e92\u4f20\u6d88\u606f\u3002\u5173\u95ed Bridge \u4e0d\u4f1a\u5173\u95ed\u4f60\u6b63\u5728\u7528\u7684 Claude \u7a97\u53e3\u3002");
+                case "recovering":
+                    return bridgeSnapshot.Reason == "memory" ?
+                        OrbitT("Low memory. Bridge will retry automatically.", "\u53ef\u7528\u5185\u5b58\u4e0d\u8db3\uff0cBridge \u4f1a\u81ea\u52a8\u91cd\u8bd5\u3002") :
+                        OrbitT("Reconnecting Bridge. Check delivery before resending.", "Bridge \u6b63\u5728\u91cd\u65b0\u8fde\u63a5\u3002\u91cd\u53d1\u524d\uff0c\u8bf7\u5148\u786e\u8ba4\u5bf9\u65b9\u662f\u5426\u5df2\u6536\u5230\u3002");
+                case "on":
+                    if (bridgeSnapshot.Partial)
+                    {
+                        if (bridgeSnapshot.AntigravityGates > 0)
+                            return OrbitT("Antigravity receiver unavailable. Check its Bridge entry in Automations.",
+                                "Antigravity \u63a5\u6536\u7a0b\u5e8f\u672a\u8fde\u63a5\u3002\u8bf7\u5230 Automations \u67e5\u770b Bridge\u3002");
+                        return OrbitT("Antigravity outbound connection unavailable. Check the tool in the app.",
+                            "Antigravity \u53d1\u9001\u7aef\u672a\u8fde\u63a5\u3002\u8bf7\u5728\u5e94\u7528\u91cc\u67e5\u770b\u5de5\u5177\u72b6\u6001\u3002");
+                    }
+                    return bridgeSnapshot.Clients == 0 ?
+                    OrbitT("Waiting for apps. If you turned Bridge off and on, reconnect it in any app still offline.",
+                        "\u6b63\u5728\u7b49\u5e94\u7528\u8fde\u63a5\u3002\u82e5\u521a\u91cd\u65b0\u5f00\u542f Bridge\uff0c\u8bf7\u5728\u4ecd\u79bb\u7ebf\u7684\u5e94\u7528\u91cc\u91cd\u65b0\u8fde\u63a5\u3002") :
+                    OrbitT("Turning Bridge off leaves your Claude window open.",
+                        "\u5173\u95ed Bridge \u4e0d\u4f1a\u5173\u6389\u4f60\u6b63\u5728\u7528\u7684 Claude \u7a97\u53e3\u3002");
                 case "stopping": return OrbitT("New requests are blocked. Waiting for active work and the assistant to finish.",
                     "\u5df2\u505c\u6b62\u63a5\u6536\u65b0\u8bf7\u6c42\u3002\u6b63\u5728\u7b49\u624b\u4e0a\u7684\u5de5\u4f5c\u7ed3\u675f\u548c\u52a9\u624b\u9000\u51fa\u3002");
                 default:
@@ -62,8 +76,9 @@ namespace ClaudeGuardNative
                 bool selected = orbitPage == OrbitPage.Bridge;
                 bridgeRailStatus.Text = BridgeStateLabel();
                 bridgeRailStatus.Foreground = selected ? Brushes.White :
-                    BrushFrom(bridgeSnapshot.State == "on" ? OrbitTeal :
-                        bridgeSnapshot.State == "attention" ? OrbitAmber : OrbitSlate);
+                    BrushFrom(bridgeSnapshot.Partial || bridgeSnapshot.State == "recovering" ||
+                        bridgeSnapshot.State == "attention" ? OrbitAmber :
+                        bridgeSnapshot.State == "on" ? OrbitTeal : OrbitSlate);
                 Button target;
                 if (orbitLinks.TryGetValue(OrbitPage.Bridge, out target))
                     AutomationProperties.SetItemStatus(target, (selected ? OrbitT("Selected, ", "\u5df2\u9009\uff0c") : "") + BridgeStateLabel());
@@ -71,20 +86,53 @@ namespace ClaudeGuardNative
             if (bridgeRender != null) bridgeRender();
         }
 
-        private static TextBlock BridgeMetric(Grid table, int index, string label, string id)
+        private static TextBlock BridgeMetric(Grid table, int index, string label, string id,
+            string detailLabel, string detailId, out TextBlock detail)
         {
-            var column = new StackPanel { Margin = new Thickness(22, 0, 10, 0) };
+            var column = new StackPanel { Margin = new Thickness(20, 0, 10, 0) };
+            var caption = OrbitText(label, 16, OrbitSlate, false);
             var value = OrbitText("", 26, OrbitInk, true);
-            value.Margin = new Thickness(0, 4, 0, 0);
+            value.Margin = new Thickness(0, 2, 0, 4);
             OrbitIdentify(value, id);
-            var caption = OrbitText(label, 15, OrbitSlate, false);
             AutomationProperties.SetLabeledBy(value, caption);
             column.Children.Add(caption);
             column.Children.Add(value);
+
+            var line = OrbitColumns(-1, 0);
+            var sub = OrbitText(detailLabel, 15, OrbitSlate, false);
+            sub.Margin = new Thickness(0, 0, 7, 0);
+            detail = OrbitText("", 15, OrbitSlate, true);
+            OrbitIdentify(detail, detailId);
+            AutomationProperties.SetLabeledBy(detail, sub);
+            OrbitColumn(line, sub, 0);
+            OrbitColumn(line, detail, 1);
+            column.Children.Add(line);
+
             var edge = new Border { BorderThickness = new Thickness(index == 0 ? 0 : 1, 0, 0, 0),
                 BorderBrush = BrushFrom(OrbitLine), Child = column };
             OrbitColumn(table, edge, index);
             return value;
+        }
+
+        private static void BridgeExplain(TextBlock value, string explanation)
+        {
+            value.ToolTip = explanation;
+            ((TextBlock)AutomationProperties.GetLabeledBy(value)).ToolTip = explanation;
+            AutomationProperties.SetHelpText(value, explanation);
+        }
+
+        private static void BridgeReading(TextBlock value, string text)
+        {
+            value.Text = text;
+            var caption = (TextBlock)AutomationProperties.GetLabeledBy(value);
+            AutomationProperties.SetName(value, caption.Text + " " + text);
+        }
+
+        private static string BridgeSize(long bytes)
+        {
+            // Keep small nonzero samples distinct from a verified stop.
+            if (bytes > 0 && bytes < 104858) return "<0.1 MiB";
+            return (bytes / 1048576.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + " MiB";
         }
 
         private static TextBlock BridgeClient(StackPanel rows, string icon, string name, string sub)
@@ -93,16 +141,22 @@ namespace ClaudeGuardNative
             var number = OrbitText("", 16, OrbitSlate, true);
             number.MinWidth = 106;
             number.TextAlignment = TextAlignment.Right;
+            OrbitIdentify(number, "Bridge" + name);
             var line = OrbitLineContents(icon, name, OrbitText(sub, 15, OrbitSlate, false), number, false);
+            line.MinHeight = 50;
+            line.Margin = new Thickness(21, 6, 20, 6);
             AutomationProperties.SetName(line, name);
             rows.Children.Add(line);
             return number;
         }
 
-        private static string BridgeCount(int count)
+        private static void BridgeConnection(TextBlock number, string app, int count, bool unknown)
         {
-            return count == 0 ? OrbitT("Not connected", "\u672a\u8fde\u63a5") :
+            number.Text = unknown ? OrbitT("Unknown", "\u5f85\u786e\u8ba4") :
+                count == 0 ? OrbitT("Not connected", "\u672a\u8fde\u63a5") :
                 count.ToString() + OrbitT(count == 1 ? " connection" : " connections", " \u4e2a\u8fde\u63a5");
+            number.Foreground = BrushFrom(unknown || count == 0 ? OrbitSlate : OrbitTeal);
+            AutomationProperties.SetName(number, app + " " + number.Text);
         }
 
         private void OrbitBridge(StackPanel body)
@@ -112,7 +166,7 @@ namespace ClaudeGuardNative
                     "\u8ba9 Codex\u3001Claude \u548c Antigravity \u5728\u8fd9\u53f0\u7535\u8111\u4e0a\u4e92\u4f20\u6d88\u606f\u3002"));
             var panel = OrbitGroup(body);
             var row = OrbitColumns(76, 94);
-            row.Margin = new Thickness(23, 21, 21, 17);
+            row.Margin = new Thickness(23, 15, 21, 13);
             var tile = new Border { Width = 56, Height = 56, HorizontalAlignment = HorizontalAlignment.Left,
                 CornerRadius = new CornerRadius(18), Background = BrushFrom("#E9F3FF"), Child = OrbitIcon("Bridge", 29, OrbitBlue) };
             OrbitColumn(row, tile, 0);
@@ -165,20 +219,34 @@ namespace ClaudeGuardNative
             OrbitColumn(row, toggle, 2);
             panel.Children.Add(row);
             panel.Children.Add(new Border { Margin = new Thickness(22, 0, 22, 0), Background = BrushFrom(OrbitLine), Height = 1 });
-            var stats = new Grid { Margin = new Thickness(3, 16, 10, 19) };
+            var stats = new Grid { Margin = new Thickness(3, 12, 5, 0) };
             for (int i = 0; i < 3; ++i) stats.ColumnDefinitions.Add(new ColumnDefinition());
-            var memory = BridgeMetric(stats, 0, OrbitT("Private memory", "\u4e13\u7528\u5185\u5b58"), "BridgeMemory");
-            memory.ToolTip = OrbitT("Memory committed to Bridge processes, excluding the apps and Claude itself.",
-                "\u4ec5\u7edf\u8ba1 Bridge \u540e\u53f0\u7a0b\u5e8f\u7533\u8bf7\u7684\u4e13\u7528\u5185\u5b58\uff0c\u4e0d\u5305\u62ec\u4e09\u4e2a\u5e94\u7528\u548c Claude \u672c\u8eab\u3002");
-            var processes = BridgeMetric(stats, 1, OrbitT("Bridge processes", "\u540e\u53f0\u8fdb\u7a0b"), "BridgeProcesses");
-            var active = BridgeMetric(stats, 2, OrbitT("Active transfers", "\u6b63\u5728\u4f20\u9001"), "BridgeTransfers");
+            TextBlock commit, workers, idle;
+            var memory = BridgeMetric(stats, 0, OrbitT("Private RAM in use", "\u4e13\u7528\u7269\u7406\u5185\u5b58"), "BridgeMemory",
+                OrbitT("Private commit", "\u5df2\u63d0\u4ea4\u7684\u4e13\u7528\u5185\u5b58"), "BridgeCommit", out commit);
+            BridgeExplain(memory, OrbitT("RAM used exclusively by Bridge processes now. This excludes shared memory and the apps themselves.",
+                "Bridge \u8fdb\u7a0b\u76ee\u524d\u72ec\u5360\u7684\u7269\u7406\u5185\u5b58\uff0c\u4e0d\u5305\u62ec\u5171\u4eab\u5185\u5b58\u548c\u5404\u5e94\u7528\u672c\u8eab\u7684\u7528\u91cf\u3002"));
+            BridgeExplain(commit, OrbitT("Private memory Windows has committed to Bridge. Only part of it may be in RAM. Do not add the two figures.",
+                "Windows \u5df2\u4e3a Bridge \u5206\u914d\u7684\u4e13\u7528\u5185\u5b58\uff0c\u53ef\u80fd\u53ea\u6709\u4e00\u90e8\u5206\u5728\u7269\u7406\u5185\u5b58\u91cc\u3002\u8fd9\u4e24\u4e2a\u6570\u5b57\u4e0d\u80fd\u76f8\u52a0\u3002"));
+            var processes = BridgeMetric(stats, 1, OrbitT("Bridge processes", "Bridge \u8fdb\u7a0b"), "BridgeProcesses",
+                OrbitT("Tool workers", "\u5de5\u5177\u8fdb\u7a0b"), "BridgeWorkers", out workers);
+            BridgeExplain(workers, OrbitT("Bridge processes currently loaded to run tools. These are included in the process count above.",
+                "\u76ee\u524d\u5df2\u542f\u52a8\u7684\u5de5\u5177\u8fdb\u7a0b\uff0c\u5df2\u7b97\u5728\u4e0a\u65b9\u7684 Bridge \u8fdb\u7a0b\u603b\u6570\u91cc\u3002"));
+            var active = BridgeMetric(stats, 2, OrbitT("Active transfers", "\u6b63\u5728\u4f20\u9001"), "BridgeTransfers",
+                OrbitT("Idle connections", "\u5f85\u547d\u8fde\u63a5"), "BridgeIdlePorts", out idle);
+            BridgeExplain(idle, OrbitT("Tool connections waiting for work. They do not count as active transfers.",
+                "\u7b49\u5f85\u8c03\u7528\u7684\u5de5\u5177\u8fde\u63a5\uff0c\u4e0d\u8ba1\u5165\u6b63\u5728\u4f20\u9001\u7684\u6570\u91cf\u3002"));
             panel.Children.Add(stats);
+            var note = OrbitText("", 15, OrbitSlate, false);
+            note.Margin = new Thickness(23, 12, 21, 15);
+            OrbitIdentify(note, "BridgeIdlePolicy");
+            panel.Children.Add(note);
             OrbitHeading(body, OrbitT("App connections", "\u5e94\u7528\u8fde\u63a5"),
                 OrbitLink("BridgeRefresh", OrbitT("Check status", "\u67e5\u770b\u72b6\u6001"), "Check", RefreshBridgeStatus));
             var rows = OrbitGroup(body);
             var codex = BridgeClient(rows, "Code", "Codex", OrbitT("Send messages and receive replies", "\u53d1\u9001\u6d88\u606f\u548c\u63a5\u6536\u56de\u590d"));
-            var claude = BridgeClient(rows, "Desktop", "Claude", OrbitT("Desktop and protected Claude Code sessions", "\u684c\u9762\u7248\u548c\u53d7\u4fdd\u62a4\u7684 Claude Code \u4f1a\u8bdd"));
-            var gravity = BridgeClient(rows, "Connection", "Antigravity", OrbitT("Desktop messages and replies", "\u684c\u9762\u5e94\u7528\u7684\u6d88\u606f\u548c\u56de\u590d"));
+            var claude = BridgeClient(rows, "Desktop", "Claude", OrbitT("Claude Desktop and protected Claude Code", "Claude \u684c\u9762\u7248\u548c\u53d7\u4fdd\u62a4\u7684 Claude Code"));
+            var gravity = BridgeClient(rows, "Connection", "Antigravity", OrbitT("Outbound connection and native receiver", "\u53d1\u9001\u7aef\u548c\u539f\u751f\u63a5\u6536\u7a0b\u5e8f"));
             var footer = OrbitText(OrbitT("A single app may use several connections. Only Claude is blocked from your excluded folders and their subfolders.",
                 "\u4e00\u4e2a\u5e94\u7528\u53ef\u6709\u591a\u4e2a\u8fde\u63a5\u3002\u4f60\u9009\u5b9a\u7684\u6587\u4ef6\u5939\u548c\u5b50\u76ee\u5f55\u53ea\u9650\u5236 Claude \u8bbf\u95ee\u3002"),15,OrbitSlate,false);
             footer.Margin = new Thickness(5, 14, 4, 0);
@@ -187,26 +255,39 @@ namespace ClaudeGuardNative
             bridgeRender = delegate
             {
                 BridgeView view = bridgeSnapshot;
-                bool unknown = view.State == "attention" || view.State == "starting";
-                bool transition = view.State == "starting" || view.State == "stopping";
+                bool unknown = view.State == "attention" || view.State == "starting" || view.State == "recovering";
+                bool transition = !BridgeSwitchAvailable();
                 status.Text = BridgeStateLabel();
-                status.Foreground = BrushFrom(view.State == "on" ? OrbitTeal : view.State == "attention" ? OrbitAmber : OrbitInk);
+                status.Foreground = BrushFrom(view.Partial || view.State == "recovering" || view.State == "attention"
+                    ? OrbitAmber : view.State == "on" ? OrbitTeal : OrbitInk);
                 hint.Text = BridgeHint();
                 toggle.IsChecked = view.Enabled;
-                toggle.IsEnabled = !transition && !savingBridgeSettings && (BridgeInstall.Configured || view.Enabled);
+                toggle.IsEnabled = !transition;
                 showConfiguration();
-                toggle.Opacity = !toggle.IsEnabled ? .58 : 1.0;
+                toggle.Opacity = transition ? .58 : 1.0;
                 AutomationProperties.SetItemStatus(toggle, status.Text);
                 AutomationProperties.SetHelpText(toggle, hint.Text);
                 var missing = OrbitT("Unknown", "\u5f85\u786e\u8ba4");
-                memory.Text = unknown ? missing : (view.PrivateBytes / 1048576.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + " MiB";
-                processes.Text = unknown ? missing : view.Processes.ToString();
-                active.Text = unknown ? missing : view.Active.ToString();
-                codex.Text = unknown ? missing : BridgeCount(view.Codex);
-                claude.Text = unknown ? missing : BridgeCount(view.Claude);
-                gravity.Text = unknown ? missing : BridgeCount(view.Antigravity);
-                foreach (var item in new[] {codex, claude, gravity})
-                    item.Foreground = BrushFrom(unknown || item.Text == BridgeCount(0) ? OrbitSlate : OrbitTeal);
+                BridgeReading(memory, unknown || view.ResidentBytes < 0 ? missing : BridgeSize(view.ResidentBytes));
+                BridgeReading(commit, unknown || view.PrivateBytes < 0 ? missing : BridgeSize(view.PrivateBytes));
+                BridgeReading(processes, unknown ? missing : view.Processes.ToString());
+                BridgeReading(workers, unknown || view.Workers < 0 ? missing : view.Workers.ToString());
+                BridgeReading(active, unknown ? missing : view.Active.ToString());
+                BridgeReading(idle, unknown || view.IdlePorts < 0 ? missing : view.IdlePorts.ToString());
+                note.Text = String.Format(OrbitT("Bridge listens while on. Tool workers start as needed and exit after {0} idle seconds.",
+                    "\u5de5\u5177\u8fdb\u7a0b\u6309\u9700\u542f\u52a8\uff0c\u95f2\u7f6e {0} \u79d2\u540e\u9000\u51fa\u3002\u53ea\u8981 Bridge \u5f00\u542f\uff0c\u63a5\u6536\u7a0b\u5e8f\u5c31\u4f1a\u4fdd\u6301\u5f85\u547d\u3002"), view.IdleSeconds);
+                BridgeConnection(codex, "Codex", view.Codex, unknown);
+                BridgeConnection(claude, "Claude", view.Claude, unknown);
+                gravity.Text = view.State == "recovering" ? OrbitT("Retrying", "\u91cd\u8fde\u4e2d") :
+                    unknown ? OrbitT("Unknown", "\u5f85\u786e\u8ba4") :
+                    view.State == "stopping" ? OrbitT("Stopping", "\u6b63\u5728\u505c\u6b62") :
+                    view.AntigravityReady ? OrbitT("Both connected", "\u4e24\u7aef\u5df2\u8fde\u63a5") :
+                    view.AntigravityGates > 0 ? OrbitT("Gate only", "\u53ea\u8fde\u4e0a\u53d1\u9001\u7aef") :
+                    view.AntigravityReceivers > 0 ? OrbitT("Receiver only", "\u53ea\u8fde\u4e0a\u63a5\u6536\u7aef") :
+                    OrbitT("Unavailable", "\u672a\u8fde\u63a5");
+                gravity.Foreground = BrushFrom(view.Partial ? OrbitAmber :
+                    view.State == "on" && view.AntigravityReady ? OrbitTeal : OrbitSlate);
+                AutomationProperties.SetName(gravity, "Antigravity " + gravity.Text);
             };
             PaintBridge();
         }

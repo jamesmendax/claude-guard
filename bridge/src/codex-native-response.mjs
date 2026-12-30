@@ -3,9 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { scanRollout, isCompressedRollout, rolloutBasePath, asRolloutChange, memoizeCompressedScan } from "./rollout-reader.mjs";
+import { readDuringActivity, scanRollout, scanSenderRollout, isCompressedRollout, rolloutBasePath, asRolloutChange, memoizeCompressedScan } from "./rollout-reader.mjs";
 import { fileIdentity, sameFileIdentity } from "./file-identity.mjs";
-import { findRolloutSegments, confirmsDesktopTask, isLegacyCliSession, assertRolloutSetStable, retryRolloutRead } from "./rollout-segments.mjs";
+import { confirmsDesktopTask, isLegacyCliSession, readStableSenderSegments } from "./rollout-segments.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_ROLLOUT_BYTES = 16 * 1024 * 1024;
@@ -48,10 +48,10 @@ function configuredSessions(env) {
   return canonicalSessions;
 }
 
-function findRollouts(threadId, env) {
-  const sessions = configuredSessions(env);
-  return findRolloutSegments(sessions, threadId).map((file) => ({ file, sessions }));
-}
+// Index hints never contain messages or approval state. They are bound
+// to one exact query, checked against every byte, and evicted on failure.
+const nativeIndexes = new Map();
+const NATIVE_BUDGET = 25_000;
 
 function pathIdentity(candidate, kind) {
   const status = fs.lstatSync(candidate, { bigint: true });
@@ -96,12 +96,26 @@ function readStable(found, maxBytes, { threadId, turnId, afterOffset = 0, prefix
   return readStableOnce(found, maxBytes, { threadId, turnId, afterOffset, prefixSize, dispatchOutputs, dispatchAfterOffset });
 }
 
-function readStableRolloutSet(threadId, env, readSegments) {
-  return retryRolloutRead(() => {
-    const snapshots = readSegments(findRollouts(threadId, env));
-    assertRolloutSetStable(snapshots[0].sessions, threadId, snapshots);
-    return snapshots;
+function readStableRolloutSet(threadId, env, readSegments, scope = {}) {
+  const sessions = configuredSessions(env), hints = scope.hints ??= new Map();
+  const until = scope.deadline ??= performance.now() + NATIVE_BUDGET;
+  const checkTime = () => {
+    if (performance.now() >= until) throw new Error("The native history read budget elapsed");
+  };
+  const result = readStableSenderSegments(sessions, threadId, scope, (files, initial) => {
+    checkTime();
+    const snapshots = readSegments(files.map(file => ({ file, sessions,
+      initial: initial.get(file), checkTime, hints, activity: scope.activity })));
+    checkTime();
+    return { snapshots, result: snapshots };
   });
+  checkTime();
+  for (const [key, index] of hints) {
+    if (index.rows.length > 512) continue;
+    nativeIndexes.set(key, index);
+    if (nativeIndexes.size > 8) nativeIndexes.delete(nativeIndexes.keys().next().value);
+  }
+  return result;
 }
 
 function readStableOnce(found, maxBytes, options) {
@@ -109,7 +123,22 @@ function readStableOnce(found, maxBytes, options) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_ROLLOUT_BYTES) throw new Error("The Codex rollout read limit is invalid");
   const beforeBoundary = capturePathBoundary(file, sessions);
   const key = crypto.createHash("sha256").update(JSON.stringify({ maxBytes, ...options })).digest("hex");
-  const scanned = memoizeCompressedScan(file, `native:${key}`, () => scanSegment(file, maxBytes, options), { keep: (value) => value.retainedBytes <= MAX_CACHED_RECORD_BYTES });
+  let scanned;
+  if (isCompressedRollout(file)) {
+    scanned = memoizeCompressedScan(file, "native:" + key, () => {
+      const receiver = nativeCollector(maxBytes, options);
+      return receiver.finish(scanRollout(file, receiver));
+    }, { keep: (value) => value.retainedBytes <= MAX_CACHED_RECORD_BYTES });
+  } else {
+    const scope = file + "\0" + key;
+    const previous = found.hints.get(scope) ?? nativeIndexes.get(scope);
+    nativeIndexes.delete(scope);
+    const { state, index } = scanSenderRollout(file, { initial: found.initial, previous,
+      checkTime: found.checkTime, maxRecordBytes: maxBytes, prefixSize: options.prefixSize, activity: found.activity,
+      makeNative: () => nativeCollector(maxBytes, options) });
+    scanned = state.native;
+    found.hints.set(scope, index);
+  }
   const afterBoundary = capturePathBoundary(file, sessions);
   if (!samePathBoundary(beforeBoundary, afterBoundary) || !sameFileIdentity(scanned.identity, beforeBoundary.file)) {
     throw new Error("The Codex rollout changed while reading");
@@ -117,13 +146,17 @@ function readStableOnce(found, maxBytes, options) {
   return { ...scanned, file, sessions };
 }
 
-function scanSegment(file, maxBytes, { threadId, turnId, afterOffset, prefixSize, dispatchOutputs, dispatchAfterOffset }) {
+function nativeCollector(maxBytes, { threadId, turnId, afterOffset, prefixSize, dispatchOutputs, dispatchAfterOffset }) {
   const records = [];
   const dispatches = [];
   const otherTurnStarts = [];
   const digest = crypto.createHash("sha256");
   let session, latestContext, retainedBytes = 0, turnBeforeWatermark = false;
-  const snapshot = scanRollout(file, {
+  return {
+    changesTurn(record) {
+      return record.type === "event_msg" && (STARTED.has(record.payload.type) ||
+        COMPLETED.has(record.payload.type) || FAILED.has(record.payload.type));
+    },
     maxRecordBytes: maxBytes,
     onChunk(chunk, offset) {
       // Verify every byte of the pre-send prefix without keeping it in memory.
@@ -131,6 +164,7 @@ function scanSegment(file, maxBytes, { threadId, turnId, afterOffset, prefixSize
       if (length) digest.update(chunk.subarray(0, length));
     },
     onRecord(record, start, bytes) {
+      let selected = false;
       if (record.type === "session_meta") {
         if (session) throw new Error("The Codex rollout has ambiguous session identity");
         session = record.payload;
@@ -142,23 +176,30 @@ function scanSegment(file, maxBytes, { threadId, turnId, afterOffset, prefixSize
         const metadata = record.payload.internal_chat_message_metadata_passthrough;
         const selectedTurnId = record.payload.turn_id ?? metadata?.turn_id ?? record.payload.root_turn_id ?? metadata?.root_turn_id;
         if (!UUID.test(selectedTurnId) || !recordBelongsToTurn(entry, threadId, selectedTurnId)) throw new Error("The native dispatch has no consistent turn identity");
+        selected = true;
         dispatches.push({ turnId: selectedTurnId, start });
         if (dispatches.length > 1) throw new Error("Multiple post-send native dispatches match the reply receipt");
       }
       if (turnId && start >= afterOffset && (record.type === "turn_context" || record.type === "event_msg" && STARTED.has(record.payload.type)) &&
           !recordBelongsToTurn(entry, threadId, turnId)) {
+        selected = true;
         otherTurnStarts.push(start);
         if (otherTurnStarts.length > 65536) throw new Error("The native turn boundary count exceeds its read limit");
       }
       if (turnId && recordBelongsToTurn(entry, threadId, turnId)) {
-        if (start < afterOffset) { turnBeforeWatermark = true; return; }
+        if (start < afterOffset) { turnBeforeWatermark = true; return true; }
         retainedBytes += bytes;
         if (retainedBytes > maxBytes) throw new Error(`The selected native turn exceeds the ${maxBytes}-byte retained-record limit`);
         records.push(entry);
+        selected = true;
       }
+      return selected;
     },
-  });
-  return { ...snapshot, records, dispatches, otherTurnStarts, retainedBytes, session, latestContext, turnBeforeWatermark, prefixSha256: digest.digest("hex") };
+    finish(snapshot) {
+      return { ...snapshot, records, dispatches, otherTurnStarts, retainedBytes, session, latestContext,
+        turnBeforeWatermark, prefixSha256: snapshot.prefixSha256 ?? digest.digest("hex") };
+    },
+  };
 }
 
 function canonicalDirectory(value, label) {
@@ -381,15 +422,28 @@ function inspectTurnRecords(records, threadId, turnId, cwd, { requireDispatch, o
   };
 }
 
-export function captureCodexRolloutWatermark({ threadId, expectedCwd, desktopEvidence }, { env = process.env, maxRolloutBytes = MAX_ROLLOUT_BYTES } = {}) {
+export function captureCodexRolloutWatermark(request, options) {
+  return captureMark(request, options, {});
+}
+
+export async function captureActiveCodexWatermark(request, options) {
+  const scope = {};
+  return readDuringActivity(scope, () => captureMark(request, options, scope));
+}
+
+function captureMark({ threadId, expectedCwd, desktopEvidence }, { env = process.env, maxRolloutBytes = MAX_ROLLOUT_BYTES } = {}, scope) {
   try {
     const cwd = canonicalDirectory(expectedCwd, "The selected native task workspace");
-    const snapshots = readStableRolloutSet(threadId, env, (found) => found.map((entry) => ({ ...entry, ...readStable(entry, maxRolloutBytes) })));
+    const snapshots = readStableRolloutSet(threadId, env, (found) => found.map((entry) => readStable(entry, maxRolloutBytes)), scope);
     for (const snapshot of snapshots) validateIdentity(snapshot, threadId, cwd, desktopEvidence);
     const matches = snapshots.length === 1 ? snapshots : snapshots.filter((snapshot) =>
       desktopEvidence?.latestTurnId && snapshot.latestContext?.turn_id === desktopEvidence.latestTurnId);
     if (matches.length !== 1) throw new Error("Multiple rollouts require an unambiguous current native Desktop turn");
     const selected = matches[0];
+    if (desktopEvidence?.latestTurnId && selected.latestContext &&
+        selected.latestContext.turn_id !== desktopEvidence.latestTurnId) {
+      throw new Error("The latest native turn does not match the desktop");
+    }
     validateSession(selected, threadId, cwd, desktopEvidence);
     const mark = ({ file, size, prefixSha256, identity }) => ({ file, size, prefixSha256, identity });
     return { status: "available", threadId, cwd, ...mark(selected), segments: snapshots.map(mark) };

@@ -20,7 +20,7 @@ internal static class BridgePipeInfo
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
     private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
     private const string ExpectedBinding = "CLAUDE_GUARD_BRIDGE_BINDING_SHA256";
-    private const string GuardVersion = "2.1.33";
+    private const string GuardVersion = "2.1.36";
 
     [StructLayout(LayoutKind.Sequential)]
     private struct BasicInfo

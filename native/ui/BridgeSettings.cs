@@ -79,7 +79,7 @@ namespace ClaudeGuardNative
                 Foreground=BrushFrom(OrbitInk),Background=BrushFrom("#F5F9FF"),BorderBrush=BrushFrom(OrbitLine),
                 Padding=new Thickness(12),MinHeight=86,MaxHeight=190};
             OrbitIdentify(config,"BridgeRegistration");
-            string[] tips={OrbitT("Add these sections to your existing Codex config.toml.","\u5c06\u8fd9\u4e9b\u6bb5\u843d\u52a0\u5165\u539f\u6709\u7684 Codex config.toml\u3002"),
+            string[] tips={OrbitT("In config.toml, use this one entry in place of the previous Claude Guard Bridge sections. Keep unrelated servers.","\u8bf7\u5728 config.toml \u91cc\u7528\u8fd9\u9879\u8bbe\u7f6e\u53d6\u4ee3\u539f\u6709\u7684 Claude Guard Bridge \u8bbe\u7f6e\uff0c\u5e76\u4fdd\u7559\u5176\u4ed6\u670d\u52a1\u3002"),
                 OrbitT("Merge these entries into the Claude MCP servers you use.","\u5c06\u8fd9\u4e9b\u6761\u76ee\u5408\u5e76\u5230\u4f60\u4f7f\u7528\u7684 Claude MCP \u914d\u7f6e\u3002"),
                 OrbitT("Merge this server into Antigravity mcp_config.json.","\u5c06\u8fd9\u4e2a\u670d\u52a1\u5408\u5e76\u5230 Antigravity \u7684 mcp_config.json\u3002"),
                 OrbitT("Use this sidecar.json for the codex-bridge receiver in Antigravity.","\u5728 Antigravity \u7684 codex-bridge \u63a5\u6536\u7aef\u4f7f\u7528\u8fd9\u4efd sidecar.json\u3002")};
@@ -128,15 +128,17 @@ namespace ClaudeGuardNative
                     Blocked=denied.Text.Split(new[]{'\n','\r'},StringSplitOptions.RemoveEmptyEntries)
                         .Select(x=>x.Trim()).Where(x=>x.Length>0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()};
                 savingBridgeSettings=true;refresh();PaintBridge();PaintBridgeTray();
+                bool saved=false;
                 try{
                     await Task.Run(delegate{BridgeInstall.Configure(choices);});
                     configured=true;render();details.Visibility=Visibility.Collapsed;
-                    RefreshBridgeStatus();
+                    saved=true;
                 }catch(Exception){
                     note.Foreground=BrushFrom(OrbitAmber);
                     note.Text=OrbitT("Check the paths, x64 versions, folder access and matching Guard files. Close Bridge before saving.",
                         "\u8bf7\u68c0\u67e5\u8def\u5f84\u300164 \u4f4d\u7248\u672c\u3001\u6587\u4ef6\u5939\u6743\u9650\u548c\u914d\u5957\u7684 Guard \u6587\u4ef6\u3002\u4fdd\u5b58\u524d\u8bf7\u5173\u95ed Bridge\u3002");
                 }finally{savingBridgeSettings=false;refresh();PaintBridge();PaintBridgeTray();}
+                if(saved)RefreshBridgeStatus();
             };
             if(configured)render();refresh();return refresh;
         }

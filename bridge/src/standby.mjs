@@ -1,3 +1,4 @@
+import {channelStreams} from "./gate-channel.mjs";
 // A waiting connection handles only MCP discovery. A request that can
 // perform work always runs in the original SDK and its original host process.
 // No second process, per-chat watcher, saved client handshake or app socket.
@@ -16,7 +17,7 @@ const empty=x=>x===undefined||object(x)&&Object.keys(x).every(k=>k==="_meta"&&ob
 const limit=131072;
 let streams;
 export function deferredStdio() {
-  if(!streams)return [];
+  if(!streams)return channelStreams();
   const current=streams;
   streams=null;
   return current;
@@ -24,7 +25,7 @@ export function deferredStdio() {
 export function loadCatalog() {
   const file=new URL("./standby-tools.json",import.meta.url);
   const bytes=fs.readFileSync(file);
-  if(bytes.length>524288 || createHash("sha256").update(bytes).digest("hex")!=="cead6070aa2a840d97f7b976ba9eb3f7997d484c65d39fb9f0d09cb76c8c0da3")throw fail();
+  if(bytes.length>524288 || createHash("sha256").update(bytes).digest("hex")!=="e2046bdaf65ef3cd6e98fdd0a558880b0ef222b3146ad1e565875b2f5886d823")throw fail();
   return JSON.parse(bytes);
 }
 export function serviceKey(role,owner) {

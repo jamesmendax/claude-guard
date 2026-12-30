@@ -240,12 +240,12 @@ if ($reusable.Count -ne 4 -or $reusable.Name -contains 'Test-Rule-0' -or $reusab
 'PASS: Reuse skips candidates with missing or negated filters.'
 
 $script:OldCodePrograms = @(
-    'C:\Fixture\Claude-Data\AnthropicPBC.Claude_fnn82j28hfe8t\claude-code\2.1.334\aabbccddeeff\claude.exe'
-    'D:\Fixture\claude-code\2.1.334\aabbccddeeff\claude.exe'
+    'C:\Fixture\Claude-Data\AnthropicPBC.Claude_fnn82j28hfe8t\claude-code\2.1.364\aabbccddeeff\claude.exe'
+    'D:\Fixture\claude-code\2.1.364\aabbccddeeff\claude.exe'
 )
 $script:CurrentCodePrograms = @(
-    'C:\Fixture\Claude-Data\AnthropicPBC.Claude_fnn82j28hfe8t\claude-code\2.1.335\b4d854cb6e07\claude.exe'
-    'D:\Fixture\claude-code\2.1.335\b4d854cb6e07\claude.exe'
+    'C:\Fixture\Claude-Data\AnthropicPBC.Claude_fnn82j28hfe8t\claude-code\2.1.365\b4d854cb6e07\claude.exe'
+    'D:\Fixture\claude-code\2.1.365\b4d854cb6e07\claude.exe'
 )
 
 Reset-DesktopCodeFirewallFixture

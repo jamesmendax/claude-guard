@@ -526,7 +526,7 @@ internal sealed class ExitRecovery
         try {
             if(args.Length!=2 || !new HashSet<string>{"full","quick","previous","field"}.Contains(args[1])) return 2;
             var image=Assembly.Load(File.ReadAllBytes(args[0]));
-            if(image.GetName().Version.ToString()!=(args[1]=="previous"?"2.1.32.0":"2.1.33.0")) return 3;
+            if(image.GetName().Version.ToString()!=(args[1]=="previous"?"2.1.32.0":"2.1.36.0")) return 3;
             var cases=new[]{"first","second","blackout","hung","earlyHang","late","independent","finalGood",
                 "finalChange","foreign","mainChange","certificate","binding","invalidFinal","mixedVerdict",
                 "unmonitored","noNotifications","changedBefore","firstRound","rulesOld","localOld","lateFinal",

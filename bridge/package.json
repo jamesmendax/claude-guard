@@ -1,6 +1,6 @@
 {
   "name": "claude-guard-mcp-bridge",
-  "version": "2.7.5+local.10",
+  "version": "2.7.5+local.13",
   "description": "Guard-managed local Codex, Claude and Antigravity adapters for Windows x64",
   "private": true,
   "type": "module",

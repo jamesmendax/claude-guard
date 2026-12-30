@@ -110,18 +110,34 @@ function scanContent(descriptor, size, parser, start = 0) {
 const SENDER_ID_FIELDS = ["dev", "ino", "birthtimeNs", "mode", "uid", "gid", "nlink"];
 const senderFileId = (stat) => SENDER_ID_FIELDS.map((key) => String(stat[key])).join(":");
 const SENDER_VERSION_FIELDS = [...new Set([...VERSION_FIELDS, ...SENDER_ID_FIELDS])];
-const SENDER_READ_PASSES = 4;
+// Five short appends may race an active tool. The sixth pass must be stable.
+// No attempt may extend the overall read budget or move the original boundary.
+const SENDER_READ_PASSES = 6;
 
-function indexSenderPass(descriptor, size, previous, { maxRecordBytes, classify, checkTime }, protectedEnd) {
+function indexSenderPass(descriptor, size, previous, { maxRecordBytes, classify, checkTime, makeNative, prefixSize, probe }, protectedEnd) {
   const hash = createHash("sha256");
   const rows = new Map(), state = Object.create(null);
+  const native = makeNative?.();
+  // Hash every old byte on every accepted pass. Split once at the last sent
+  // boundary so a checked reply never needs a second digest of the file.
+  let prefixSha256;
+  function feed(bytes, offset) {
+    probe(bytes, offset);
+    if (prefixSize !== undefined && prefixSha256 === undefined && offset + bytes.length >= prefixSize) {
+      const cut = prefixSize - offset;
+      if (!Number.isSafeInteger(cut) || cut < 0) throw new Error("Invalid native reply boundary");
+      hash.update(bytes.subarray(0, cut));
+      prefixSha256 = hash.copy().digest("hex");
+      hash.update(bytes.subarray(cut));
+    } else hash.update(bytes);
+  }
   const scratch = previous && Buffer.allocUnsafe(Math.min(CHUNK_BYTES, previous.size));
   function hashGap(start, end) {
     for (let offset = start; offset < end;) {
       checkTime();
       const length = fs.readSync(descriptor, scratch, 0, Math.min(scratch.length, end - offset), offset);
       if (!length) throw new Error("The rollout changed while reading");
-      hash.update(scratch.subarray(0, length));
+      feed(scratch.subarray(0, length), offset);
       offset += length;
     }
   }
@@ -129,8 +145,21 @@ function indexSenderPass(descriptor, size, previous, { maxRecordBytes, classify,
     if (start === end) return;
     const parser = recordParser(end, {
       maxRecordBytes,
-      onChunk(chunk) { checkTime(); hash.update(chunk); },
+      onChunk(chunk, offset) { checkTime(); feed(chunk, offset); },
       onRecord(record, offset, length) {
+        if (native) {
+          // A fresh collector owns all selected records for this pass.
+          // Only offsets survive. Never cache text, credentials or a decision.
+          const selected = native.onRecord(record, offset, length);
+          const session = record.type === "session_meta";
+          const context = record.type === "turn_context";
+          if (offset >= protectedEnd && (context || session || native.changesTurn(record))) {
+            throw new Error("The native turn evidence changed during verification");
+          }
+          if (selected) rows.set(offset, { offset, length });
+          else if (session || context) rows.set(record.type, { offset, length });
+          return;
+        }
         const kind = classify(record);
         if (!kind) return;
         if (kind === "session" && state.session) throw new Error("The sender rollout repeats its session identity");
@@ -155,7 +184,31 @@ function indexSenderPass(descriptor, size, previous, { maxRecordBytes, classify,
   }
   parse(offset, size);
   checkTime();
-  return { state, index: { size, digest: hash.digest("hex"), rows: [...rows.values()].sort((a, b) => a.offset - b.offset) } };
+  const digest = hash.digest("hex");
+  if (native) state.native = native.finish({ size, storedSize: size, compressed: false, prefixSha256: prefixSha256 ?? digest });
+  return { state, index: { size, digest, rows: [...rows.values()].sort((a, b) => a.offset - b.offset) } };
+}
+
+// Yield the worker event loop on repeated growth. No tool call is
+// delivered by this helper. The private cursor is not a new baseline.
+export async function readDuringActivity(scope, read) {
+  const cursor = scope.activity = {};
+  try {
+    const outcome = read();
+    if (!cursor.file || outcome?.status !== "unavailable") return outcome;
+    const until = Math.min(scope.deadline - 250, performance.now() + 2200);
+    let quiet = performance.now();
+    while (performance.now() < until && performance.now() - quiet < 320) {
+      await new Promise(done => setTimeout(done, 85));
+      let next;
+      try { next = fs.lstatSync(cursor.file, { bigint: true }); } catch { return outcome; }
+      if (!next.isFile() || senderFileId(next) !== cursor.id || next.size < cursor.before.size) return outcome;
+      if (next.size > cursor.before.size) quiet = performance.now();
+      else if (!sameVersion(cursor.before, next)) return outcome;
+      cursor.before = next;
+    }
+    return performance.now() < scope.deadline ? read() : outcome;
+  } finally { delete scope.activity; }
 }
 
 export function scanSenderRollout(file, options) {
@@ -173,20 +226,73 @@ export function scanSenderRollout(file, options) {
     if (!before.isFile() || senderFileId(before) !== id || !sameVersion(named, before)) throw new Error("The rollout changed while opening");
     if (senderFileId(initial) !== id || (before.size <= initial.size && !sameVersion(initial, before))) throw new Error("The sender segment changed during discovery");
     const protectedEnd = Number(initial.size);
-    for (let pass = 0; pass < SENDER_READ_PASSES; pass++) {
+    const overtaken = Symbol("append");
+    let tail;
+    const activity = options.activity;
+    const resumed = activity?.file === file;
+    if (resumed) {
+      if (activity.id !== id || before.size < activity.before.size ||
+          (before.size === activity.before.size && !sameVersion(activity.before, before)))
+        throw new Error("History changed during the append pause");
+      previous = activity.previous;
+      tail = activity.tail;
+    }
+    for (let pass = resumed ? activity.pass : 0; pass < SENDER_READ_PASSES; pass++) {
+      if (activity && !activity.file && pass === 3 && previous && previous.size >= 16 * 1024 * 1024) {
+        Object.assign(activity, { file, id, previous, before, tail, pass });
+        throw new Error("The rollout is growing during verification");
+      }
       checkTime();
       const size = Number(before.size);
       if (!Number.isSafeInteger(size)) throw new Error("The rollout exceeds the safe size range");
       if (!size) throw new Error("The rollout is empty (0 bytes)");
       if (previous && size < previous.size) throw new Error("The sender rollout has been truncated");
-      const { state, index } = indexSenderPass(descriptor, size, previous, options, protectedEnd);
+      const anchored = previous && previous.size >= protectedEnd && size >= 16 * 1024 * 1024;
+      const fast = anchored && size - previous.size <= 1024 * 1024 && pass + 1 < SENDER_READ_PASSES;
+      if (fast) {
+        const bytes = Buffer.allocUnsafe(size - previous.size);
+        for (let pos = 0; pos < bytes.length;) {
+          checkTime();
+          const n = fs.readSync(descriptor, bytes, pos, bytes.length - pos, previous.size + pos);
+          if (!n) throw new Error("The observed tail was truncated");
+          pos += n;
+        }
+        if (tail && !bytes.subarray(0, tail.length).equals(tail)) throw new Error("The observed tail changed");
+        tail = bytes;
+      }
+      let at = 4 * 1024 * 1024;
+      const probe = (bytes, offset) => {
+        if (tail && offset >= previous.size && offset < previous.size + tail.length) {
+          const start = offset - previous.size;
+          const seen = tail.subarray(start, start + bytes.length);
+          if (!bytes.subarray(0, seen.length).equals(seen)) throw new Error("The observed tail changed");
+        }
+        if (fast && offset >= at && offset < previous.size) {
+          at = offset + 16 * 1024 * 1024;
+          const now = fs.fstatSync(descriptor, { bigint: true });
+          if (senderFileId(now) !== id || now.size < before.size) throw new Error("History identity or length changed");
+          if (now.size > before.size) throw overtaken;
+          if (!sameVersion(now, before)) throw new Error("History was rewritten");
+        }
+      };
+      let result;
+      try { result = indexSenderPass(descriptor, size, previous, { ...options, probe }, protectedEnd); }
+      catch (e) { if (e !== overtaken) throw e; }
       const after = fs.fstatSync(descriptor, { bigint: true });
       const current = fs.lstatSync(file, { bigint: true });
       if (!current.isFile() || current.isSymbolicLink() || !after.isFile() || senderFileId(after) !== id || senderFileId(current) !== id
           || !sameVersion(after, current)) throw new Error("The rollout changed while reading");
+      if (!result) {
+        if (after.size <= before.size) throw new Error("Unstable history growth");
+        before = after;
+        continue;
+      }
+      const { state, index } = result;
       previous = { ...index, id, maxRecordBytes };
+      tail = undefined;
       if (sameVersion(before, after)) {
         state.version = Object.fromEntries(SENDER_VERSION_FIELDS.map((key) => [key, String(after[key])]));
+        if (state.native) Object.assign(state.native, { version: state.version, identity: fileIdentity(after) });
         return { state, index: previous };
       }
       // A changed scan may seed another validation pass only on strict

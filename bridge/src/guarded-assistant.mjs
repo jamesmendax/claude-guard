@@ -1,5 +1,5 @@
 // This is an explicit text assistant. Existing Desktop deliveries never fall
-// back to this path. Replies live only in the originating MCP worker.
+// back to this path. Completed replies stay with their originating MCP connection.
 import { createHash } from "node:crypto";
 import { portLease } from "./guard-service.mjs";
 import { checkLink } from "./agent-projects.mjs";
@@ -191,6 +191,33 @@ export function createAssistant({
     if (leased) await release(leased);
     if (!running) requests.clear();
   }
-  return {submit,start:(args,extra)=>submit(args,extra,true),read,close,checkTray,
+  // These receipts never touch disk or the Guard controller. They stay in the
+  // requesting app's private stream until it closes. No task or process handle
+  // can be restored. Every read still revalidates owner and account context.
+  function idleReason() {
+    return running || leased || checking || closing ? "The assistant has not finished closing" : null;
+  }
+  function snapshot() {
+    if(idleReason()) throw denied("ASSISTANT_QUEUE_BUSY");
+    return Array.from(requests.values(),row=>{
+      if(!row.done)throw denied("ASSISTANT_QUEUE_BUSY");
+      return {id:row.id,owner:row.owner,signature:row.signature,summary:summarize(row)};
+    });
+  }
+  function restore(saved) {
+    if(idleReason()||requests.size||!Array.isArray(saved)||saved.length>maxHistory)
+      throw denied("ASSISTANT_CONTEXT_CHANGED");
+    for(const {id,owner,signature,summary:t} of saved) {
+      if(!validId(id)||requests.has(id)||typeof owner!=="string"||!owner.length||
+        typeof signature!=="string"||!/^[a-f0-9]{64}$/.test(signature)||
+        !t||t.requestId!==id||typeof t.status!=="string"||typeof t.deliveryState!=="string")
+        throw denied("ASSISTANT_CONTEXT_CHANGED");
+      const row={id,owner,signature,status:t.status,deliveryState:t.deliveryState,done:true};
+      if(typeof t.text==="string") row.result={text:t.text,turn:t.turn,reused:t.reused,guardPid:t.guardPid};
+      else if(typeof t.code==="string") row.error={code:t.code,message:t.reason};
+      requests.set(id,row);
+    }
+  }
+  return {submit,start:(args,extra)=>submit(args,extra,true),read,close,checkTray,idleReason,snapshot,restore,
     busy:()=>running ? "A protected assistant request is pending" : null};
 }

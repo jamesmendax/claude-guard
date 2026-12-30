@@ -457,7 +457,7 @@ internal static class AssistantCollectors
                 Check(String.Equals(BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", ""), args[1],
                     StringComparison.OrdinalIgnoreCase), "The candidate image changed.");
             var image = Assembly.Load(bytes);
-            Check(image.GetName().Version.ToString() == "2.1.33.0" &&
+            Check(image.GetName().Version.ToString() == "2.1.36.0" &&
                 !(bool)image.GetType("ClaudeGuardNative.GuardRunLog", true).GetProperty("Recording", Static).GetValue(null, null),
                 "The fixture loaded the wrong image or logging is enabled.");
             protection = image.GetType("ClaudeGuardNative.SessionProtection", true);

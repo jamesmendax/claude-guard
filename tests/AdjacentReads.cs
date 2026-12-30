@@ -403,7 +403,7 @@ internal static class AdjacentReads
         {
             Check(args.Length == 1, "Expected one verified packaged image.");
             var image = Assembly.Load(File.ReadAllBytes(args[0]));
-            Check(image.GetName().Version.ToString() == "2.1.33.0", "Wrong packaged version.");
+            Check(image.GetName().Version.ToString() == "2.1.36.0", "Wrong packaged version.");
             var log = image.GetType("ClaudeGuardNative.GuardRunLog", true);
             Check(!(bool)log.GetProperty("Recording", Static).GetValue(null, null), "Unexpected session logging.");
             monitor = image.GetType("ClaudeGuardNative.SessionProtection", true);

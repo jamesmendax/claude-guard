@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { binding as bridgeSettings, bridgeRoot } from "./public-binding.mjs";
+import { gated as demandGate } from "./gate-channel.mjs";
 import { checkLink } from "./agent-projects.mjs";
 import { registerAssistant } from "./guarded-assistant-tools.mjs";
 import { portLease } from "./guard-service.mjs";
@@ -34,12 +35,15 @@ const taskSchema = { ...targetSchema, conversationId: z.string().uuid(), taskId:
 export function createAntigravityOutboundBridge({ resolveSender = resolveAntigravitySenderContext, assertAccounts = assertAccountIdentity, targets = createAntigravityOutboundTargets(), deliveries = new AntigravityDeliveries(path.join(antigravityBridgeDirectory(), "outbound-deliveries")), rootPolicy = createHardenedRootPolicy(), env = process.env, channel = process } = {}) {
   const reload = createReloadControl({
     entry: "antigravity-outbound-bridge.mjs", env, channel,
-    inspect: () => deliveries.active.size ? "Antigravity outbound deliveries are still active" : targets.reloadReason?.() ?? null,
+    inspect: () => deliveries.active.size ? "Antigravity outbound deliveries are still active"
+      : targets.reloadReason?.() ?? (demandGate() ? assistant.idleReason() : null),
     quiesce: () => targets.quiesce(),
-    exportState: () => ({ directory: deliveries.directory, targets: targets.exportReloadState() }),
+    exportState: () => ({ directory: deliveries.directory, targets: targets.exportReloadState(),
+      ...(demandGate() ? {assistant:assistant.snapshot()} : {}) }),
     restore: (state) => {
       if (typeof state.directory !== "string" || path.relative(receiptDirectory(state.directory), deliveries.directory)) throw new Error("Antigravity durable receipt directory changed during reload");
       targets.restoreReloadState(state.targets);
+      if(demandGate()) assistant.restore(state.assistant);
     },
     activate: () => targets.activate(),
   });
@@ -154,7 +158,12 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       linked: true, completed: false, retrySafe: false };
   }
   async function pairedSend(args, extra, identity) {
-    const link = codexRoute(identity, args.conversationId, args.cwd, args.projectId);
+    let projectId=args.projectId;
+    if (projectId===undefined && !linksFor("antigravity",identity.id).some(p=>p.codex.id===args.conversationId)) {
+      projectId=await targets.identifyCodexRecipient({sender:identity, beforeSend:recheck(identity,extra),
+        cwd:args.cwd, threadId:args.conversationId});
+    }
+    const link = codexRoute(identity, args.conversationId, args.cwd, projectId);
     demand(args.target === "codex" && !args.taskId && args.prompt.trim() && !args.prompt.includes("\0"),
       "A linked send requires an exact Codex Desktop task and a nonempty message");
     const owner = currentOwner(identity, link);
@@ -323,10 +332,12 @@ async function loadRegisteredDesktopProfile() {
   const configPath = path.join(original, "config", "mcp_config.json");
   const configuration = await readAntigravityConfigurationJson(configPath);
   const server = configuration.mcpServers?.["agent-bridge"];
-  const launcher = path.join(bridgeRoot, "BridgePort.mjs");
-  demand(server && server.disabled !== true && server.enabled !== false && matches(server.command, process.execPath)
-    && Array.isArray(server.args) && server.args.length === 2 && matches(server.args[0], launcher)
-    && server.args[1] === "antigravity-outbound-bridge.mjs",
+  const launcher = path.join(bridgeRoot, "src", "BridgeHost.py");
+  demand(demandGate() && server && server.disabled !== true && server.enabled !== false
+    && matches(server.command, bridgeSettings.python)
+    && Array.isArray(server.args) && server.args.length===7
+    && isDeepStrictEqual(server.args.slice(0,5),["-I","-B","-S","-X","utf8"])
+    && matches(server.args[5],launcher) && server.args[6]==="antigravity",
     "The native outbound MCP registration does not match this worker");
   const registered = server.env ?? {};
   demand(registered.CLAUDE_GUARD_BRIDGE_BINDING_SHA256 === process.env.CLAUDE_GUARD_BRIDGE_BINDING_SHA256 && matches(process.env.CODEX_HOME, home)

@@ -220,7 +220,7 @@ internal static class AdapterBinding
         {
             Require(args.Length == 2 && IntPtr.Size == 8);
             var image = Assembly.Load(File.ReadAllBytes(args[0]));
-            Require(image.GetName().Version.ToString() == "2.1.33.0");
+            Require(image.GetName().Version.ToString() == "2.1.36.0");
             const BindingFlags methods = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static;
             var reader = image.GetType("ClaudeGuardNative.LiveAdapterBinding", true);
             var probe = image.GetType("ClaudeGuardNative.ExitProbe", true);

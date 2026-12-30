@@ -5,3 +5,8 @@
 *.xaml text eol=crlf
 *.manifest text eol=crlf
 *.md text eol=lf
+*.png binary
+*.mjs text eol=lf
+*.json text eol=lf
+*.py text eol=lf
+*.cjs text eol=lf

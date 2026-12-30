@@ -1,3 +1,4 @@
+import { bindChannel, restoring, gated } from "./gate-channel.mjs";
 import { portLease, requireOpen } from "./guard-service.mjs";
 export function assertRoutingReload(previous, next) {
   if (typeof previous !== "boolean" || typeof next !== "boolean" || previous && !next) {
@@ -29,7 +30,7 @@ export async function drainPendingAccepts(turns = 3) {
 export function createReloadControl({ entry, inspect = () => null, quiesce = () => {}, exportState = () => ({}), restore = () => {}, activate = () => {}, resume = activate, env = process.env, channel = process } = {}) {
   if (!["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"].includes(entry)) throw new Error("Invalid reload entry point");
   const enabled = env.CODEX_BRIDGE_WORKER === "1" && typeof channel.send === "function";
-  let phase = enabled && env.CODEX_BRIDGE_STAGED === "1" ? "staged" : "active";
+  let phase = restoring() || (enabled && env.CODEX_BRIDGE_STAGED === "1") ? "staged" : "active";
   let active = 0;
   let deferred = null;
   let listening = false;
@@ -91,6 +92,11 @@ export function createReloadControl({ entry, inspect = () => null, quiesce = () 
     },
     control,
     listen() {
+      if (gated() && entry === portLease()?.role) {
+        if (!listening) bindChannel({control,inspect:status});
+        listening=true;
+        return;
+      }
       if (!enabled || listening) return;
       listening = true;
       channel.on("message", (message) => {

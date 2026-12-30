@@ -243,7 +243,7 @@ internal static class AssociationChecks
         {
             Verify(args.Length == 1);
             var image = Assembly.Load(File.ReadAllBytes(args[0]));
-            Verify(image.GetName().Version.ToString() == "2.1.33.0");
+            Verify(image.GetName().Version.ToString() == "2.1.36.0");
             AdmissionCases(image);
             collect = image.GetType("ClaudeGuardNative.FirewallAssociations", true)
                 .GetMethod("Collect", BindingFlags.Static | BindingFlags.NonPublic);

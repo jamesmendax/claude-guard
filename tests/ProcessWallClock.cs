@@ -89,7 +89,7 @@ internal sealed class ProcessWallClock
     {
         try {
             var a=Assembly.Load(File.ReadAllBytes(args[0]));
-            if(a.GetName().Version.ToString()!="2.1.33.0")return 2;
+            if(a.GetName().Version.ToString()!="2.1.36.0")return 2;
             new ProcessWallClock(a,30230,false).Run();
             new ProcessWallClock(a,25197,true).Run();
             return 0;

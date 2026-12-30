@@ -4,7 +4,7 @@ import net from "node:net";
 import {binding} from "./public-binding.mjs";
 
 export const revision = "guard-identity-v1";
-export const version = "2.7.5+local.10";
+export const version = "2.7.5+local.13";
 export const endpoint = "\\\\.\\pipe\\LOCAL\\" + binding.channel;
 const relay = "native-relay-companion.mjs";
 export const installed = true;

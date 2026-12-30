@@ -105,7 +105,7 @@ class ProtocolTests(unittest.TestCase):
     def test_missing_cli_or_path_injection_does_not_start(self):
         from unittest.mock import patch
         for cli in ("", "R:/fixture/other.exe", "R:/one;two/claude.exe"):
-            raw = json.dumps({"schema": 1, "version": "2.1.33", "cli": cli}).encode("utf-8")
+            raw = json.dumps({"schema": 1, "version": "2.1.36", "cli": cli}).encode("utf-8")
             pin = session.hashlib.sha256(raw).hexdigest()
             with patch.object(session, "_read_direct", return_value=raw):
                 with patch.dict(session.os.environ, {"CLAUDE_GUARD_BRIDGE_BINDING_SHA256": pin}):

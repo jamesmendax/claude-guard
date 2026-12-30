@@ -1,6 +1,7 @@
 BridgePort.mjs
 LICENSE
 package.json
+src/BridgeHost.py
 src/agent-projects.mjs
 src/antigravity-bridge.mjs
 src/antigravity-cli.mjs
@@ -51,6 +52,8 @@ src/fleet-session-protocol.mjs
 src/fleet-session-routing.mjs
 src/fleet-session-tools.mjs
 src/fleet-sessions.mjs
+src/gate-channel.mjs
+src/gate-tools.json
 src/guard-service.mjs
 src/guard_identity.py
 src/guarded-assistant-tools.mjs

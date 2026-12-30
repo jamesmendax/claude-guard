@@ -34,7 +34,7 @@ try {
     try {
         foreach ($pair in $items.GetEnumerator()) {
             $entry = $archive.CreateEntry($pair.Key,[IO.Compression.CompressionLevel]::Optimal)
-            $entry.LastWriteTime = [DateTimeOffset]::new(2026,12,29,0,0,0,[TimeSpan]::Zero)
+            $entry.LastWriteTime = [DateTimeOffset]::new(2026,12,30,0,0,0,[TimeSpan]::Zero)
             $part = $entry.Open()
             try {
                 $inputFile = [IO.File]::OpenRead($pair.Value)

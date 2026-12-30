@@ -23,15 +23,25 @@ namespace ClaudeGuardNative
         [DllImport("kernel32.dll")]
         private static extern IntPtr LocalFree(IntPtr value);
 
-        internal static bool IsEntry(string script)
+        internal static bool IsEntry(string script, bool includeHosts = true)
         {
             if (String.IsNullOrEmpty(script)) return false;
-            script=script.Replace('/', '\\');
-            return String.Equals(script,BridgeInstall.Port,StringComparison.OrdinalIgnoreCase) ||
-                String.Equals(script,BridgeInstall.Controller,StringComparison.OrdinalIgnoreCase) ||
-                String.Equals(script,Path.Combine(BridgeInstall.Package,@"src\assistant_session.py"),StringComparison.OrdinalIgnoreCase);
+            script = script.Replace('/', '\\');
+            if (String.Equals(script, BridgeInstall.Host, StringComparison.OrdinalIgnoreCase)) return includeHosts;
+            // Recognize only our versioned profile, never another application's
+            // script with the same name. A parked current host cannot dispatch.
+            var folder = Path.GetDirectoryName(BridgeInstall.Root);
+            if (String.IsNullOrEmpty(folder) ||
+                !script.StartsWith(folder + "\\", StringComparison.OrdinalIgnoreCase)) return false;
+            var relative = script.Substring(folder.Length + 1);
+            return System.Text.RegularExpressions.Regex.IsMatch(relative,
+                @"\A[0-9]+\.[0-9]+\.[0-9]+\\Runtime\\(?:BridgePort\.mjs|src\\(?:desktop_resident|assistant_session|connection_gate|BridgeHost)\.py)\z",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant) ||
+                String.Equals(script, BridgeInstall.Port, StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(script, BridgeInstall.Controller, StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(script, Path.Combine(BridgeInstall.Package,@"src\assistant_session.py"),StringComparison.OrdinalIgnoreCase);
         }
-        internal static bool Matches(string command)
+        internal static bool Matches(string command, bool includeHosts = true)
         {
             int length;
             var args = CommandLineToArgvW(command, out length);
@@ -44,7 +54,7 @@ namespace ClaudeGuardNative
                     if (item == "-e" || item == "--eval" || item == "-c" || item == "-m" || item == "-") return false;
                     if (item == "-X") { at++; continue; }
                     if (item.StartsWith("-", StringComparison.Ordinal)) continue;
-                    return IsEntry(item);
+                    return IsEntry(item, includeHosts);
                 }
                 return false;
             }
@@ -53,7 +63,7 @@ namespace ClaudeGuardNative
 
         // Limited query rights. An unreadable or racing observation never
         // becomes a fabricated zero. Nothing from this buffer goes to a log.
-        private static bool Present(Process process, int session)
+        private static bool Present(Process process, int session, bool includeHosts)
         {
             if (process.SessionId != session) return false;
             IntPtr handle = OpenProcess(0x101000, false, process.Id);
@@ -78,13 +88,13 @@ namespace ClaudeGuardNative
                     long offset = start.ToInt64() - mem.ToInt64();
                     if (length < 2 || (length & 1) != 0 || offset < IntPtr.Size * 2 || offset > used - length)
                         throw new InvalidDataException();
-                    return Matches(Marshal.PtrToStringUni(start, length / 2));
+                    return Matches(Marshal.PtrToStringUni(start, length / 2), includeHosts);
                 }
                 finally { Marshal.FreeHGlobal(mem); }
             }
             finally { CloseHandle(handle); }
         }
-        private static bool Empty()
+        private static bool Empty(bool includeHosts)
         {
             int session;
             using (var own = Process.GetCurrentProcess()) session = own.SessionId;
@@ -94,21 +104,24 @@ namespace ClaudeGuardNative
                 try
                 {
                     foreach (var process in processes)
-                        if (Present(process, session)) return false;
+                        if (Present(process, session, includeHosts)) return false;
                 }
                 finally { foreach (var process in processes) process.Dispose(); }
             }
             return true;
         }
-        internal static string Check()
+        internal static string Check(bool includeHosts = true)
         {
-            for (int i = 0; i < 3; i++)
+            // A parked application can need one more preference check to
+            // observe Off. Allow a finite grace period, then return to idle.
+            int attempts = includeHosts ? 7 : 3;
+            for (int i = 0; i < attempts; i++)
             {
-                if (i > 0) Thread.Sleep(350);
+                if (i > 0) Thread.Sleep(includeHosts ? 250 * i : 350);
                 try
                 {
-                    if (Empty()) return "ok";
-                    if (i == 2) return "legacy";
+                    if (Empty(includeHosts)) return "ok";
+                    if (i == attempts - 1) return "legacy";
                 }
                 catch (Exception) { }
             }

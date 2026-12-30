@@ -29,10 +29,10 @@ resident = load("desktop_resident")
 
 
 def manifest(portable=False):
-    gui = "ClaudeGuardNative-2.1.33-x64.exe" if portable else "ClaudeGuardNative.exe"
-    console = "ClaudeGuardNativeConsole-2.1.33-x64.exe" if portable else "ClaudeGuardNativeConsole.exe"
+    gui = "ClaudeGuardNative-2.1.36-x64.exe" if portable else "ClaudeGuardNative.exe"
+    console = "ClaudeGuardNativeConsole-2.1.36-x64.exe" if portable else "ClaudeGuardNativeConsole.exe"
     return {
-        "schema": 1, "version": "2.1.33",
+        "schema": 1, "version": "2.1.36",
         "desktop": "X:\\Local Guard\\" + gui, "desktopSha256": "1" * 64,
         "console": "X:\\Local Guard\\" + console, "consoleSha256": "2" * 64,
         "python": "X:\\Python\\python.exe", "pythonSha256": "3" * 64,
@@ -88,11 +88,11 @@ class BindingChecks(TestCase):
             self.assertEqual(binding.desktop, Path(value["desktop"]))
             self.assertEqual(binding.console, Path(value["console"]))
             self.assertIsNone(binding.cli)
-            self.assertEqual(len(binding.helper_hashes), 8)
+            self.assertEqual(len(binding.helper_hashes), 9)
 
     def test_rejects_mismatched_paths_roles_hashes_and_fields(self):
         for changes in (
-            {"desktop": "X:\\Local Guard\\ClaudeGuardNative-2.1.33-x64.exe"},
+            {"desktop": "X:\\Local Guard\\ClaudeGuardNative-2.1.36-x64.exe"},
             {"console": "Y:\\Other\\ClaudeGuardNativeConsole.exe"},
             {"desktop": "\\\\server\\share\\ClaudeGuardNative.exe"},
             {"node": "X:\\Node\\..\\node.exe"},
@@ -160,8 +160,8 @@ class DispatcherChecks(TestCase):
                 resident.windows_argv(command)
 
     def test_unicode_portable_guard_pair_works_for_both_clients(self):
-        gui = "X:\\Local Guard\\\u65b0\u52a0\u5761\\ClaudeGuardNative-2.1.33-x64.exe"
-        console = "X:\\Local Guard\\\u65b0\u52a0\u5761\\ClaudeGuardNativeConsole-2.1.33-x64.exe"
+        gui = "X:\\Local Guard\\\u65b0\u52a0\u5761\\ClaudeGuardNative-2.1.36-x64.exe"
+        console = "X:\\Local Guard\\\u65b0\u52a0\u5761\\ClaudeGuardNativeConsole-2.1.36-x64.exe"
         cli = "X:\\Claude Code\\\u00c9quipe\\claude.exe"
         binding = parse(manifest(True) | {"desktop": gui, "console": console,
                                         "cli": cli, "cliSha256": "8" * 64})
@@ -228,7 +228,7 @@ class DispatcherChecks(TestCase):
         row = {"op": "join", "revision": resident.REVISION, "version": resident.VERSION,
                "role": "native-relay-companion.mjs", "owner": "codex", "pid": 100}
         self.assertEqual(resident.join_role(row, 100), resident.RELAY)
-        for wrong in ({"pid": 200}, {"owner": "claude"}, {"version": "2.1.33"}):
+        for wrong in ({"pid": 200}, {"owner": "claude"}, {"version": "2.1.36"}):
             with self.assertRaises(OSError):
                 resident.join_role(row | wrong, 100)
 
@@ -238,7 +238,7 @@ class DispatcherChecks(TestCase):
         hosts = Processes({5: (2, guard), 6: (5, own)})
         with ExitStack() as stack:
             self.assertEqual(resident.verify_parent(hosts, stack, lambda: binding, 6, 5), (guard, own, binding))
-        hosts.entries[5] = 2, process("X:\\Wrong\\ClaudeGuardNative-2.1.33-x64.exe", 100)
+        hosts.entries[5] = 2, process("X:\\Wrong\\ClaudeGuardNative-2.1.36-x64.exe", 100)
         with ExitStack() as stack, self.assertRaises(OSError):
             resident.verify_parent(hosts, stack, lambda: binding, 6, 5)
 
@@ -263,6 +263,135 @@ class DispatcherChecks(TestCase):
         check.assert_called_once_with()
         with self.assertRaises(OSError):
             resident.protected_cli(lambda: binding, check, 6, "109", hosts, 9)
+
+    def test_gate_flags_role_and_identity_are_exact(self):
+        binding = parse(manifest())
+        script = Path("X:\\Public Bridge\\\u00c9quipe\\src\\BridgeHost.py")
+        install = SimpleNamespace(binding=binding, helpers={"BridgeHost.py": SimpleNamespace(path=script)},
+                                  check_gate=mock.Mock())
+        for owner in resident.GATE_ROLES:
+            args = [str(binding.python), "-I", "-B", "-S", "-X", "utf8", str(script), owner]
+            gate = process(binding.python, 40)
+            wire = subprocess.list2cmdline(args)
+            self.assertEqual(resident.windows_argv(wire), args)
+            with mock.patch.object(resident, "command_args", return_value=args):
+                resident.verify_gate(gate, owner, install)
+                with self.assertRaises(OSError):
+                    resident.verify_gate(process(binding.node, 40), owner, install)
+            for changed in (args[1:], args[:-1] + ["claude"], args + ["--extra"],
+                            args[:6] + [str(script.with_name("other.py")), owner]):
+                with mock.patch.object(resident, "command_args", return_value=changed), self.assertRaises(OSError):
+                    resident.verify_gate(gate, owner, install)
+        self.assertEqual(install.check_gate.call_count, 3)
+
+    def test_original_token_and_per_install_receiver(self):
+        identity.check_user(-1)
+        binding = parse(manifest())
+        key = hashlib.sha256(str(binding.codex_home / "antigravity-bridge").lower().encode()).hexdigest()[:24]
+        self.assertEqual(resident.receiver_pipe(binding), r"\\.\pipe\LOCAL\codex-bridge-antigravity-" + key)
+        self.assertNotEqual(resident.receiver_pipe(binding),
+                            resident.receiver_pipe(parse(manifest() | {"codexHome": "Y:\\Another"})))
+
+    def test_gate_and_worker_must_have_matching_roles_and_parent(self):
+        binding = parse(manifest())
+        guard, own = process(binding.desktop, 100), process(binding.python, 110, 2)
+        gate, worker = process(binding.python, 120, 3), process(binding.node, 130, 4)
+        processes = Processes({10: (2, guard), 20: (10, own), 30: (3, gate), 40: (30, worker)})
+        dispatcher = resident.Resident(processes, guard, own, SimpleNamespace(), binding)
+        parent = resident.Port(("gate", "receiver"), gate, None)
+        dispatcher.ports[30] = parent
+        self.assertIs(dispatcher.validate_gate_parent(40, worker, resident.NATIVE), parent)
+        with self.assertRaises(OSError):
+            dispatcher.validate_gate_parent(40, worker, resident.RELAY)
+        with self.assertRaises(OSError):
+            dispatcher.admit(30, parent)
+        parent.done = True
+        with self.assertRaises(OSError):
+            dispatcher.validate_gate_parent(40, worker, resident.NATIVE)
+
+    def test_lease_rejects_changed_binding_or_host_pin_before_process_checks(self):
+        binding = parse(manifest())
+        guard, own = process(binding.desktop, 100), process(binding.python, 110, 2)
+        dispatcher = resident.Resident(Processes({}), guard, own,
+            SimpleNamespace(expected="b" * 64, root=Path("X:\\Bridge\\Runtime"), binding=binding), binding)
+        row = dict(op="gate", revision=resident.REVISION, version=resident.VERSION, pid=400,
+                   host="6" * 64, binding="b" * 64, owner="codex")
+        for changed in ({"host": "0" * 64}, {"binding": "c" * 64}, {"owner": "claude"}, {"pid": True}):
+            with mock.patch.object(resident, "enabled", return_value=True), self.assertRaises(OSError):
+                dispatcher.join(None, row | changed, 400)
+        with mock.patch.object(resident, "enabled", return_value=False), self.assertRaises(OSError):
+            dispatcher.join(None, row, 400)
+
+    def test_two_real_private_enrollments_reuse_one_host_pid(self):
+        # The fixture itself owns both local pipe ends. No installed process
+        # or production path participates in either enrollment.
+        host = load("BridgeHost")
+        binding = parse(manifest() | {"channel": "ClaudeGuardBridge-" + uuid.uuid4().hex})
+        original = os.getpid()
+        app_id = original + 100000
+        sid = resident.session(original)
+        guard = process(binding.desktop, 50, 1, sid)
+        own = process(binding.python, 60, 2, sid)
+        app = process("X:\\Application\\Codex.exe", 70, 3, sid)
+        gate = process(binding.python, 80, 4, sid)
+        processes = Processes({1: (0, guard), 2: (1, own), app_id: (3, app), original: (app_id, gate)})
+        script = Path("X:\\Bridge\\Runtime\\src\\BridgeHost.py")
+        install = SimpleNamespace(binding=binding, expected="e" * 64, root=script.parent.parent,
+                                  helpers={"BridgeHost.py": SimpleNamespace(path=script)},
+                                  check_gate=mock.Mock(), check_user=mock.Mock(), check_guard=lambda: binding)
+        owner = resident.Resident(processes, guard, own, install, binding)
+        argv = [str(binding.python), "-I", "-B", "-S", "-X", "utf8", str(script), "codex"]
+        host.BINDING = binding
+        with mock.patch.multiple(resident, enabled=lambda root: True, command_args=lambda gate: argv,
+                                 process_id=lambda handle: app_id, process_state=lambda process: None,
+                                 measured_memory=lambda handle: (1024, 900)):
+            for _ in range(2):
+                server = resident.create(owner.pipe, 3 | 0x80000, 8, 1, 4096, 4096, 2000, None)
+                self.assertTrue(server and server != resident.BAD, c.get_last_error())
+                try:
+                    pipe, pid = host.private_pipe()
+                    with pipe:
+                        self.assertEqual(pid, original)
+                        pipe.valid = lambda: True
+                        self.assertTrue(resident.connect(server, None) or c.get_last_error() == 535)
+                        self.assertEqual(resident.peer_pid(server, sid), original)
+                        host.write(pipe, host.frame(dict(op="gate", revision=host.PROTOCOL, owner="codex",
+                            version=host.VERSION, host="6" * 64, binding=install.expected, pid=original)))
+                        request = resident.packet(server, 2)
+                        thread = host.background(owner.join, server, request, original)
+                        self.assertEqual(host.packet(pipe), dict(ready=True, pid=pid, lead=True,
+                                                                revision=host.PROTOCOL, version=host.VERSION))
+                        row, final = owner.report()
+                        self.assertFalse(final)
+                        self.assertEqual(row.split()[:5], ["BRIDGE4", "on", "1", "2", "0"])
+                        host.write(pipe, host.frame({"op": "detached"}))
+                        thread.join(3)
+                        self.assertFalse(thread.is_alive())
+                        owner.report()
+                        self.assertFalse(owner.ports or owner.receiver or owner.leader or owner.uncertain)
+                finally:
+                    resident.close(server)
+        self.assertEqual(install.check_gate.call_count, 2)
+
+    def test_detach_cannot_release_an_active_worker_or_its_parent(self):
+        binding = parse(manifest())
+        guard, own = process(binding.desktop, 50), process(binding.python, 60, 2)
+        gate, worker = process(binding.python, 70, 3), process(binding.node, 80, 4)
+        processes = Processes({1: (0, guard), 2: (1, own), 3: (2, gate), 4: (3, worker)})
+        owner = resident.Resident(processes, guard, own, SimpleNamespace(), binding)
+        parent = resident.Port(("gate", "receiver"), gate, ExitStack())
+        child = resident.Port(resident.NATIVE, worker, ExitStack())
+        child.parent, child.done = parent, True
+        parent.done = parent.detached = True
+        owner.ports.update({3: parent, 4: child})
+        owner.stop()
+        with mock.patch.object(resident, "measured_memory", return_value=(1000, 800)):
+            with mock.patch.object(resident, "process_state", return_value=None):
+                self.assertFalse(owner.report()[1])
+                self.assertEqual(len(owner.ports), 2)
+            with mock.patch.object(resident, "process_state", side_effect=lambda p: 0 if p == worker else None):
+                self.assertTrue(owner.report()[1])
+                self.assertFalse(owner.ports)
 
     def test_windows_input_signature_and_invalid_packets(self):
         marker = b"\xef\xbb\xbf"
@@ -295,11 +424,11 @@ class DispatcherChecks(TestCase):
             owner = resident.Resident(hosts, guard, own, install, binding)
             controls.attach(owner)
             messages = io.StringIO()
-            with redirect_stdout(messages), mock.patch.object(resident, "private_bytes", return_value=4096), \
+            with redirect_stdout(messages), mock.patch.object(resident, "measured_memory", return_value=(4096, 2048)), \
                     mock.patch.object(resident, "make_pipe", side_effect=AssertionError("Unexpected pipe")):
                 self.assertEqual(owner.run(), code)
             reason = "ok" if code == 0 else "unconfirmed"
-            self.assertEqual(messages.getvalue(), f"BRIDGE2 {state} 0 0 0 0 0 0 0 {reason}\n")
+            self.assertEqual(messages.getvalue(), f"BRIDGE4 {state} 0 0 0 0 0 0 0 {reason} 0 0 0 60 0 0\n")
 
 
 if __name__ == "__main__":

@@ -136,7 +136,7 @@ export function parseGuardIdentity(value) {
       typeof value.desktop !== "string" || typeof value.console !== "string") {
     throw failure("CLAUDE_GUARD_IDENTITY_UNVERIFIED", "The active Guard identity could not be verified.");
   }
-  if (value.version !== "2.1.33" || value.version !== binding.version) {
+  if (value.version !== "2.1.36" || value.version !== binding.version) {
     throw failure("CLAUDE_GUARD_VERSION_UNSUPPORTED", "The managed worker requires the bound Guard version.");
   }
   if (!samePath(value.desktop, binding.desktop) || !samePath(value.console, binding.console) ||

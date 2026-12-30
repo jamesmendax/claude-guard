@@ -453,7 +453,7 @@ async function managedSnapshot(parentPid, env, timeout) {
       process.execPath.toLowerCase() !== binding.node.toLowerCase()) throw new Error();
   const python = verifiedLocal(binding.python, binding.pythonSha256);
   // Guard holds the verified extracted sources for the lifetime of this runtime.
-  const script = verifiedLocal(path.join(runtimeRoot, "native_discovery.py"), null, false);
+  const script = verifiedLocal(path.join(runtimeRoot, "native_discovery.py"), binding.helperHashes["native_discovery.py"], false);
   const temp = verifiedLocal(binding.state);
   const systemRoot = verifiedLocal(process.env.SystemRoot);
   const options = { cwd: temp, timeout, maxBuffer: 128 * 1024, encoding: "utf8", windowsHide: true, shell: false,
@@ -471,7 +471,7 @@ async function readParentCommandLine(parentPid, platform) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return null;
   const options = { timeout: 5000, maxBuffer: 128 * 1024, windowsHide: true };
   if (platform === "win32") {
-    const powershell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const powershell = path.win32.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const script = `$p=Get-CimInstance Win32_Process -Filter 'ProcessId=${parentPid}'; if ($p.Name -eq 'codex.exe') { $p.CommandLine | ConvertTo-Json -Compress }`;
     const { stdout } = await execFileAsync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], options);
     return stdout.trim() ? JSON.parse(stdout.trim()) : null;
@@ -502,9 +502,20 @@ function pipeCandidates(snapshot, { parentPid, localAppData = process.env.LOCALA
   const desktops = ancestors.slice(firstDesktop);
   const desktopPath = path.win32.normalize(desktops[0].executablePath);
   if (desktops.length > 2 || desktops.some((desktop) => path.win32.normalize(desktop.executablePath).toLowerCase() !== desktopPath.toLowerCase())) return null;
-  if (!/^[a-z]:\\Program Files\\WindowsApps\\OpenAI\.Codex_[0-9.]+_(?:x64|arm64)__2p2nqsd0c76g0\\app\\ChatGPT\.exe$/i.test(desktopPath)) return null;
+  const systemVolume = /^[a-z]:\\Program Files\\WindowsApps\\OpenAI\.Codex_[0-9.]+_(?:x64|arm64)__2p2nqsd0c76g0\\app\\ChatGPT\.exe$/i;
+  const storeVolume = /^[a-z]:\\WindowsApps\\OpenAI\.Codex_[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+_(?:x64|arm64)__2p2nqsd0c76g0\\app\\ChatGPT\.exe$/i;
+  // Only the checked helper can attest the Windows package, registered
+  // installation folder and actual running executable on another volume.
+  if (!systemVolume.test(desktopPath) &&
+      !(verified && storeVolume.test(desktopPath) && desktops.every(row =>
+        row.verifiedStore === true && storeVolume.test(row.executablePath)))) return null;
   const appServer = ancestors[firstDesktop - 1];
-  if (ancestors.slice(0, firstDesktop - 1).some((ancestor) => path.win32.basename(ancestor.executablePath).toLowerCase() !== "node.exe")) return null;
+  const intermediates=ancestors.slice(0, firstDesktop - 1);
+  if (intermediates.some((ancestor,index) => {
+    if (verified && intermediates.length===1 && index===0 && ancestor.verifiedGate===true &&
+       path.win32.normalize(ancestor.executablePath).toLowerCase()===path.win32.normalize(binding.python).toLowerCase()) return false;
+    return path.win32.basename(ancestor.executablePath).toLowerCase() !== "node.exe";
+  })) return null;
   const serverPath = path.win32.normalize(appServer.executablePath);
   const bundledServer = path.win32.join(path.win32.dirname(desktopPath), "resources", "codex.exe");
   const downloadedRoot = localAppData ? path.win32.join(localAppData, "OpenAI", "Codex", "bin") : null;
@@ -533,7 +544,7 @@ function pipeCandidates(snapshot, { parentPid, localAppData = process.env.LOCALA
 
 async function readWindowsNativePipeSnapshot(parentPid) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return null;
-  const powershell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const powershell = path.win32.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = String.raw`
 $ErrorActionPreference = 'Stop'
 $ancestors = @()
@@ -605,7 +616,7 @@ export async function resolveNativeToolsPipePath({
   windowsDiscoveryTimeoutMs = 7000,
   purpose,
 } = {}) {
-  if (env.CODEX_APP_TOOLS_PIPE_PATH) return env.CODEX_APP_TOOLS_PIPE_PATH;
+  if (!managedWindows && env.CODEX_APP_TOOLS_PIPE_PATH) return env.CODEX_APP_TOOLS_PIPE_PATH;
   if (managedWindows && (purpose !== demandToken || platform !== "win32" || parentPid !== process.ppid)) return null;
   if (!managedWindows) try {
     const inherited = nativeToolsPipeFromCommandLine(await readParent(parentPid, platform), { platform });
@@ -637,7 +648,7 @@ export async function resolveNativeToolsPipePath({
 export class NativeToolsClient {
   constructor({ env = process.env, socketPath, timeoutMs = DEFAULT_TIMEOUT_MS, resolveSocketPath = () => resolveNativeToolsPipePath({ env: managedWindows ? env : { ...env, CODEX_APP_TOOLS_PIPE_PATH: undefined }, purpose: demandToken }), assertAccount = assertAccountIdentity } = {}) {
     this.env = env;
-    this.socketPath = socketPath ?? env.CODEX_APP_TOOLS_PIPE_PATH;
+    this.socketPath = socketPath ?? (managedWindows ? undefined : env.CODEX_APP_TOOLS_PIPE_PATH);
     this.explicitSocketPath = socketPath || null;
     this.hasDiscoveredSocket = false;
     this.timeoutMs = timeoutMs;
@@ -660,14 +671,14 @@ export class NativeToolsClient {
     if (this.socket && !this.socket.destroyed) return;
     const generation = this.connectionGeneration;
     this.connecting = (async () => {
-      const socketPath = this.socketPath || await this.resolveSocketPath() || this.env.CODEX_APP_TOOLS_PIPE_PATH;
+      const socketPath = this.socketPath || await this.resolveSocketPath() || (!managedWindows && this.env.CODEX_APP_TOOLS_PIPE_PATH);
       if (generation !== this.connectionGeneration || (owner && nativeOwner() !== owner)) {
         throw new NativeRelayError("Native tools client closed while discovering the Desktop pipe", "NATIVE_PIPE_UNAVAILABLE");
       }
       this.socketPath = socketPath;
       if (socketPath && !this.explicitSocketPath) this.hasDiscoveredSocket = true;
       if (!this.socketPath) {
-        throw new NativeRelayError("CODEX_APP_TOOLS_PIPE_PATH is missing from the environment and parent Desktop app-server configuration; launch the companion from Codex Desktop", "NATIVE_PIPE_UNAVAILABLE");
+        throw new NativeRelayError("No verified Codex Desktop tools connection was available. Check the application identity, server ownership and local response.", "NATIVE_PIPE_UNAVAILABLE");
       }
       return new Promise((resolve, reject) => {
       const socket = net.connect({ path: this.socketPath });

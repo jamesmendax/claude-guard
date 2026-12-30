@@ -34,7 +34,7 @@ export function checkDigest(file,expected) {
   demand(digest.digest("hex")===expected);
   return file;
 }
-demand(process.platform==="win32"&&process.arch==="x64"&&local.schema===1&&local.version==="2.1.33");
+demand(process.platform==="win32"&&process.arch==="x64"&&local.schema===1&&local.version==="2.1.36");
 demand(/^ClaudeGuardBridge-[0-9a-f]{32}$/.test(local.channel)&&hex(local.bundleSha256));
 for(const role of ["desktop","console","python","node","cli"]){
   if(role==="cli"&&local.cli===""&&local.cliSha256==="")continue;
@@ -44,7 +44,7 @@ for(const role of ["codexHome","state"])direct(local[role],true);
 demand(Array.isArray(local.excludedProjects)&&local.excludedProjects.length<=64);
 for(const selected of local.excludedProjects)direct(selected,true);
 for(const item of ["BridgePipeInfo.exe","BridgeReceiptAccess.exe","BridgeRuntimeInfo.exe","guard_identity.py",
-  "assistant_queue.py","assistant_session.py","desktop_resident.py","native_discovery.py"])demand(hex(local.helperHashes[item]));
+  "assistant_queue.py","assistant_session.py","desktop_resident.py","native_discovery.py","BridgeHost.py"])demand(hex(local.helperHashes[item]));
 const expected=process.env.CLAUDE_GUARD_BRIDGE_BINDING_SHA256;
 demand(expected===bindingHash||(!expected&&process.argv[2]==="antigravity-sidecar.mjs"&&process.argv.length===3));
 demand(!path.relative(local.node,process.execPath));

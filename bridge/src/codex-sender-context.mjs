@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { scanRollout, isCompressedRollout, memoizeCompressedScan, scanSenderRollout, decompressSenderFrame } from "./rollout-reader.mjs";
+import { readDuringActivity, scanRollout, isCompressedRollout, memoizeCompressedScan, scanSenderRollout, decompressSenderFrame } from "./rollout-reader.mjs";
 import { findRolloutSegments, confirmsDesktopTask, isLegacyCliSession, readStableSenderSegments, retryRolloutRead } from "./rollout-segments.mjs";
 
 const METADATA_KEY = "x-codex-turn-metadata";
@@ -85,7 +85,7 @@ const SENDER_SCAN_BUDGET_MS = 25_000;
 
 function readSenderMatches(sessions, identity, maxRecordBytes, scope) {
   const pending = scope.indexes ??= new Map();
-  const deadline = performance.now() + SENDER_SCAN_BUDGET_MS;
+  const deadline = scope.deadline ??= performance.now() + SENDER_SCAN_BUDGET_MS;
   function checkTime() {
     if (performance.now() >= deadline) throw new Error("The bounded sender rollout verification deadline elapsed");
   }
@@ -110,7 +110,7 @@ function readSenderMatches(sessions, identity, maxRecordBytes, scope) {
     }
     const { state, index } = scanSenderRollout(file, {
       maxRecordBytes, classify: classifyEvidence, checkTime,
-      previous, initial,
+      previous, initial, activity: scope.activity,
     });
     pending.set(key, index);
     return state;
@@ -294,11 +294,11 @@ function readSenderContext(meta, { env = process.env, maxRolloutBytes = MAX_ROLL
 // then re-read the rollout so a completed/replaced turn cannot reuse the proof.
 export async function resolveCodexSenderContext(meta, { inspectDesktopTask, ...options } = {}) {
   const scope = {};
-  const initial = readSenderContext(meta, options, scope);
+  const initial = await readDuringActivity(scope, () => readSenderContext(meta, options, scope));
   if (!initial.requiresDesktopEvidence || typeof inspectDesktopTask !== "function") return initial;
   try {
     const desktopEvidence = await inspectDesktopTask(initial.threadId);
-    return readSenderContext(meta, { ...options, desktopEvidence }, scope);
+    return await readDuringActivity(scope, () => readSenderContext(meta, { ...options, desktopEvidence }, scope));
   } catch (error) {
     return { ...initial, reason: `Native Desktop ownership could not be verified: ${error.message}` };
   }

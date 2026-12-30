@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { gated as demandGate } from "./gate-channel.mjs";
 import { leaseFor as getGuardLease } from "./guard-service.mjs";
 import { McpServer, StdioServerTransport, z } from "./host-libraries-mcp.mjs";
 
@@ -47,7 +48,7 @@ import { registerAssistant } from "./guarded-assistant-tools.mjs";
 exitForVersionRequest(import.meta.url);
 const guardLease=getGuardLease("claude-bridge.mjs");
 
-const VERSION = "2.7.5+local.10";
+const VERSION = "2.7.5+local.13";
 // No third-party startup reporting from this Guard distribution.
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
@@ -132,9 +133,12 @@ const replyForwarder = new ReplyForwarder({
 
 const reload = createReloadControl({
   entry: "claude-bridge.mjs",
-  inspect: () => assistant?.busy() ?? peer.reloadReason() ?? replyForwarder.reloadReason() ?? clientReloadReason(codex),
-  quiesce: async () => { await assistant?.close(); await peer.quiesce(); codex.close(); },
-  exportState: () => ({ desktopOnly, peer: peer.exportReloadState(), forwarding: replyForwarder.exportReloadState(), threadId: forwarding.threadId }),
+  inspect: () => assistant?.busy() ?? peer.reloadReason() ?? replyForwarder.reloadReason() ?? clientReloadReason(codex)
+    ?? (demandGate() && peer.pendingMessages.size ? "A reply is still expected" : null)
+    ?? (demandGate() ? assistant?.idleReason() : null),
+  quiesce: async () => { if(!demandGate()) await assistant?.close(); await peer.quiesce(); codex.close(); },
+  exportState: () => ({ desktopOnly, peer: peer.exportReloadState(), forwarding: replyForwarder.exportReloadState(),
+    threadId: forwarding.threadId, ...(demandGate() && assistant ? {assistant:assistant.snapshot()} : {}) }),
   restore: (state) => {
     assertRoutingReload(state.desktopOnly, desktopOnly);
     if (state.threadId !== null && (typeof state.threadId !== "string" || !state.threadId.trim())) {
@@ -142,6 +146,7 @@ const reload = createReloadControl({
     }
     peer.restoreReloadState(state.peer);
     replyForwarder.restoreReloadState(state.forwarding);
+    if (demandGate() && assistant) assistant.restore(state.assistant);
     forwarding.threadId = state.threadId;
   },
   activate: () => peer.start(),

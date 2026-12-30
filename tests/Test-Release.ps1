@@ -8,7 +8,7 @@ $build = [IO.Path]::GetFullPath($BuildDirectory)
 $framework = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
 $cim = Join-Path $env:windir 'Microsoft.NET\assembly\GAC_MSIL\Microsoft.Management.Infrastructure\v4.0_1.0.0.0__31bf3856ad364e35\Microsoft.Management.Infrastructure.dll'
-$images = @('ClaudeGuardNative-2.1.33-x64.exe','ClaudeGuardNativeConsole-2.1.33-x64.exe')
+$images = @('ClaudeGuardNative-2.1.36-x64.exe','ClaudeGuardNativeConsole-2.1.36-x64.exe')
 $manifest = [IO.File]::ReadAllLines((Join-Path $build 'SHA256SUMS.txt'))
 if ($manifest.Count -ne 2) { throw 'Expected a pair of checksums.' }
 $expected = @{}
@@ -16,7 +16,7 @@ function Assert-Pair {
     foreach ($image in $images) {
         $file = Join-Path $build $image
         $hash = Get-GuardBuildHash $file
-        if (("$hash  $image") -notin $manifest -or [Reflection.AssemblyName]::GetAssemblyName($file).Version.ToString() -ne '2.1.33.0') {
+        if (("$hash  $image") -notin $manifest -or [Reflection.AssemblyName]::GetAssemblyName($file).Version.ToString() -ne '2.1.36.0') {
             throw 'Use the two files from one matching build.'
         }
         $expected[$image] = $hash

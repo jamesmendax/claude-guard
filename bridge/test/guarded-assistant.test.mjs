@@ -13,7 +13,7 @@ const OTHER = randomUUID();
 const FINISHED = { schema: 1, ok: true, shutdown: "Confirmed", exitCode: 0 };
 const EARLY_CAP = { schema: 2, ok: false, shutdown: "NotAttempted", exitCode: 1, reason: "capacity" };
 const LATE_CAP = { ...EARLY_CAP, shutdown: "Confirmed", reason: "assistant-capacity" };
-const IDENTITY = { schema: 1, version: "2.1.33", desktop: `${ROOT}\\ClaudeGuardNative.exe`,
+const IDENTITY = { schema: 1, version: "2.1.36", desktop: `${ROOT}\\ClaudeGuardNative.exe`,
   console: `${ROOT}\\ClaudeGuardNativeConsole.exe`, desktopSha256: "abc1".repeat(16), consoleSha256: "abc2".repeat(16) };
 
 
@@ -353,7 +353,7 @@ test("only the exact installed managed Guard identity is accepted", () => {
 test("readiness verifies the protected route without asserting account sign-in", async () => {
   const { calls, adapter } = fixture();
   assert.deepEqual(await adapter.inspect(), { agent: "claude", available: true, authenticated: null, ready: true,
-    protected: true, guardVersion: "2.1.33", code: "CLAUDE_GUARD_AUTH_UNVERIFIED" });
+    protected: true, guardVersion: "2.1.36", code: "CLAUDE_GUARD_AUTH_UNVERIFIED" });
   assert.equal(calls.commands.length, 0);
 });
 

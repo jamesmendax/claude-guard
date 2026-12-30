@@ -182,7 +182,7 @@ internal static class StartupDisconnect
         try
         {
             Assembly a = Assembly.Load(File.ReadAllBytes(args[0]));
-            Require(a.GetName().Version.ToString() == "2.1.33.0", "Image version");
+            Require(a.GetName().Version.ToString() == "2.1.36.0", "Image version");
             result = a.GetType("ClaudeGuardNative.GuardResult", true);
             scheduler = a.GetType("ClaudeGuardNative.IdleLaunchStatusRecheck", true);
             exit = a.GetType("ClaudeGuardNative.ExitProbe", true);

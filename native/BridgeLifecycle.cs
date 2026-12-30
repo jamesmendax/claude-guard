@@ -10,17 +10,28 @@ namespace ClaudeGuardNative
     {
         internal readonly string State, Reason;
         internal readonly int Clients, Processes, Active, Codex, Claude, Antigravity;
-        internal readonly long PrivateBytes;
+        internal readonly int AntigravityGates, AntigravityReceivers;
+        internal bool AntigravityReady { get { return AntigravityGates > 0 && AntigravityReceivers == 1; } }
+        internal bool Partial { get { return State == "on" && Antigravity > 0 && !AntigravityReady; } }
+        internal readonly long PrivateBytes, ResidentBytes;
+        internal readonly int IdlePorts, Workers, IdleSeconds;
         internal readonly bool Enabled;
         internal readonly DateTime ReceivedAtUtc;
 
         internal BridgeView(string state, bool enabled, string reason = "ok",
             int clients = 0, int processes = 0, int active = 0, long privateBytes = 0,
-            int codex = 0, int claude = 0, int antigravity = 0)
+            int codex = 0, int claude = 0, int antigravity = 0,
+            long residentBytes = -1, int idlePorts = -1, int workers = -1, int idleSeconds = 60,
+            int antigravityGates = 0, int antigravityReceivers = 0)
         {
             State = state; Enabled = enabled; Reason = reason;
             Clients = clients; Processes = processes; Active = active; PrivateBytes = privateBytes;
             Codex = codex; Claude = claude; Antigravity = antigravity;
+            ResidentBytes = state == "off" ? 0 : residentBytes;
+            IdlePorts = state == "off" ? 0 : idlePorts;
+            Workers = state == "off" ? 0 : workers;
+            IdleSeconds = idleSeconds;
+            AntigravityGates = antigravityGates; AntigravityReceivers = antigravityReceivers;
             ReceivedAtUtc = DateTime.UtcNow;
         }
 
@@ -32,7 +43,8 @@ namespace ClaudeGuardNative
         internal BridgeView Stopping()
         {
             return new BridgeView("stopping", false, "ok", Clients, Processes, Active, PrivateBytes,
-                Codex, Claude, Antigravity);
+                Codex, Claude, Antigravity, ResidentBytes, IdlePorts, Workers, IdleSeconds,
+                AntigravityGates, AntigravityReceivers);
         }
 
         private static long Count(string value, long limit)
@@ -47,21 +59,30 @@ namespace ClaudeGuardNative
         {
             if (String.IsNullOrEmpty(line) || line.Length > 150) throw new FormatException();
             var fields = line.Split(' ');
-            if (fields.Length != 10 || fields[0] != "BRIDGE2") throw new FormatException();
+            if (fields.Length != 16 || fields[0] != "BRIDGE4") throw new FormatException();
             string state = fields[1], reason = fields[9];
             bool fault = state == "attention";
             if ((!fault && state != "off" && state != "on" && state != "stopping") ||
                 reason != (fault ? "unconfirmed" : "ok")) throw new FormatException();
-            int clients = (int)Count(fields[2], 96), processes = (int)Count(fields[3], 97);
+            int clients = (int)Count(fields[2], 96), processes = (int)Count(fields[3], 161);
             int active = (int)Count(fields[4], 254);
             long memory = Count(fields[5], Int64.MaxValue);
             int codex = (int)Count(fields[6], 96), claude = (int)Count(fields[7], 96);
             int other = (int)Count(fields[8], 96);
-            if (codex + claude + other != clients ||
-                (processes == 0 && (clients != 0 || active != 0 || memory != 0 || (!fault && state != "off"))) ||
-                (processes > 0 && (state == "off" || processes != clients + 1 || (memory == 0 && !fault))) ||
-                (active > 0 && clients == 0)) throw new FormatException();
-            return new BridgeView(state, state == "on", reason, clients, processes, active, memory, codex, claude, other);
+            long resident = fields[10] == "-" ? -1 : Count(fields[10], Int64.MaxValue);
+            int idle = (int)Count(fields[11], 96), workers = (int)Count(fields[12], 160);
+            int seconds = (int)Count(fields[13], 60);
+            int gates = (int)Count(fields[14], 96), receivers = (int)Count(fields[15], 1);
+            if (gates + receivers > other || receivers > workers) throw new FormatException();
+            int direct = clients + workers + 1;
+            if (codex + claude + other != clients || idle > codex + other || seconds != 60 ||
+                (processes == 0 && (clients != 0 || active != 0 || memory != 0 || workers != 0 ||
+                    resident > 0 || (!fault && state != "off"))) ||
+                (processes > 0 && (state == "off" || (processes != direct && processes != direct+1)
+                    || (memory == 0 && !fault))) ||
+                (active > 0 && clients == 0 && workers == 0)) throw new FormatException();
+            return new BridgeView(state, state == "on", reason, clients, processes, active, memory,
+                codex, claude, other, resident, idle, workers, seconds, gates, receivers);
         }
 
         internal bool SameDisplay(BridgeView prior)
@@ -69,6 +90,10 @@ namespace ClaudeGuardNative
             return prior != null && State == prior.State && Reason == prior.Reason && Enabled == prior.Enabled &&
                 Active == prior.Active && Processes == prior.Processes && Claude == prior.Claude &&
                 Codex == prior.Codex && Antigravity == prior.Antigravity &&
+                AntigravityGates == prior.AntigravityGates && AntigravityReceivers == prior.AntigravityReceivers &&
+                IdlePorts == prior.IdlePorts && Workers == prior.Workers && IdleSeconds == prior.IdleSeconds &&
+                (ResidentBytes < 0) == (prior.ResidentBytes < 0) &&
+                ResidentBytes / 65536 == prior.ResidentBytes / 65536 &&
                 PrivateBytes / 65536 == prior.PrivateBytes / 65536;
         }
     }

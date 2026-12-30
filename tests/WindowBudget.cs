@@ -320,7 +320,7 @@ internal static class WindowBudget
             stage = "load";
             Check(args.Length == 1, "expected packaged image");
             var assembly = Assembly.Load(File.ReadAllBytes(args[0]));
-            Check(assembly.GetName().Version.ToString() == "2.1.33.0", "wrong candidate release");
+            Check(assembly.GetName().Version.ToString() == "2.1.36.0", "wrong candidate release");
             budgetType = assembly.GetType("ClaudeGuardNative.AssociationBudget", true);
             metricsType = budgetType.GetNestedType("Metrics", BindingFlags.NonPublic);
             collect = assembly.GetType("ClaudeGuardNative.FirewallAssociations", true)

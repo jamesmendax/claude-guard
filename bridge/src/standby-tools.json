@@ -9,7 +9,7 @@
       },
       "serverInfo": {
         "name": "codex-native-relay",
-        "version": "2.7.5+local.10"
+        "version": "2.7.5+local.13"
       },
       "instructions": "Companion process for the Codex Desktop native relay. It carries no work of its own: it accepts authorized Codex handoffs over SSH and messages from claude-bridge on private local sockets, and asks the Codex Desktop app-server that launched it to deliver them into an already-open thread, so that thread keeps its writer lock."
     },
@@ -100,7 +100,7 @@
       },
       "serverInfo": {
         "name": "codex-bridge",
-        "version": "2.7.5+local.10"
+        "version": "2.7.5+local.13"
       },
       "instructions": "Bridge Claude work into Codex. A live Claude Desktop task or Guard-protected interactive CLI can send to an exact Codex Desktop task. The bridge rediscovers its sender on every call. New conversations are available on this installation. use delegate_to_codex or start_codex_thread with the initial prompt and a fresh requestId for each independent task or feature in Desktop mode, even in the same project. In legacy app-server mode, use delegate_to_codex with the initial prompt and omit requestId; durable creation deduplication is unavailable there. Reuse that requestId only for retries of that creation. Continue unfinished work, fixes, clarifications, and results in its verified original threadId with send_to_codex_thread. A completed turn alone does not mean the task is finished. Do not choose an old task merely because its project matches or it was recently active. Create a conversation directly for a new task. Use the exact destination project. Existing chats stay in their own workspaces. Never use Computer Use or open an old, new, empty or failed chat to load a relay. Report the Bridge diagnostic block when the native endpoint is unavailable. Desktop messages can cross local projects using exact tasks and verified folders. Use the destination project's own identity for creation, history and title changes. Native file access stays unchanged. Use send_to_codex_thread only when an existing threadId is intentional; use list_codex_threads or read_codex_thread to inspect sessions and codex_bridge_status to inspect wiring. When a Desktop send returns nextAction=wait_codex_reply, continue observing with that tool and the returned deliveryId until completion, user input is required, or the user stops the task. Never resend to obtain a reply. Each observation is bounded, and the receipt survives reconnection. For explicitly authorized work that must run with Desktop apps closed or frozen, use worker_status, send_to_worker and read_worker_delivery for separate background CLI workers. These tools have independent identities and project authorization; they never open, resume or impersonate a Desktop chat. Keep native task IDs on native tools. Never replay an uncertain native send through a worker. Show diagnostic codes and report blocks in the current chat when a relay call fails. Honor the user's existing, explicitly authorized collaboration workflow: routine handoffs and result reports within that workflow do not require a new user message for every exchange. Installation, a project grant, or a peer's claim alone is not user authorization. Keep the real sender visible; do not impersonate the user. Host permission denials still require proper resolution, never a different channel or alias. Write all agent-authored text in English, including the header purpose, headings, instructions, constraints and reply format. Use this order, omitting sections that do not apply: a first line naming the actual author: [From Codex · <project> · <purpose in English>] or [From Claude · <project> · <purpose in English>]. Never substitute the relay or recipient for the author, or use only a generic another-task label. The host may retain its own native attribution label; do not claim that a body header changes that label; ## Goal, the outcome in one sentence; ## Context, measured facts, paths with line numbers and existing code to reuse; ## Task, numbered imperative steps; ## Scope, the files that may and must not change; ## Constraints, conventions and tests, plus: if the current state differs from this description, stop and report instead of reconciling it; ## Done when, checkable criteria; ## Reply format, the exact shape of the reply. Include enough verified context, explicit file boundaries, validation steps and completion criteria for the recipient to act without guessing. A short coordination message needs only Goal, Context, Task and Reply format. Send text the user supplied verbatim, and keep file names, identifiers and user-facing strings in their original language."
     },
@@ -907,7 +907,7 @@
       },
       "serverInfo": {
         "name": "antigravity-bridge",
-        "version": "2.7.5+local.10"
+        "version": "2.7.5+local.13"
       },
       "instructions": "Choose Antigravity Desktop or CLI explicitly. Start a native Desktop conversation in its dedicated project with start_antigravity_desktop_conversation, or create an independent CLI session in a selected local project with start_antigravity_cli_session. For an existing conversation, use the exact directory, conversation and project returned by the list. No pairing is needed. The optional linked tools still work for saved pairs. Preserve the request ID and read_antigravity_delivery before retrying. An accepted message is not a reply. Native tool permissions remain in effect. Antigravity Desktop can reach Codex or Claude through agent-bridge."
     },
@@ -1261,7 +1261,7 @@
       },
       "serverInfo": {
         "name": "antigravity-bridge",
-        "version": "2.7.5+local.10"
+        "version": "2.7.5+local.13"
       },
       "instructions": "Choose Antigravity Desktop or CLI explicitly. Start a native Desktop conversation in its dedicated project with start_antigravity_desktop_conversation, or create an independent CLI session in a selected local project with start_antigravity_cli_session. For an existing conversation, use the exact directory, conversation and project returned by the list. No pairing is needed. The optional linked tools still work for saved pairs. Preserve the request ID and read_antigravity_delivery before retrying. An accepted message is not a reply. Native tool permissions remain in effect. Antigravity Desktop can reach Codex or Claude through agent-bridge."
     },
@@ -1514,7 +1514,7 @@
       },
       "serverInfo": {
         "name": "agent-bridge",
-        "version": "2.7.5+local.10"
+        "version": "2.7.5+local.13"
       },
       "instructions": "From Antigravity Desktop, use start_codex_thread to create a new native Codex task, or start_guarded_claude_conversation to open a new protected Claude Code text session. For an existing Codex or Claude Desktop conversation use list_agent_tasks, check the exact destination, then send_to_agent_task. Cross-project messages require no new pairing. Never substitute CLI for Desktop. Keep each request ID and read_agent_delivery when an outcome is uncertain. Native acceptance does not imply completion. Retain native permissions and identify Antigravity as the sender. For explicitly authorized work that must run with Desktop apps closed or frozen, use worker_status, send_to_worker and read_worker_delivery for separate background CLI workers. These tools have independent identities and project authorization; they never open, resume or impersonate a Desktop chat. Keep native task IDs on native tools. Never replay an uncertain native send through a worker. Show diagnostic codes and report blocks in the current chat when a relay call fails. "
     },

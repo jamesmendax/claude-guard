@@ -50,7 +50,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 exitForVersionRequest(import.meta.url);
 const guardLease=getGuardLease("index.mjs");
 
-const VERSION = "2.7.5+local.10";
+const VERSION = "2.7.5+local.13";
 // No third-party startup reporting from this Guard distribution.
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 

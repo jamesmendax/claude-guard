@@ -18,7 +18,7 @@ import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 import { cloneReloadState } from "./reload-control.mjs";
 import { assertNativeCodex, demand, requireCurrentPair, linksFor } from "./desktop-conversation-links.mjs";
-import { captureCodexRolloutWatermark, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
+import { captureActiveCodexWatermark, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -438,6 +438,17 @@ export function createAntigravityOutboundTargets(options = {}) {
 
   // Keep the verified Antigravity sender in its own project. Resolve the other
   // endpoint using the app's project inventory and native task ID independently.
+  async function identifyCodexRecipient({sender,beforeSend,cwd,threadId}) {
+    const source=operation(sender,beforeSend,true);
+    const target=destination(source,cwd);
+    demand(target!==source && UUID.test(threadId), "The destination must be an exact cross-project Codex task");
+    await target.check();
+    const row=await codexRecipient(target,threadId);
+    await target.check();
+    demand(row.threadId===threadId && row.cwd===target.cwd && UUID.test(row.projectId), "Native Codex project identity is unavailable");
+    return row.projectId;
+  }
+
   async function linkedCodex({ action, link, sender, beforeSend, accountContext, text, observation, prepared }) {
     const source = operation(sender, beforeSend, true);
     const { id: threadId, projectId, cwd } = link.codex;
@@ -514,8 +525,15 @@ export function createAntigravityOutboundTargets(options = {}) {
     demand(action === "send" && typeof prepared === "function" && executor !== threadId
       && typeof text === "string" && text.trim() && !text.includes("\0") && Buffer.byteLength(text) <= 65536,
       "A linked send requires a distinct, verified destination and a bounded message");
-    const watermark = captureCodexRolloutWatermark({ threadId, expectedCwd: cwd, desktopEvidence }, { env: nativeEnv });
-    demand(watermark.status === "available", "A stable native Codex reply boundary is unavailable");
+    const watermark = await captureActiveCodexWatermark({ threadId, expectedCwd: cwd, desktopEvidence }, { env: nativeEnv });
+    if (watermark.status !== "available") {
+      const reason=String(watermark.reason || "");
+      const detail=/unstable|changed while|budget elapsed|incomplete final/i.test(reason) ? "active history changed while reading" :
+        /turn evidence changed/i.test(reason) ? "destination turn changed" :
+        /prefix|truncated/i.test(reason) ? "stored history changed" :
+        /record.+limit/i.test(reason) ? "record exceeds the read limit" : "identity or history not verified";
+      demand(false, "A stable native Codex reply boundary is unavailable (" + detail + ")");
+    }
     const binding = { threadId, expectedCwd: cwd, executorThreadId: executor, previousTurnId: desktopEvidence.latestTurnId,
       accountContext, prompt: text, watermark };
     prepared(binding);
@@ -605,5 +623,5 @@ export function createAntigravityOutboundTargets(options = {}) {
     paused = false;
   }
 
-  return { list, send, read, createCodex, linkedCodex, close, reloadReason, quiesce, exportReloadState, restoreReloadState, activate };
+  return { list, send, read, createCodex, identifyCodexRecipient, linkedCodex, close, reloadReason, quiesce, exportReloadState, restoreReloadState, activate };
 }

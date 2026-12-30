@@ -109,7 +109,7 @@ internal static class ResourceSampling
                         categories[2] == "Windows" && categories[3] == "Proxy", "rank before rounding, no self or idle");
                 else Check(top == null && categories == null, "no ranking outside pressure");
             }
-            Name(data, leader, "ClaudeGuardNativeConsole-2.1.33-x64.exe");
+            Name(data, leader, "ClaudeGuardNativeConsole-2.1.36-x64.exe");
             First(read, data, length, self, "Guard");
             Name(data, leader, "node.exe");
             First(read, data, length, self, "Development");

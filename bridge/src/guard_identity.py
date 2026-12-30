@@ -16,7 +16,7 @@ import sys
 import threading
 
 
-GUARD_VERSION = "2.1.33"
+GUARD_VERSION = "2.1.36"
 GUI_NAME = "claudeguardnative.exe"
 CONSOLE_NAME = "claudeguardnativeconsole.exe"
 PUBLIC_PAIR = {
@@ -30,7 +30,7 @@ FIELDS = frozenset({
 })
 HELPERS = frozenset({
     "BridgeRuntimeInfo.exe", "BridgePipeInfo.exe", "BridgeReceiptAccess.exe",
-    "desktop_resident.py", "guard_identity.py", "native_discovery.py",
+    "BridgeHost.py", "desktop_resident.py", "guard_identity.py", "native_discovery.py",
     "assistant_session.py", "assistant_queue.py",
 })
 EXPECTED_BINDING = "CLAUDE_GUARD_BRIDGE_BINDING_SHA256"
@@ -139,6 +139,37 @@ file_info = api("GetFileInformationByHandleEx", w.BOOL, w.HANDLE, w.INT, w.LPVOI
 final_path = api("GetFinalPathNameByHandleW", w.DWORD, w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD)
 
 
+token_api = c.WinDLL("advapi32", use_last_error=True)
+
+
+def token_function(name, *args):
+    function = getattr(token_api, name)
+    function.restype, function.argtypes = w.BOOL, args
+    return function
+
+
+open_token = token_function("OpenProcessToken", w.HANDLE, w.DWORD, w.LPVOID)
+token_info = token_function("GetTokenInformation", w.HANDLE, w.INT, w.LPVOID, w.DWORD, w.LPVOID)
+equal_sid = token_function("EqualSid", w.LPVOID, w.LPVOID)
+
+
+def user_token(process):
+    token = w.HANDLE()
+    require(open_token(process, 8, c.byref(token)))
+    try:
+        # TOKEN_USER starts with a SID pointer into this same bounded buffer.
+        value, needed = c.create_string_buffer(512), w.DWORD()
+        require(token_info(token, 1, value, len(value), c.byref(needed)))
+        return value
+    finally:
+        close_handle(token)
+
+
+def check_user(handle):
+    own, other = user_token(-1), user_token(handle)
+    require(equal_sid(c.c_void_p.from_buffer(own), c.c_void_p.from_buffer(other)))
+
+
 def direct_path(path):
     require(path == direct_name(str(path)) and drive_type(path.anchor) == 3)
     for item in (path, *path.parents):
@@ -197,7 +228,10 @@ class PinnedFile:
 
 
 class PinnedGuard:
+    check_user = staticmethod(check_user)
+
     def __init__(self, bootstrap, expected, stack):
+        self.expected = expected
         self.root = direct_path(bootstrap.parent.parent)
         self.binding_file = PinnedFile(self.root / "binding.json", stack)
         self.binding = parse_binding(self.binding_file.read(65536), expected)
@@ -234,6 +268,11 @@ class PinnedInstall(PinnedGuard):
             helper = PinnedFile(self.root / "src" / name, stack)
             helper.verify(digest)
             self.helpers[name] = helper
+
+    def check_gate(self):
+        self.binding_file.check()
+        self.images["python"].check()
+        self.helpers["BridgeHost.py"].check()
 
     def check_worker(self, role):
         self.binding_file.check()

@@ -1,6 +1,7 @@
 """Guard-owned dispatcher for local Bridge workers. No message content or UI."""
 import ctypes as c
 import hashlib
+import msvcrt
 import json
 import re
 import stat
@@ -26,7 +27,7 @@ def api(dll, name, restype, *argtypes):
 K = c.WinDLL("kernel32", use_last_error=True)
 A = c.WinDLL("advapi32", use_last_error=True)
 BAD = P(-1).value
-VERSION = "2.7.5+local.10"
+VERSION = "2.7.5+local.13"
 EXPECTED_BINDING = "CLAUDE_GUARD_BRIDGE_BINDING_SHA256"
 OWNERS = ("codex", "claude", "antigravity")
 ROUTES = MappingProxyType({
@@ -39,7 +40,15 @@ ROUTES = MappingProxyType({
                                                           ("antigravity", "assistant")),
     ("antigravity-sidecar.mjs", "antigravity"): (),
 })
-MAX_PORTS = 96
+NATIVE = ("antigravity-sidecar.mjs", "antigravity")
+server_process = api(K, "GetNamedPipeServerProcessId", I, P, P)
+GATE_ROLES = {
+    "codex": frozenset(("claude-bridge.mjs", "native-relay-companion.mjs", "antigravity-bridge.mjs")),
+    "antigravity": frozenset(("antigravity-outbound-bridge.mjs",)),
+    "receiver": frozenset((NATIVE[0],))
+}
+MAX_CLIENTS = 96
+MAX_PORTS = 160
 MAX_INSTANCES = 255
 RELAY = ("native-relay-companion.mjs", "codex")
 client_pid = api(K, "GetNamedPipeClientProcessId", I, P, P)
@@ -70,6 +79,21 @@ def private_bytes(handle):
     counters.size = c.sizeof(counters)
     require(get_memory(handle, c.byref(counters), counters.size) and counters.private)
     return counters.private
+
+
+class PrivateMemory(MemoryCounters):
+    _fields_ = [("resident", c.c_size_t), ("shared_commit", c.c_size_t)]
+
+
+def measured_memory(handle):
+    # PrivateUsage includes non-resident allocations. Never substitute it
+    # for private RAM when the operating system lacks the extended counter.
+    info = PrivateMemory()
+    info.size = c.sizeof(info)
+    info.resident = c.c_size_t(-1).value
+    if get_memory(handle, c.byref(info), info.size) and info.private:
+        return info.private, info.resident if info.resident <= info.set else None
+    return private_bytes(handle), None
 
 
 def process_state(process):
@@ -115,6 +139,14 @@ def verify_worker(process, role, install):
     require(process.image == node and len(args) == 3 and Path(args[0]) == node
             and Path(args[1]) == install.port.path and args[2] == role)
     install.check_worker(role)
+
+
+def verify_gate(process, owner, install):
+    python = install.binding.python
+    entry = install.helpers["BridgeHost.py"].path
+    require(owner in GATE_ROLES and process.image == python and command_args(process) ==
+            [str(python), "-I", "-B", "-S", "-X", "utf8", str(entry), owner])
+    install.check_gate()
 
 
 def verify_parent(processes, handles, load_identity, pid, ppid):
@@ -452,6 +484,45 @@ def join_role(data, pid):
     return role
 
 
+def enabled(root):
+    try:
+        return bootstrap_read(root.parent / "Enabled", 1) == b"1"
+    except (OSError, ValueError):
+        return False
+
+
+def receiver_pipe(identity):
+    directory = str(identity.codex_home / "antigravity-bridge").lower()
+    key = hashlib.sha256(directory.encode("utf-8")).hexdigest()[:24]
+    return r"\\.\pipe\LOCAL\codex-bridge-antigravity-" + key
+
+
+def direct_app(path):
+    require(re.fullmatch(r"[A-Za-z]:\\", path.anchor)
+            and path.resolve(strict=True) == path and path.is_file()
+            and not any(item.lstat().st_file_attributes & 0x400 for item in (path, *path.parents)))
+
+
+def receiver_ready(port, processes, endpoint):
+    # No tool content or conversations. Confirm the actual local endpoint owner
+    # before sending a bounded status frame, and recheck after the reply.
+    try:
+        with open(endpoint, "r+b", buffering=0) as stream:
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            pid = D()
+            require(server_process(handle, c.byref(pid)) and pid.value == process_id(port.process.handle)
+                    and processes.alive(port.process))
+            frame = b'{"operation":"status"}\n'
+            require(stream.write(frame) == len(frame))
+            response = packet(handle, 1.5)
+            require(isinstance(response, dict) and set(response) == {"result"})
+            row = response["result"]
+            return (row["available"] is True and row["transport"] == "native-agentapi"
+                    and row["permissionPolicy"] == "native-unchanged" and processes.alive(port.process))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 class Port:
     def __init__(self, role, process, handles):
         self.role = role
@@ -461,6 +532,11 @@ class Port:
         self.active = 0
         self.idle_loss = self.unconfirmed = False
         self.wake = threading.Event()
+        self.parent = None
+        self.gate = role[0] == "gate"
+        self.detached = self.listening = False
+        self.app_key = None
+        self.upstream = None
 
 
 class Resident:
@@ -475,6 +551,8 @@ class Resident:
         self.ports = {}
         self.capacity = threading.BoundedSemaphore(MAX_INSTANCES - 1)
         self.leader = None
+        self.receiver = None
+        self.native_pipe = receiver_pipe(identity)
         self.active = self.completed = 0
         self.stopping = self.uncertain = False
         self.signal = threading.Event()
@@ -535,13 +613,33 @@ class Resident:
         close(handle)
 
     def select_leader(self):
-        # Called with the lock held. A terminal packet is not proof of exit.
-        if self.leader is None and not self.stopping:
-            self.leader = next((port for port in self.ports.values()
-                                if port.role == RELAY and not port.done
-                                and self.processes.alive(port.process)), None)
-            if self.leader is not None:
+        # Never overlap receivers, even if a gate loses its client first.
+        if self.stopping or self.leader is not None:
+            return
+        if self.receiver is None:
+            self.receiver = next((p for p in self.ports.values()
+                                  if p.role == ("gate", "codex") and not p.done
+                                  and self.processes.alive(p.process)), None)
+            if self.receiver:
+                self.receiver.wake.set()
+        if self.receiver and not self.receiver.done:
+            self.leader = next((p for p in self.ports.values()
+                                if p.role == RELAY and p.parent is self.receiver and not p.done
+                                and self.processes.alive(p.process)), None)
+            if self.leader:
                 self.leader.wake.set()
+
+    def validate_gate_parent(self, pid, worker, role):
+        record = self.processes.snapshot().get(pid)
+        parent = self.ports.get(record[0]) if record else None
+        owner = "receiver" if role == NATIVE else role[1]
+        require(parent is not None and parent.role == ("gate", owner) and not parent.done
+                and parent.process.session == worker.session and 0 < parent.process.created < worker.created
+                and role[0] in GATE_ROLES[owner] and self.processes.alive(parent.process)
+                and self.processes.alive(worker))
+        require(not any(p.parent is parent and p.role == role and self.processes.alive(p.process)
+                        for p in self.ports.values()))
+        return parent
 
     def pin_parent(self, pid, process, handles):
         # The original process handle cannot silently change to a reused PID.
@@ -553,30 +651,86 @@ class Resident:
                 and self.processes.alive(process) and self.processes.alive(owner))
         return owner
 
+    def app_key(self, owner, handles, role):
+        host = owner.image.name.lower()
+        if role[1] == "codex":
+            require(host == "codex.exe")
+        else:
+            require(owner.image.name.lower() == "language_server.exe")
+            desktop = self.pin_parent(process_id(owner.handle), owner, handles)
+            self.install.check_user(desktop.handle)
+            require(desktop.image.name.lower() == "antigravity.exe"
+                    and owner.image == desktop.image.parent / "resources" / "bin" / "language_server.exe")
+            direct_app(desktop.image)
+            direct_app(owner.image)
+        return process_id(owner.handle), owner.created
+
     def join(self, handle, data, pid):
-        role = join_role(data, pid)
+        gate = data.get("op") == "gate"
+        if gate:
+            require(set(data) == {"op", "revision", "version", "owner", "pid", "host", "binding"}
+                    and data["host"] == dict(self.install.binding.helper_hashes)["BridgeHost.py"]
+                    and data["binding"] == self.install.expected and enabled(self.install.root)
+                    and data["revision"] == REVISION and data["version"] == VERSION
+                    and type(data["pid"]) is int and data["pid"] == pid
+                    and isinstance(data["owner"], str) and data["owner"] in GATE_ROLES)
+            role = ("gate", data["owner"])
+        else:
+            role = join_role(data, pid)
+        child = not gate and (role == NATIVE or role[0] in GATE_ROLES.get(role[1], ()))
+        if not gate:
+            require(enabled(self.install.root))
         with self.lock:
             require(not self.stopping and pid not in self.ports and len(self.ports) < MAX_PORTS)
         with ExitStack() as handles:
             process = self.processes.inspect(pid, handles)
             require(process.session == self.own.session)
-            verify_worker(process, role[0], self.install)
-            owner = self.pin_parent(pid, process, handles) if role[0] == "antigravity-sidecar.mjs" else None
+            self.install.check_user(process.handle)
+            if gate:
+                verify_gate(process, role[1], self.install)
+            else:
+                verify_worker(process, role[0], self.install)
+            owner = self.pin_parent(pid, process, handles) if gate else None
+            if gate:
+                self.install.check_user(owner.handle)
+            app_key = self.app_key(owner, handles, role) if gate else None
             self.load_identity()
             with self.lock:
                 require(not self.stopping and pid not in self.ports and len(self.ports) < MAX_PORTS
                         and self.processes.alive(process) and self.processes.alive(self.guard)
                         and peer_pid(handle, self.own.session) == pid)
+                if gate and role[1] in ("antigravity", "receiver"):
+                    # Never pair an outbound gate with another language server or
+                    # hand an old receiver's native environment to a new session.
+                    require(all(p.app_key == app_key for p in self.ports.values()
+                                if p.gate and p.role[1] in ("antigravity", "receiver")))
+                    if role[1] == "receiver":
+                        require(not any(p.role == role for p in self.ports.values()))
+                if child:
+                    if role == NATIVE:
+                        require(not any(p.role == NATIVE for p in self.ports.values()
+                                        if self.processes.alive(p.process)))
+                    parent = self.validate_gate_parent(pid, process, role)
+                else:
+                    parent = None
+                    require(sum(p.parent is None for p in self.ports.values()) < MAX_CLIENTS)
                 port = self.ports[pid] = Port(role, process, handles.pop_all())
+                port.parent = parent
+                port.upstream = owner
+                port.app_key = app_key if gate else (parent.app_key if parent else None)
                 self.select_leader()
-                lead = self.leader is port
+                lead = self.receiver is port if gate else self.leader is port
         terminal = None
         try:
             ack = dict(ready=True, pid=os.getpid(), revision=REVISION, version=VERSION)
-            if role == RELAY:
+            if gate:
+                ack["lead"] = lead
+            elif role == RELAY:
                 ack["leader"] = lead
             answer(handle, ack)
             notified = False
+            next_probe = 0
+            misses = 0
             while True:
                 # Only this thread writes to its worker. Read a pending terminal
                 # acknowledgement even when its process has already exited.
@@ -588,9 +742,31 @@ class Resident:
                     terminal = packet(handle, 5) or terminal
                     break
                 owner_gone = owner is not None and not self.processes.alive(owner)
-                if (self.stopping or owner_gone) and not notified:
+                if port.parent is not None:
+                    owner_gone = (port.parent.done or not self.processes.alive(port.parent.process)
+                                  or not self.processes.alive(port.parent.upstream))
+                reset_receiver = False
+                if (role == NATIVE and not notified and not self.stopping and not owner_gone
+                        and time.monotonic() >= next_probe):
+                    # A missing listener affects this worker only. Recovery
+                    # does not cancel other hosts or change Guard session state.
+                    ready = receiver_ready(port, self.processes, self.native_pipe)
+                    misses = 0 if ready else misses + 1
+                    next_probe = time.monotonic() + (30 if ready else 2)
+                    with self.lock:
+                        if ready != port.listening:
+                            port.listening = ready
+                            self.signal.set()
+                    reset_receiver = misses >= 4
+                if (self.stopping or owner_gone or reset_receiver) and not notified:
+                    port.listening = False
                     answer(handle, {"op": "stop"})
                     notified = True
+                elif gate and not lead and self.receiver is port:
+                    with self.lock:
+                        if not self.stopping and self.receiver is port:
+                            answer(handle, {"op": "lead"})
+                            lead = True
                 elif role == RELAY and not lead and self.leader is port:
                     with self.lock:
                         if not self.stopping and self.leader is port:
@@ -603,14 +779,31 @@ class Resident:
         finally:
             with self.lock:
                 port.done = True
+                port.listening = False
+                # A detach cannot grant any permissions. Only an app transport
+                # can detach. Its child leases must be drained and gone first.
+                port.detached = bool(gate and not port.active and terminal != {"op": "drained"})
+                # A lost enrollment acknowledgement leaves the application
+                # process alive. Retire its closed channel only after all
+                # descendants have gone. An explicit drain also requires exit.
                 port.idle_loss = terminal is None and not port.active and not self.stopping
-                port.unconfirmed = terminal != {"op": "drained"} and not port.idle_loss
-                if port.unconfirmed:
+                port.unconfirmed = (terminal != {"op": "drained"} and not port.idle_loss and
+                                    not (gate and terminal == {"op": "detached"}))
+                # A closed gate or its worker no longer has a route. An
+                # uncertain delivery stays uncertain in its own durable ledger.
+                # Never retry a message or tear down other healthy peers.
+                if port.unconfirmed and not (port.gate or port.parent is not None):
                     self.stop(True)
+                if gate:
+                    for related in self.ports.values():
+                        if related.parent is port:
+                            related.wake.set()
                 self.signal.set()
 
     def admit(self, pid, port):
-        require(port is not None and self.ports.get(pid) is port and not port.done
+        require(port is not None and not port.gate and self.ports.get(pid) is port and not port.done
+                and (port.parent is None or (not port.parent.done and self.processes.alive(port.parent.process)
+                                              and self.processes.alive(port.parent.upstream)))
                 and not self.stopping and self.processes.alive(port.process)
                 and self.processes.alive(self.guard))
 
@@ -619,7 +812,7 @@ class Resident:
         try:
             pid = peer_pid(handle, self.own.session)
             data = packet(handle, 5)
-            if isinstance(data, dict) and data.get("op") == "join":
+            if isinstance(data, dict) and data.get("op") in ("join", "gate"):
                 self.join(handle, data, pid)
                 return
             if data != {"op": "status"}:
@@ -633,6 +826,7 @@ class Resident:
             data = packet(handle, 5)
             if not isinstance(data, dict) or data.get("revision") != REVISION:
                 return
+            require(enabled(self.install.root))
             with self.lock:
                 self.admit(pid, port)
             verify = data.get("op") == "verifyCli"
@@ -663,6 +857,7 @@ class Resident:
                 answer(handle, {"blocked": "CLAUDE_GUARD_REQUIRED"})
                 packet(handle, 2)
                 return
+            require(enabled(self.install.root))
             with self.lock:
                 self.admit(pid, port)
                 if not verify:
@@ -697,38 +892,54 @@ class Resident:
                 self.stop()
             counts = dict.fromkeys(OWNERS, 0)
             try:
-                memory = private_bytes(self.own.handle)
+                memory, resident = measured_memory(self.own.handle)
             except OSError:
-                memory = 0
+                memory, resident = 0, None
                 self.stop(True)
-            for pid, port in list(self.ports.items()):
+            # Retain every delivery worker until Windows confirms process
+            # exit. An app transport may outlive only its revoked enrollment.
+            for pid, port in sorted(list(self.ports.items()), key=lambda pair: pair[1].gate):
                 try:
                     code = process_state(port.process)
                     if code is None:
                         try:
-                            memory += private_bytes(port.process.handle)
+                            commit, used = measured_memory(port.process.handle)
+                            memory += commit
+                            resident = None if used is None or resident is None else resident + used
                         except OSError:
                             # A normal exit can race a memory sample.
                             code = process_state(port.process)
                             require(code is not None)
-                    if code is not None and port.done and not port.active:
-                        if code != 0 and not port.idle_loss:
+                    released = code is not None or port.detached
+                    if (released and port.done and not port.active and
+                            (not port.gate or not any(p.parent is port for p in self.ports.values()))):
+                        if code not in (None, 0) and not port.idle_loss and not (port.gate or port.parent is not None):
                             self.stop(True)
                         if self.leader is port:
                             self.leader = None
+                        if self.receiver is port:
+                            self.receiver = None
                         del self.ports[pid]
                         port.handles.close()
                         continue
                 except OSError:
                     self.stop(True)
-                counts[port.role[1]] += 1
+                if port.parent is None:
+                    counts["antigravity" if port.role[1] == "receiver" else port.role[1]] += 1
             self.select_leader()
             final = self.stopping and not self.ports and not self.active
             state = "attention" if self.uncertain else "off" if final else "stopping" if self.stopping else "on"
             reason = "unconfirmed" if self.uncertain else "ok"
-            clients = len(self.ports)
-            row = ("BRIDGE2", state, clients, 0 if final else clients + 1, self.active,
-                   0 if final else memory, *counts.values(), reason)
+            clients = sum(counts.values())
+            attached = {p.parent for p in self.ports.values() if p.parent and p is not self.leader}
+            idle = sum(p.gate and p not in attached for p in self.ports.values())
+            workers = sum(p.parent is not None and p is not self.leader for p in self.ports.values())
+            outbound = sum(p.role == ("gate", "antigravity") and not p.done for p in self.ports.values())
+            native = sum(p.role == NATIVE and p.listening and not p.done and not p.parent.done
+                         for p in self.ports.values())
+            row = ("BRIDGE4", state, clients, 0 if final else len(self.ports) + 1, self.active,
+                   0 if final else memory, *counts.values(), reason,
+                   0 if final else ("-" if resident is None else resident), idle, workers, 60, outbound, native)
             return " ".join(map(str, row)), final
 
     def run(self):
@@ -815,13 +1026,14 @@ def main():
                     and bootstrap == install.root / "src" / "desktop_resident.py")
             guard, own, identity = verify_parent(
                 processes, handles, install.check_guard, os.getpid(), os.getppid())
+            install.check_user(guard.handle)
             require(processes.alive(guard))
             dispatcher = Resident(processes, guard, own, install, identity)
             controls.attach(dispatcher)
             return dispatcher.run()
     except Exception:
         try:
-            print("BRIDGE2 attention 0 0 0 0 0 0 0 unconfirmed", flush=True)
+            print("BRIDGE4 attention 0 0 0 0 0 0 0 unconfirmed - 0 0 60 0 0", flush=True)
         except OSError:
             pass
         return 2

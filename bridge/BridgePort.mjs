@@ -34,7 +34,18 @@ async function start(){
     if(check.status!==0||check.stdout!=="OK"||lease.stopping||!unchanged())throw new Error();
     const {startConnection}=await import("./src/standby.mjs");
     process.argv.splice(1,process.argv.length-1,target);
-    await startConnection({lease,unchanged,load:()=>import(pathToFileURL(target).href)});
+    const load=()=>import(pathToFileURL(target).href);
+    if(lease.owner==="claude" || role==="antigravity-sidecar.mjs"){
+      if(env.GUARD_COLD_ROLE || env.GUARD_GATE_RESTORE)throw new Error();
+      await startConnection({lease,unchanged,load});
+    } else {
+      if(env.GUARD_COLD_ROLE!==path.basename(role,".mjs") || !["0","1"].includes(env.GUARD_GATE_RESTORE))throw new Error();
+      const {startChannel}=await import("./src/gate-channel.mjs");
+      startChannel(lease,env.GUARD_GATE_RESTORE==="1");
+      delete env.GUARD_COLD_ROLE;
+      delete env.GUARD_GATE_RESTORE;
+      await load();
+    }
     if(!lease.stopHandler&&!lease.warming)throw new Error();
     return true;
   }catch{
